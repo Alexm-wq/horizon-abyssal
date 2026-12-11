@@ -271,11 +271,18 @@ impl Game<'_> {
         if self.remote.is_some() {
             return;
         }
-        // hurtWithoutBreaking (Unbreaking applies), then the thrown copy.
+        // hurtWithoutBreaking (Unbreaking applies), then consumeAndReturn(1, player).
         self.hurt_held_without_breaking(1);
-        let thrown = self.held().cloned().unwrap_or(stack);
+        let mut thrown = self.held().cloned().unwrap_or(stack);
+        thrown.count = 1;
         if !self.creative {
-            *self.held_mut() = None;
+            let held = self.held_mut();
+            if let Some(stack) = held {
+                stack.count = stack.count.saturating_sub(1);
+                if stack.count == 0 {
+                    *held = None;
+                }
+            }
         }
         // ThrownTrident's AbstractArrow(type, owner, level, ...): getEyeY() - 0.1F.
         let start = Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]);
@@ -488,7 +495,7 @@ impl Game<'_> {
     }
     /// `ThrownTrident.tryPickup` for a trident that has landed or is
     /// returning: the player takes the item (a creative thrower's trident is
-    /// only removed) and the rest that does not fit drops at their feet.
+    /// only removed). A full inventory leaves the trident where it is.
     /// False when it could not be given.
     fn trident_taken(&mut self, t: &ThrownTrident, by: &Catcher) -> bool {
         let creative_pickup = t.pickup == Pickup::CreativeOnly && by.creative;
@@ -509,8 +516,8 @@ impl Game<'_> {
                     rest
                 }
             };
-            if let Some(rest) = rest {
-                self.spawn_item(rest, [by.feet.x, by.feet.y, by.feet.z], [0.0; 3], 0);
+            if rest.is_some() && !by.creative {
+                return false;
             }
             if let Some(observation) = observation {
                 self.provenance_player_after(
@@ -1315,6 +1322,40 @@ mod tests {
         assert!(!super::thrower_creative(None, hub, false));
     }
 
+    /// `ThrownTrident.tryPickup` leaves a trident in the world when `Inventory.add`
+    /// cannot take it. The item is not converted into a second dropped entity.
+    #[test]
+    #[ignore = "daily"]
+    fn a_full_inventory_does_not_take_a_trident() {
+        use crate::game::native_projectiles::impact_probe::{Action, with_probe};
+        use horizon_core::geometry::Vec3;
+
+        with_probe(Action::Allow, true, |game, _| {
+            game.inventory = vec![Some(super::ItemStack::new("minecraft:stone", 64)); 36];
+            game.offhand = Some(super::ItemStack::new("minecraft:stone", 64));
+            let mut trident = super::ThrownTrident::remote(17, Vec3::new(0.5, 65.0, 0.5), 0.0, 0.0);
+            trident.stack = super::ItemStack::new("minecraft:trident", 1);
+            trident.pickup = super::Pickup::Allowed;
+            let catcher = super::Catcher {
+                guest: None,
+                id: 0,
+                feet: Vec3::new(0.5, 64.0, 0.5),
+                eye: Vec3::new(0.5, 65.62, 0.5),
+                touches: true,
+                creative: false,
+                uuid: game.level.player_uuid,
+            };
+            assert!(!game.trident_taken(&trident, &catcher));
+            assert!(game.dropped.is_empty());
+
+            let mut creative = catcher;
+            creative.creative = true;
+            trident.pickup = super::Pickup::Allowed;
+            assert!(game.trident_taken(&trident, &creative));
+            assert!(game.dropped.is_empty());
+        });
+    }
+
     /// A stack can reach its final durability point after use began. The release
     /// guard is independent of admission, and short charges still do nothing.
     #[test]
@@ -1369,7 +1410,7 @@ mod tests {
         assert!(game.use_trident(&riptide));
         game.using = None;
 
-        let mut stack = super::ItemStack::new("minecraft:trident", 1);
+        let mut stack = super::ItemStack::new("minecraft:trident", 2);
         stack.damage = 8;
         stack
             .data_mut()
@@ -1387,6 +1428,9 @@ mod tests {
         stack
             .data_mut()
             .set_other("minecraft:max_damage", Some(Tag::Int(500)));
+        stack
+            .data_mut()
+            .set_other("minecraft:max_stack_size", Some(Tag::Int(64)));
         *game.held_mut() = Some(stack.clone());
         assert!(game.use_trident(&stack));
         assert!(game.using.is_some());
@@ -1396,7 +1440,8 @@ mod tests {
         game.release_trident(10);
         assert_eq!(game.tridents.len(), 1);
         assert_eq!(game.tridents[0].stack.damage, 250);
-        assert!(game.held().is_none());
+        assert_eq!(game.tridents[0].stack.count, 1);
+        assert_eq!(game.held().unwrap().count, 1);
         assert_eq!(game.tridents[0].pickup, super::Pickup::Allowed);
         assert_eq!(game.tridents[0].owner_uuid, game.level.player_uuid);
         assert!(!game.tridents[0].has_been_shot);

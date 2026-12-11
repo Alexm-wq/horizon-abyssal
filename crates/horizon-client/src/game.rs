@@ -1295,6 +1295,11 @@ struct Game<'a> {
     error: Option<Box<dyn std::error::Error>>,
     message: Option<(String, Instant)>,
     save: Arc<SaveDir>,
+    /// Chunk save seals wait until the player files for the same world save are durable.
+    pending_provenance_saves: Vec<(
+        horizon_core::provenance::Place,
+        Vec<horizon_core::provenance::Held>,
+    )>,
     level: Level,
     /// Must precede session_lock: dropping the writer drains writes while the world is locked.
     player_autosaves: horizon_client::lan::playerdata::Autosaves,
@@ -11824,6 +11829,7 @@ impl<'a> Game<'a> {
             error: None,
             message: None,
             save,
+            pending_provenance_saves: Vec::new(),
             level,
             player_autosaves: Default::default(),
             session_lock: None,

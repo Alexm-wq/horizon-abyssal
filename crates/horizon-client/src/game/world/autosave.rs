@@ -183,9 +183,17 @@ impl Game<'_> {
         if dedicated {
             dedicated::events::record_server("saving", serde_json::json!({}));
         }
-        self.save_level(wait)?;
-        self.save_parked_levels(wait)?;
+        // The chunk bytes are written first, as vanilla does. Keep their ledger seals pending
+        // until save_game_metadata has durably written the matching player files, so a crash in
+        // between cannot make an older player file look authoritative without an alert.
+        self.save_level_pass(wait, wait, false)?;
+        self.save_parked_levels(wait, false)?;
         self.save_game_metadata()?;
+        let pending = std::mem::take(&mut self.pending_provenance_saves);
+        self.publish_provenance_census(
+            horizon_core::provenance::Pass::Save,
+            &pending,
+        );
         let _ = self.finish_player_autosaves(wait);
         self.native_world_saved(wait);
         if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {

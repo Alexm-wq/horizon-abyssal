@@ -609,13 +609,13 @@ impl Game<'_> {
 impl Game<'_> {
     /// Save the level in place: its changed chunks, its entities and its raids.
     pub(super) fn save_level(&mut self, wait: bool) -> Result<()> {
-        self.save_level_pass(wait, wait)
+        self.save_level_pass(wait, wait, true)
     }
 
     /// Queue the level's snapshots for the writer and drain its generation, without waiting for
     /// the disk: what an idle close needs before it drops the level.
     pub(super) fn save_level_queued(&mut self) -> Result<()> {
-        self.save_level_pass(true, false)
+        self.save_level_pass(true, false, true)
     }
 
     /// With `drain`, the generation and the saves in flight are waited for, and their proto
@@ -623,7 +623,12 @@ impl Game<'_> {
     /// the writer's, and nothing else would wait for it before the level goes). With `durable`,
     /// the writer is waited for too: the level's chunks, entities and attachments are on disk
     /// when this returns.
-    fn save_level_pass(&mut self, drain: bool, durable: bool) -> Result<()> {
+    pub(super) fn save_level_pass(
+        &mut self,
+        drain: bool,
+        durable: bool,
+        publish_provenance: bool,
+    ) -> Result<()> {
         self.admit_level_save()?;
         self.save_border();
         self.save_chunk_tickets()?;
@@ -665,7 +670,11 @@ impl Game<'_> {
             self.save.flush()?;
         }
         if let Some(census) = census {
-            self.publish_provenance_census(Pass::Save, &census);
+            if publish_provenance {
+                self.publish_provenance_census(Pass::Save, &census);
+            } else {
+                self.pending_provenance_saves.extend(census);
+            }
         }
         if mod_api::__private::listened(mod_api::HookId::LevelSave) {
             self.native_level_save(self.dim.id());

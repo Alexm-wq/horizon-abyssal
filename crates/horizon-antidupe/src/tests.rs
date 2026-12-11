@@ -130,6 +130,52 @@ fn assert_alert(sink: &dyn Sink, id: u64, expected: AlertKind) -> Alert {
 }
 
 #[test]
+fn a_chunk_written_before_player_file_is_left_unsealed_until_the_next_load() {
+    let scratch = Scratch::new();
+    let ledger = scratch.ledger();
+    let id = ledger.reserve(1).start;
+    let player = totem(id, slot(1, 0));
+    let campfire = Held {
+        at: Location::Block {
+            dim: 0,
+            pos: [8, 64, 8],
+            slot: 0,
+        },
+        ..player.clone()
+    };
+    let census = |sink: &dyn Sink, tick, pass, place, held: &[Held]| {
+        sink.census(&Census {
+            tick,
+            pass,
+            place,
+            held,
+        });
+    };
+    census(&*ledger, 1, Pass::Load, Place::Player(1), &[player.clone()]);
+    census(&*ledger, 2, Pass::Save, Place::Player(1), &[player]);
+    ledger.flush(Flush::Save);
+    let crashed = Scratch::new();
+    copy_store(&scratch.storage(), &crashed.storage());
+    drop(ledger);
+
+    // The chunk bytes can already contain the campfire item, but its save seal must wait for the
+    // player file. The restart therefore treats the chunk load as an unconfirmed second home.
+    let after = crashed.ledger();
+    census(
+        &*after,
+        3,
+        Pass::Load,
+        Place::Chunk {
+            dim: 0,
+            cx: 0,
+            cz: 0,
+        },
+        &[campfire],
+    );
+    assert_alert(&*after, id, AlertKind::LocationCollision);
+}
+
+#[test]
 fn config_validation_and_disabled_loader_do_not_touch_disk() {
     let scratch = Scratch::new();
     assert_eq!(

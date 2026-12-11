@@ -7,7 +7,9 @@ from pathlib import Path
 PATCH = Path(__file__).parents[1] / "ops/smp-on-main/kit/RC2-stronghold-count.patch"
 BORDER_RADIUS = 29_999_984
 DISTANCE_CHUNKS = 32
-EXPECTED_COUNT = math.ceil(BORDER_RADIUS / (DISTANCE_CHUNKS * 16))
+EXPECTED_COUNT = 4095
+LAST_RING = 27
+EXPECTED_RADIUS_BLOCKS = DISTANCE_CHUNKS * (4 + 6 * LAST_RING) * 16
 
 
 def added_file(path: str) -> str:
@@ -36,8 +38,11 @@ def main() -> None:
     assert structure["structures"] == [{"structure": "minecraft:stronghold", "weight": 1}]
     text = PATCH.read_text()
     assert "DEPLOY-main.md" in text and "WORLD-CARRYOVER.md" in text
-    assert "ceil(29,999,984 / (32 * 16))" in text
-    print(f"RC2 stronghold patch passed: count={EXPECTED_COUNT}")
+    assert "largest legal value" in text
+    assert "84,992 blocks" in text
+    assert "cannot be reached" in text
+    assert EXPECTED_RADIUS_BLOCKS == 84992
+    print(f"RC2 stronghold patch passed: count={EXPECTED_COUNT}, radius={EXPECTED_RADIUS_BLOCKS}")
 
 
 if __name__ == "__main__":

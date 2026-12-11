@@ -1475,7 +1475,7 @@ impl Inner {
             self.record(now, &mut records, RecordKind::Retire { id });
         }
         log::info!(
-            "anti-dupe: retired {} IDs no save has shown an entity holding for an hour",
+            "anti-dupe: retired {} IDs no save has shown holding for an hour",
             lost.len()
         );
         self.retired_lost += lost.len() as u64;
@@ -1926,7 +1926,7 @@ impl Sink for Ledger {
                 ));
                 if inner.retired_lost > 0 {
                     lines.push(format!(
-                        "retired {} IDs no save showed an entity holding for an hour",
+                        "retired {} IDs no save showed holding for an hour",
                         inner.retired_lost
                     ));
                 }

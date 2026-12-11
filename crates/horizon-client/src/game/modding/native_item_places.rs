@@ -10,6 +10,12 @@ use mod_api::__private::game::*;
 use mod_api::{EquipmentSlot, ItemPlace, LivingRef, Transaction};
 
 impl Game<'_> {
+    /// Native writes to a player's menu or inventory need the ledger's mod-write marker so the
+    /// player's custody change is attributed to the mod operation.
+    fn mark_provenance_item_place_write(&mut self, uuid: u128) {
+        self.after_commit(After::ProvenanceModWrite(uuid));
+    }
+
     /// The player a place belongs to, if a player's: a cursor's only while its menu is open.
     fn place_player(&self, place: &ItemPlace) -> Option<u128> {
         match place {
@@ -225,7 +231,11 @@ impl Game<'_> {
             if let Some(held) = self.native_menu_storage(*menu, *slot) {
                 fill(held, &mut rest);
             }
-            return stack.count - rest.count;
+            let moved = stack.count - rest.count;
+            if moved > 0 {
+                self.mark_provenance_item_place_write(menu.fields().player.uuid());
+            }
+            return moved;
         }
         if let ItemPlace::ItemEntity { id } = place {
             let Some(e) = self.dropped.iter().find(|e| e.id == *id) else {
@@ -237,7 +247,8 @@ impl Game<'_> {
             if let Some(held) = held.filter(|_| rest.count < stack.count) {
                 self.journal_set_item_entity(*id, held);
             }
-            if rest.count > 0 {
+            let spawned = rest.count > 0;
+            if spawned {
                 self.after_commit(After::Spawn(at, rest));
             }
             return stack.count;
@@ -250,7 +261,7 @@ impl Game<'_> {
                 return 0;
             }
             self.journal_entity(*entity);
-            return self
+            let moved = self
                 .edit_entity_slots(*entity, |slots, _| {
                     fill(&mut slots[*slot], &mut rest);
                     for (i, held) in slots.iter_mut().enumerate() {
@@ -261,6 +272,7 @@ impl Game<'_> {
                     stack.count - rest.count
                 })
                 .unwrap_or(0);
+            return moved;
         }
         if let ItemPlace::Equipment { entity, slot } = place {
             // One slot only: what doesn't fit stays out (the handler's
@@ -355,6 +367,7 @@ impl Game<'_> {
             if let Some(held) = self.native_menu_storage(*menu, *slot) {
                 *held = held.as_ref().map(|h| left(h, took)).filter(|h| h.count > 0);
             }
+            self.mark_provenance_item_place_write(menu.fields().player.uuid());
             return took;
         }
         if let ItemPlace::ItemEntity { id } = place {
@@ -378,13 +391,14 @@ impl Game<'_> {
                 return 0;
             }
             self.journal_entity(*entity);
-            return self
+            let moved = self
                 .edit_entity_slots(*entity, |slots, _| {
                     let kept = slots[*slot].as_ref().map(|held| left(held, took));
                     slots[*slot] = kept.filter(|kept| kept.count > 0);
                     took
                 })
                 .unwrap_or(0);
+            return moved;
         }
         if let ItemPlace::Equipment { entity, slot } = place {
             let Some(held) = self.equipment_stack(*entity, *slot) else {
@@ -464,7 +478,8 @@ impl Game<'_> {
             };
             let living = LivingRef::new(mod_api::EntityRef::new(epoch, *entity));
             self.journal_equipment(*entity);
-            return self.edit_living_equipment_in_place(living, *slot, resource);
+            let edited = self.edit_living_equipment_in_place(living, *slot, resource);
+            return edited;
         }
         if matches!(
             place,
@@ -496,6 +511,9 @@ impl Game<'_> {
                     edited = true;
                 }
             });
+            if edited {
+                self.mark_provenance_item_place_write(player);
+            }
             return edited;
         }
         false

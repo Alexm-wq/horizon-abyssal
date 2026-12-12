@@ -456,10 +456,12 @@ impl Game<'_> {
     /// `EnchantmentHelper.doPostAttackEffectsWithItemSourceOnBreak`'s
     /// attacker loop for one weapon `stack` (a melee weapon, a thrown
     /// trident's item): its `enchanted: attacker`, `affected: victim`
-    /// effects on the victim (fire aspect's ignite, bane's mob effect, a
-    /// mod's own kind), and its bursts on the attacker when `bursts` (the
-    /// attacker is this game's player) says they land here. No attacker
-    /// (`None`, an ownerless trident) still runs the item's loop.
+    /// effects on the victim (a melee weapon's fire aspect ignite or bane
+    /// mob effect; from a trident both refuse, each requiring a direct
+    /// source, while a datapack effect without that requirement applies),
+    /// and its bursts on the attacker when `bursts` (the attacker is this
+    /// game's player) says they land here. No attacker (`None`, an
+    /// ownerless trident) still runs the item's loop.
     pub(super) fn item_post_attack(
         &mut self,
         stack: &ItemStack,

@@ -972,7 +972,10 @@ impl Game<'_> {
                         // `doPostAttackEffectsWithItemSourceOnBreak` — the
                         // victim's worn loop answers the thrower (Thorns),
                         // then the trident item's attacker loop runs on the
-                        // victim (Fire Aspect ignites it, Bane slows it).
+                        // victim. Stock Fire Aspect and Bane refuse here:
+                        // both require a direct source, and a trident's is
+                        // indirect; a datapack effect without that
+                        // requirement applies.
                         if hurt_at.is_some() {
                             self.mob_post_attack(
                                 id,

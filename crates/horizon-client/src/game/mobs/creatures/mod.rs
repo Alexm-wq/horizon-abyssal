@@ -5937,8 +5937,9 @@ impl Game<'_> {
                 let outcome = if hurt {
                     self.shot_post_attack(p, who, "minecraft:trident", "minecraft:trident");
                     // `ThrownTrident.onHitEntity`'s attacker loop on the
-                    // trident item: Fire Aspect ignites the victim even
-                    // when the thrower is a mob or gone.
+                    // trident item, thrower a mob or gone or not. Stock
+                    // Fire Aspect refuses (it needs a direct source); a
+                    // datapack effect without that requirement applies.
                     if let Some(stack) = p.arrow.as_ref().map(|a| a.pickup_item.clone()) {
                         self.item_post_attack(
                             &stack,

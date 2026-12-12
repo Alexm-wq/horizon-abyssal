@@ -1889,7 +1889,7 @@ impl Screen {
             else {
                 return None;
             };
-            profile.textures()?
+            profile.textures(crate::skins::profile_property_keys())?
         };
         let textures = crate::skins::unpack(&value, signature, crate::skins::texture_uris());
         let url = textures.skin?;

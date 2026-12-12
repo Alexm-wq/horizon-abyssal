@@ -4,6 +4,7 @@ use crate::ledger::{
     ActiveEntry, LocationKey, PendingCollision, PlaceKey, SealedState, State, VehicleCounts,
     WatchedCounts,
 };
+use crate::shards::Shards;
 use horizon_core::provenance::{Actor, Cause, Destroy, MintSource, Minted, StackId};
 use std::{
     collections::{HashMap, HashSet},
@@ -857,13 +858,20 @@ pub(super) fn read_batch(version: u8, bytes: &[u8]) -> io::Result<(Batch, Vec<Re
     Ok((batch, records))
 }
 
-pub(super) fn snapshot(state: &State) -> io::Result<Vec<u8>> {
-    snapshot_as(state, SNAPSHOT_VERSION)
+pub(super) fn snapshot(
+    state: &State,
+    sealed_places: &Shards<PlaceKey, SealedState>,
+) -> io::Result<Vec<u8>> {
+    snapshot_as(state, sealed_places, SNAPSHOT_VERSION)
 }
 
 /// The payload of a snapshot in format `version` ([`SNAPSHOT_VERSION`], or 1 for tests that open
 /// a store as an earlier server wrote it).
-fn snapshot_as(state: &State, version: u8) -> io::Result<Vec<u8>> {
+fn snapshot_as(
+    state: &State,
+    sealed_places: &Shards<PlaceKey, SealedState>,
+    version: u8,
+) -> io::Result<Vec<u8>> {
     let mut out = Encode(Vec::with_capacity(state.active.len().saturating_mul(40)));
     out.u16(state.instance);
     out.u64(state.high_water_seq);
@@ -885,8 +893,8 @@ fn snapshot_as(state: &State, version: u8) -> io::Result<Vec<u8>> {
         out.len(items[entry.item.as_ref()])?;
         out.entry(entry)?;
     }
-    out.len(state.sealed_places.len())?;
-    for (place, saved) in &state.sealed_places {
+    out.len(sealed_places.len())?;
+    for (place, saved) in sealed_places {
         out.place(place)?;
         out.u8(saved.sealed.into());
         out.ids(&saved.ids)?;
@@ -911,8 +919,7 @@ fn snapshot_as(state: &State, version: u8) -> io::Result<Vec<u8>> {
         out.u64(id);
         out.place(place)?;
     }
-    let watched = state
-        .sealed_places
+    let watched = sealed_places
         .iter()
         .filter_map(|(place, saved)| Some((place, saved.watched.as_ref()?, &saved.vehicles)))
         .collect::<Vec<_>>();
@@ -1043,10 +1050,11 @@ pub(super) fn read_snapshot(bytes: &[u8], instance: u16) -> io::Result<(State, u
 const CRASH_VERSION: u8 = 4;
 const CRASH_VERSION_ONE_BINDING: u8 = 3;
 
-pub(super) fn crash_doubt(
+pub(super) fn crash_doubt<'a>(
     bound: u64,
     bindings: &[super::Binding],
-    places: &HashSet<PlaceKey>,
+    count: usize,
+    places: impl Iterator<Item = &'a PlaceKey>,
 ) -> io::Result<Vec<u8>> {
     let mut out = Encode(vec![CRASH_VERSION]);
     out.u64(bound);
@@ -1065,7 +1073,7 @@ pub(super) fn crash_doubt(
             }
         }
     }
-    out.len(places.len())?;
+    out.len(count)?;
     for place in places {
         out.place(place)?;
     }
@@ -1165,7 +1173,7 @@ mod tests {
         for version in [VERSION, SNAPSHOT_VERSION] {
             let mut bytes = vec![version];
             bytes.extend_from_slice(&5u64.to_le_bytes());
-            bytes.extend(snapshot_as(&state, version).unwrap());
+            bytes.extend(snapshot_as(&state, &state.sealed_places, version).unwrap());
             let (read, generation) = read_snapshot(&bytes, 1).unwrap();
             assert_eq!(generation, 5);
             assert_eq!(read.sealed_places.len(), places.len());

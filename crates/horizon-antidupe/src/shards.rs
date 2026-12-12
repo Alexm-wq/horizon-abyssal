@@ -1,10 +1,10 @@
 //! A map split into shards that share their storage until written: a copy only copies the shards'
 //! handles, and a write after a copy copies the one shard it touches.
 //!
-//! The checkpoint's snapshot is taken on the server thread at a save. Copying the sealed places
-//! one entry at a time cost 1.0 to 1.6 s on the live store of 2026-12-07 (951,501 places). That
-//! was the autosave stall. The writer drops its copy once the snapshot is on the disk, so the
-//! shards are unshared again long before the next save writes to them.
+//! Copying the sealed places one entry at a time on the server thread cost 1.0 to 1.6 s on the
+//! live store of 2026-12-07 (951,501 places). A checkpoint now writes the writer's own shadow
+//! state together with a shared copy of the ledger's sealed places and crash doubt (the places
+//! still to restore), which the writer drops once the snapshot is on the disk.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -69,6 +69,10 @@ impl<K: Hash + Eq + Clone, V: Clone> Shards<K, V> {
         for shard in self.shards.iter_mut() {
             Arc::make_mut(shard).retain(&mut keep);
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.shards.iter().all(|shard| shard.is_empty())
     }
 
     pub(crate) fn len(&self) -> usize {

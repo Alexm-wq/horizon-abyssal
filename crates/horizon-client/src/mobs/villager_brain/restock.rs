@@ -1,5 +1,6 @@
 //! Work-site restocking and the trading-player refresh event.
 use super::{Mob, MobEvent, MobWorld};
+use crate::merchant::Trader;
 
 /// `WorkAtPoi.start`'s restock.
 pub(in crate::mobs) fn restock_if_due(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
@@ -7,6 +8,22 @@ pub(in crate::mobs) fn restock_if_due(m: &mut Mob, w: &MobWorld, events: &mut Ve
         return;
     }
     let day = w.day_time.div_euclid(24000);
+    // `shouldRestock` asks `getOffers`, which rolls a never-traded villager's
+    // offers on the spot; the level does that roll (the brain has no trade
+    // data) and runs the counters and catch-up demand on them there.
+    if m.extra.trade.as_ref().is_none_or(|t| t.unset) {
+        m.extra
+            .trade
+            .get_or_insert_with(|| {
+                Box::new(Trader {
+                    unset: true,
+                    ..Default::default()
+                })
+            })
+            .unset = true;
+        events.push(MobEvent::VillagerRestock { mob: m.id });
+        return;
+    }
     if let Some(t) = m.extra.trade.as_mut() {
         let before = t.offers.clone();
         let before_restock = (t.last_restock, t.restocks_today);
@@ -92,6 +109,68 @@ mod tests {
         assert!(
             ran,
             "the prepared resource fixture must execute all three controls"
+        );
+    }
+
+    /// `WorkAtPoi.start` on a villager whose offers were never rolled:
+    /// `shouldRestock` asks `getOffers`, so the tick asks the level to roll
+    /// them (`VillagerRestock`) instead of skipping the restock altogether.
+    /// A profession change before the first roll keeps the experience.
+    #[test]
+    #[ignore = "daily"]
+    fn work_site_asks_the_level_to_roll_a_never_traded_villagers_offers() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
+        );
+        let ran = crate::mobs::world::with_resource_test_world(
+            &root,
+            &[],
+            true,
+            true,
+            |_, _| {},
+            |world, types| {
+                let mut world = world.clone();
+                world.game_time = 6000;
+                world.day_time = 2000;
+                let mut mob = Mob::new(
+                    78,
+                    Arc::new(types.types["minecraft:villager"].clone()),
+                    Vec3::ZERO,
+                    0.0,
+                );
+                let mut events = Vec::new();
+                restock_if_due(&mut mob, &world, &mut events);
+                assert!(
+                    matches!(events[..], [MobEvent::VillagerRestock { mob: 78 }]),
+                    "{events:?}"
+                );
+                let trade = mob.extra.trade.as_ref().unwrap();
+                assert!(trade.unset && trade.offers.is_empty() && trade.xp == 0);
+
+                let mut mob = Mob::new(
+                    79,
+                    Arc::new(types.types["minecraft:villager"].clone()),
+                    Vec3::ZERO,
+                    0.0,
+                );
+                mob.extra.trade = Some(Box::new(Trader {
+                    xp: 20,
+                    unset: true,
+                    ..Default::default()
+                }));
+                let mut events = Vec::new();
+                restock_if_due(&mut mob, &world, &mut events);
+                assert!(matches!(
+                    events[..],
+                    [MobEvent::VillagerRestock { mob: 79 }]
+                ));
+                let trade = mob.extra.trade.as_ref().unwrap();
+                assert!(trade.unset && trade.xp == 20);
+            },
+        );
+        assert!(
+            ran,
+            "the prepared resource fixture must execute both controls"
         );
     }
 }

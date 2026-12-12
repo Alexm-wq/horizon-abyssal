@@ -862,3 +862,70 @@ fn villager_registered_profession_keeps_a_guest_trade_screen_valid() {
         },
     );
 }
+
+/// `WorkAtPoi.start` on a never-traded villager: vanilla's `shouldRestock`
+/// asks `getOffers` (rolling the offers), then the new-day branch stamps
+/// `lastRestockGameTime` and `catchUpDemand` runs on the fresh offers —
+/// `2 - 0` missed restocks, each `updateDemand` taking demand from uses 0
+/// against `maxUses` 12 to -12 — while `restock` itself stays uncalled
+/// (nothing used yet), so the counter stays 0.
+#[test]
+#[ignore = "daily"]
+fn villager_work_restock_rolls_offers_and_catches_up_demand_for_a_never_traded_villager() {
+    fixture(
+        vec![ModEntry::new(
+            "engineer",
+            Box::new(Engineer {
+                valid: Arc::new(AtomicBool::new(true)),
+                key: "test:engineer",
+            }),
+        )]
+        .into(),
+        |game| {
+            let raw = Tag::compound([
+                ("id", Tag::String("minecraft:villager".into())),
+                (
+                    "Pos",
+                    Tag::List(vec![
+                        Tag::Double(0.5f64.to_bits()),
+                        Tag::Double(64.0f64.to_bits()),
+                        Tag::Double(0.5f64.to_bits()),
+                    ]),
+                ),
+                (
+                    "VillagerData",
+                    Tag::compound([
+                        ("profession", Tag::String("test:engineer".into())),
+                        ("type", Tag::String("minecraft:plains".into())),
+                        ("level", Tag::Int(1)),
+                    ]),
+                ),
+            ]);
+            let id = game.load_mob(raw, None).unwrap();
+            let index = game.mobs.iter().position(|mob| mob.id == id).unwrap();
+            assert!(
+                game.mobs[index].extra.trade.as_ref().is_none_or(|t| t.unset),
+                "never traded: no offers rolled yet"
+            );
+            game.world.game_time = 20000;
+            game.world.day_time = 2000;
+            game.merchant_restock_offers(id);
+            let trade = game.mobs[index].extra.trade.as_ref().unwrap();
+            assert!(!trade.unset);
+            assert_eq!(trade.offers.len(), 1);
+            assert_eq!(&*trade.offers[0].result.item, "minecraft:iron_ingot");
+            assert_eq!(trade.offers[0].base_cost_a.stack.count, 3);
+            assert_eq!(trade.offers[0].uses, 0);
+            assert_eq!(trade.offers[0].demand, -24);
+            assert_eq!(trade.last_restock, 20000);
+            assert_eq!(trade.check_day, 0);
+            assert_eq!(trade.restocks_today, 0);
+            // The same work tick does not catch up twice.
+            game.merchant_restock_offers(id);
+            let trade = game.mobs[index].extra.trade.as_ref().unwrap();
+            assert_eq!(trade.offers[0].demand, -24);
+            assert_eq!(trade.last_restock, 20000);
+            assert_eq!(trade.restocks_today, 0);
+        },
+    );
+}

@@ -297,10 +297,22 @@ impl Game<'_> {
         if let Some(loaded) = horizon_client::entity_nbt::cushion_from_nbt(&raw, id) {
             cushion = loaded;
         }
-        let position = cushion.position;
-        let attached = cushion.pos;
+        // `CushionItem.useOn` snaps the configured cushion to the clicked
+        // placement (`snapTo(pos, Direction.fromYRot(rotation).toYRot(), 0)`)
+        // after `createDefaultStackConfig`: a `Pos`/`Rotation`/`block_pos` in
+        // the entity_data does not move it, its other fields still apply.
+        cushion.position = position;
+        cushion.pos = attached;
+        cushion.yaw = snap_yaw(self.yaw);
         if let horizon_core::nbt::Tag::Compound(map) = &mut raw {
             map.remove(&"UUID".into());
+            map.insert(
+                "Rotation".into(),
+                horizon_core::nbt::Tag::List(vec![
+                    horizon_core::nbt::Tag::Float(cushion.yaw.to_bits()),
+                    horizon_core::nbt::Tag::Float(0.0f32.to_bits()),
+                ]),
+            );
         }
         // The item's `entity_data` is a compound `Entity.load` reads, `Tags` included.
         Self::normalize_loaded_tags(&mut raw);

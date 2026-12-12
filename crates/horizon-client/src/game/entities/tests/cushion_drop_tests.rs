@@ -139,6 +139,7 @@ fn a_placed_cushion_keeps_its_stacks_custom_name() {
 fn a_placed_cushion_keeps_its_stacks_entity_data() {
     let mut game = game();
     game.creative = true;
+    game.yaw = 100.0;
     let mut stack = named_stack();
     stack.data_mut().set_other(
         "minecraft:entity_data",
@@ -147,10 +148,42 @@ fn a_placed_cushion_keeps_its_stacks_entity_data() {
             ("CustomName", Tag::String("DataSeat".into())),
             ("color", Tag::String("red".into())),
             ("Tags", Tag::List(vec![Tag::String("spawned".into())])),
+            (
+                "Pos",
+                Tag::List(vec![
+                    Tag::Double(100.5f64.to_bits()),
+                    Tag::Double(64.0f64.to_bits()),
+                    Tag::Double(100.5f64.to_bits()),
+                ]),
+            ),
+            (
+                "Rotation",
+                Tag::List(vec![
+                    Tag::Float(75.0f32.to_bits()),
+                    Tag::Float(20.0f32.to_bits()),
+                ]),
+            ),
+            ("block_pos", Tag::IntArray(vec![100, 64, 100])),
         ])),
     );
     assert!(game.place_cushion(&top_hit(), &stack));
     let cushion = &game.cushions[0];
+    // `CushionItem.useOn` snaps to the clicked placement after configuring:
+    // the entity_data Pos/Rotation/block_pos do not move it.
+    assert_eq!(cushion.position, Vec3::new(AT[0], AT[1], AT[2]));
+    assert_eq!(cushion.pos, [4, 200, 4]);
+    assert_eq!(cushion.yaw, 90.0, "yaw 100 snaps to the nearest 90");
+    assert_eq!(
+        game.persist
+            .raw
+            .get(&cushion.id)
+            .and_then(|raw| raw.get("Rotation")),
+        Some(&Tag::List(vec![
+            Tag::Float(90.0f32.to_bits()),
+            Tag::Float(0.0f32.to_bits())
+        ])),
+        "and the snap yaw with pitch 0 is what a save writes"
+    );
     assert_eq!(
         cushion.custom_name,
         Some(Tag::String("DataSeat".into())),

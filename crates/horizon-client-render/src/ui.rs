@@ -1478,6 +1478,30 @@ impl Caret {
             rgba(224, 224, 224, 255),
         );
     }
+    /// [`Self::draw`] with the pointer's hover over the field
+    /// (`EditBox.handleCursor`, as [`EditBox::draw_hovered`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_hovered(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        (id, value, max): (crate::clipboard::FieldId, &str, usize),
+        rect: [f32; 4],
+        focused: bool,
+        focused_at: Instant,
+        hovered: bool,
+    ) {
+        self.draw_color_hovered(
+            batch,
+            atlas,
+            (id, value, max),
+            rect,
+            focused,
+            focused_at,
+            rgba(224, 224, 224, 255),
+            hovered,
+        );
+    }
     /// [`Self::draw`] with the text in `color` (`EditBox.setTextColor`): the
     /// settings tab turns an invalid Realm name red.
     #[allow(clippy::too_many_arguments)]
@@ -1490,6 +1514,30 @@ impl Caret {
         focused: bool,
         focused_at: Instant,
         color: u32,
+    ) {
+        self.draw_color_hovered(
+            batch,
+            atlas,
+            (id, value, max),
+            rect,
+            focused,
+            focused_at,
+            color,
+            false,
+        );
+    }
+    /// [`Self::draw_color`] with the pointer's hover over the field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_color_hovered(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        (id, value, max): (crate::clipboard::FieldId, &str, usize),
+        rect: [f32; 4],
+        focused: bool,
+        focused_at: Instant,
+        color: u32,
+        hovered: bool,
     ) {
         let mut idle;
         let edit = if focused {
@@ -1506,7 +1554,7 @@ impl Caret {
         if edit.focused_at < focused_at {
             edit.focused_at = focused_at;
         }
-        edit.draw(batch, atlas, None);
+        edit.draw_hovered(batch, atlas, None, hovered);
     }
 }
 
@@ -1528,37 +1576,6 @@ pub fn append_field(
     invert_text: bool,
     focused_ms: u128,
 ) {
-    append_field_hovered(
-        batch,
-        atlas,
-        value,
-        (x, y, width),
-        (color, shadow),
-        max_chars,
-        selected,
-        invert_text,
-        focused_ms,
-        false,
-    );
-}
-
-/// [`append_field`] with the pointer's hover over the field: an append-only
-/// field takes input, so a hovered one asks for the I-beam
-/// (`EditBox.handleCursor`).
-#[allow(clippy::too_many_arguments)]
-pub fn append_field_hovered(
-    batch: &mut HudBatch,
-    atlas: &HudAtlas,
-    value: &str,
-    (x, y, width): (f32, f32, f32),
-    (color, shadow): (u32, bool),
-    max_chars: usize,
-    selected: bool,
-    invert_text: bool,
-    focused_ms: u128,
-    hovered: bool,
-) {
-    crate::widgets::text_cursor(hovered, true);
     let mut cursor_x = x;
     if !value.is_empty() {
         batch.text(atlas, value, x, y, color, shadow);
@@ -2774,36 +2791,30 @@ mod tests {
         let _ = take_cursor();
         edit.draw(&mut HudBatch::scratch([640, 480]), &atlas, None);
         assert_eq!(take_cursor(), Cursor::Arrow);
-        // An append-only field takes input: hovered asks for the I-beam.
-        for (hovered, want) in [(true, Cursor::Ibeam), (false, Cursor::Arrow)] {
+        // A field held by `Caret` (a screen keeping its value as a `String`)
+        // asks through its hovered draw the same way.
+        fn draw_caret(caret: &mut Caret, value: &str, atlas: &HudAtlas, hovered: bool) -> Cursor {
             let _ = take_cursor();
-            append_field_hovered(
+            caret.draw_hovered(
                 &mut HudBatch::scratch([640, 480]),
-                &atlas,
-                "abc",
-                (10.0, 20.0, 80.0),
-                (u32::MAX, true),
-                50,
-                false,
+                atlas,
+                (("caret-test", 0), value, 50),
+                [10.0, 10.0, 100.0, 20.0],
                 true,
-                0,
+                Instant::now(),
                 hovered,
             );
-            assert_eq!(take_cursor(), want);
+            take_cursor()
         }
-        let _ = take_cursor();
-        append_field(
-            &mut HudBatch::scratch([640, 480]),
-            &atlas,
-            "abc",
-            (10.0, 20.0, 80.0),
-            (u32::MAX, true),
-            50,
-            false,
-            true,
-            0,
+        let mut caret = Caret::default();
+        let mut value = "abc".to_owned();
+        assert_eq!(draw_caret(&mut caret, &value, &atlas, true), Cursor::Ibeam);
+        assert_eq!(draw_caret(&mut caret, &value, &atlas, false), Cursor::Arrow);
+        caret.edit(("caret-test", 0), &mut value, 50, |e| e.editable = false);
+        assert_eq!(
+            draw_caret(&mut caret, &value, &atlas, true),
+            Cursor::NotAllowed
         );
-        assert_eq!(take_cursor(), Cursor::Arrow);
     }
     #[test]
     fn held_scrollbars_follow_the_pointer_and_stop_at_the_ends() {

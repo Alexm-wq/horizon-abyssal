@@ -977,21 +977,33 @@ impl Game<'_> {
                         // indirect; a datapack effect without that
                         // requirement applies.
                         if hurt_at.is_some() {
-                            self.mob_post_attack(
-                                id,
-                                Some(Who::Player),
-                                Some("minecraft:trident"),
-                                Some("minecraft:trident"),
-                            );
                             let stack = t.stack.clone();
-                            self.item_post_attack(
-                                &stack,
-                                Who::Mob(id),
-                                Some(Who::Player),
-                                "minecraft:trident",
-                                "minecraft:trident",
-                                t.guest.is_none(),
-                            );
+                            // Both loops answer the thrower, so a guest's
+                            // run as them (`thrower_hit`): the victim's
+                            // Thorns lands on the guest, not this game's
+                            // player, and once they have left neither runs.
+                            let post = |g: &mut Self| {
+                                g.mob_post_attack(
+                                    id,
+                                    Some(Who::Player),
+                                    Some("minecraft:trident"),
+                                    Some("minecraft:trident"),
+                                );
+                                g.item_post_attack(
+                                    &stack,
+                                    Who::Mob(id),
+                                    Some(Who::Player),
+                                    "minecraft:trident",
+                                    "minecraft:trident",
+                                    t.guest.is_none(),
+                                );
+                            };
+                            match t.guest.filter(|c| self.lan_acting != Some(*c)) {
+                                Some(conn) => {
+                                    self.as_guest(conn, post);
+                                }
+                                None => post(self),
+                            }
                         }
                         if hurt_at.is_some()
                             && let Some(m) = self.mobs.iter().find(|m| m.id == id)

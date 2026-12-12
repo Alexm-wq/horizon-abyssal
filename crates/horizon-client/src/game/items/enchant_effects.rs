@@ -461,7 +461,9 @@ impl Game<'_> {
     /// source, while a datapack effect without that requirement applies),
     /// and its bursts on the attacker when `bursts` (the attacker is this
     /// game's player) says they land here. No attacker (`None`, an
-    /// ownerless trident) still runs the item's loop.
+    /// ownerless trident) still runs the item's loop. A mod's own kind
+    /// answers only through the `enchant_effect` hook, whose acting player
+    /// is the weapon's owner: a mob-owned or ownerless hit queues none.
     pub(super) fn item_post_attack(
         &mut self,
         stack: &ItemStack,
@@ -550,9 +552,12 @@ impl Game<'_> {
                     continue;
                 }
                 // A mod's own kind: its hook answers, after this loop (the
-                // stations borrow is held here).
+                // stations borrow is held here), but only for a player's
+                // weapon — the hook's acting player is its owner.
                 if own {
-                    if let Some(data) = def.native_post_attack.get(&effect_index) {
+                    if matches!(attacker, Some(Who::Player))
+                        && let Some(data) = def.native_post_attack.get(&effect_index)
+                    {
                         hook_calls.push((id.to_string(), kind_of, data.clone(), *level));
                     }
                 } else if kind_of == "minecraft:ignite" {
@@ -580,7 +585,7 @@ impl Game<'_> {
                 .mobs
                 .get(mob)
                 .map(|m| [m.position.x, m.position.y, m.position.z]);
-            self.post_attack_bursts(stack, &kind, origin);
+            self.post_attack_bursts(stack, &kind, origin, attacker_kind.as_deref(), direct);
         }
     }
     /// `EnchantmentHelper.doPostPiercingAttackEffects`: the
@@ -703,12 +708,17 @@ impl Game<'_> {
     }
     /// `minecraft:post_attack` explode effects on the attacker (wind burst):
     /// a burst at the player's feet that only knocks back and triggers
-    /// blocks (`ExplodeEffect` with `block_interaction: trigger`).
+    /// blocks (`ExplodeEffect` with `block_interaction: trigger`). The
+    /// requirements see the hit's own context (`attacker`/`direct` of the
+    /// damage: a melee hit is direct, a trident's is not), as the loop that
+    /// called this resolved it.
     pub(super) fn post_attack_bursts(
         &mut self,
         held: &ItemStack,
         victim: &str,
         origin: Option<[f64; 3]>,
+        attacker: Option<&str>,
+        direct: &str,
     ) {
         let Some(p) = self.player.as_ref() else {
             return;
@@ -718,9 +728,9 @@ impl Game<'_> {
         let feet = [p.position.x, p.position.y, p.position.z];
         let ctx = EffectContext {
             this: Some(victim),
-            attacker: Some("minecraft:player"),
-            direct_attacker: Some("minecraft:player"),
-            is_direct: true,
+            attacker,
+            direct_attacker: Some(direct),
+            is_direct: attacker.is_some_and(|a| a == direct),
             items: Some(world_items!(self)),
             direct_motion: Some(motion),
             // `Enchantment.damageContext`: ORIGIN is the victim's position.

@@ -1347,8 +1347,8 @@ fn is_air_hover_candidate(played: &Played, exempt: bool) -> bool {
                 | Played::FLYING
                 | Played::RIDING)
             == 0
-        // The replay may have landed while the client is still airborne. The move's ground flag
-        // distinguishes that case from a player who is actually standing on the replay's floor.
+        // `Played::ground` records agreement between the client flag and the replay state, so
+        // compare it with the replay's ground bit to recover the client's claimed flag.
         && played.ground != (played.state & Played::GROUND != 0)
         && played.client[1] >= -0.02
         && played.client[1] <= 0.10

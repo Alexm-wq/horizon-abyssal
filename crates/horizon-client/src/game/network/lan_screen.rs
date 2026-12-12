@@ -1172,7 +1172,8 @@ impl Game<'_> {
                 rgba(0xDF, 0x50, 0x50, 255)
             };
             let mark = widgets::narratables_mark();
-            o.port.draw(batch, atlas, None);
+            let hovered = o.port.hovered_at(cursor);
+            o.port.draw_hovered(batch, atlas, None, hovered);
             // updatePortControlsState: the box is active with LAN only.
             let lan = o.lan;
             widgets::last_narratable(|n| {

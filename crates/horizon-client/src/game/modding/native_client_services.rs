@@ -107,7 +107,8 @@ impl Game<'_> {
         edit.text_color = rgba(r, g, b, a);
         edit.suggestion = field.suggestion.clone();
         edit.message = field.message.clone();
-        edit.draw_with_caret(batch, &self.gui.atlas, None, field.caret_shown);
+        let hovered = edit.hovered_at(self.cursor);
+        edit.draw_with_caret_hovered(batch, &self.gui.atlas, None, field.caret_shown, hovered);
         let (scroll, edges) = edit.shown_edges(&self.gui.atlas);
         TextFieldLayout::new(scroll, edges)
     }

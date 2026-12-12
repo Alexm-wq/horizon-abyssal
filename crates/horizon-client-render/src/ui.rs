@@ -1528,6 +1528,37 @@ pub fn append_field(
     invert_text: bool,
     focused_ms: u128,
 ) {
+    append_field_hovered(
+        batch,
+        atlas,
+        value,
+        (x, y, width),
+        (color, shadow),
+        max_chars,
+        selected,
+        invert_text,
+        focused_ms,
+        false,
+    );
+}
+
+/// [`append_field`] with the pointer's hover over the field: an append-only
+/// field takes input, so a hovered one asks for the I-beam
+/// (`EditBox.handleCursor`).
+#[allow(clippy::too_many_arguments)]
+pub fn append_field_hovered(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    value: &str,
+    (x, y, width): (f32, f32, f32),
+    (color, shadow): (u32, bool),
+    max_chars: usize,
+    selected: bool,
+    invert_text: bool,
+    focused_ms: u128,
+    hovered: bool,
+) {
+    crate::widgets::text_cursor(hovered, true);
     let mut cursor_x = x;
     if !value.is_empty() {
         batch.text(atlas, value, x, y, color, shadow);
@@ -1810,8 +1841,29 @@ impl EditBox {
     }
     /// Draw the field; `format` styles the visible text (command colouring).
     pub fn draw(&mut self, batch: &mut HudBatch, atlas: &HudAtlas, format: Option<&Text>) {
+        self.draw_hovered(batch, atlas, format, false);
+    }
+    /// Whether GUI `cursor` is over the field: its frame where it has one
+    /// (a borderless box drawn in a frame of its own), else its bounds
+    /// (`AbstractWidget.isMouseOver`).
+    pub fn hovered_at(&self, cursor: (f32, f32)) -> bool {
+        let rect = self
+            .frame
+            .unwrap_or([self.x, self.y, self.width, self.height]);
+        hovered(cursor, rect[0], rect[1], rect[2], rect[3])
+    }
+    /// [`Self::draw`] with the pointer's hover over the field: a hovered box
+    /// asks for the I-beam, or the forbidden sign when it takes no input
+    /// (`EditBox.handleCursor`); not hovered asks for nothing.
+    pub fn draw_hovered(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        format: Option<&Text>,
+        hovered: bool,
+    ) {
         let caret = self.cursor_visible();
-        self.draw_with_caret(batch, atlas, format, caret);
+        self.draw_with_caret_hovered(batch, atlas, format, caret, hovered);
     }
     /// The first character shown (`EditBox.displayPos`): a field kept outside the box (a
     /// mod's) hands back the scroll its last draw answered.
@@ -1837,7 +1889,18 @@ impl EditBox {
         format: Option<&Text>,
         caret: bool,
     ) {
-        self.draw_skinned_caret(batch, atlas, format, caret, None);
+        self.draw_with_caret_hovered(batch, atlas, format, caret, false);
+    }
+    /// [`Self::draw_with_caret`] with the pointer's hover over the field.
+    pub fn draw_with_caret_hovered(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        format: Option<&Text>,
+        caret: bool,
+        hovered: bool,
+    ) {
+        self.draw_skinned_caret(batch, atlas, format, caret, None, hovered);
     }
     /// Draw with a custom nine-slice background and the field's own caret blink.
     pub fn draw_with_skin(
@@ -1847,8 +1910,19 @@ impl EditBox {
         format: Option<&Text>,
         skin: Option<&str>,
     ) {
+        self.draw_with_skin_hovered(batch, atlas, format, skin, false);
+    }
+    /// [`Self::draw_with_skin`] with the pointer's hover over the field.
+    pub fn draw_with_skin_hovered(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        format: Option<&Text>,
+        skin: Option<&str>,
+        hovered: bool,
+    ) {
         let caret = self.cursor_visible();
-        self.draw_skinned_caret(batch, atlas, format, caret, skin);
+        self.draw_skinned_caret(batch, atlas, format, caret, skin, hovered);
     }
     fn draw_skinned_caret(
         &mut self,
@@ -1857,7 +1931,9 @@ impl EditBox {
         format: Option<&Text>,
         caret: bool,
         skin: Option<&str>,
+        hovered: bool,
     ) {
+        crate::widgets::text_cursor(hovered, self.editable);
         self.layout(atlas);
         // The focus outline and a press go round the box's frame where it has one.
         let rect = self
@@ -2667,6 +2743,67 @@ mod tests {
         );
         let bar = b.vertices.len() as u32 - 6..b.vertices.len() as u32;
         assert_eq!(span(&b, &bar), (end - 1.0, end, 19.0, 30.0));
+    }
+    #[test]
+    fn a_hovered_field_requests_its_cursor_and_an_unhovered_one_none() {
+        use crate::widgets::{Cursor, take_cursor};
+        let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+            (Path::new("/nonexistent/horizon-test-assets")).to_owned(),
+        ))
+        .unwrap();
+        let mut edit = EditBox::new(10.0, 10.0, 100.0, 20.0);
+        edit.set_value("abc");
+        // Hover is the bounds, or the frame where the box is drawn in one.
+        assert!(edit.hovered_at((15.0, 15.0)));
+        assert!(!edit.hovered_at((5.0, 15.0)));
+        edit.frame = Some([0.0, 0.0, 50.0, 10.0]);
+        assert!(edit.hovered_at((40.0, 5.0)));
+        assert!(!edit.hovered_at((60.0, 15.0)));
+        edit.frame = None;
+        let draw = |edit: &mut EditBox, hovered: bool| {
+            let _ = take_cursor();
+            edit.draw_hovered(&mut HudBatch::scratch([640, 480]), &atlas, None, hovered);
+            take_cursor()
+        };
+        assert_eq!(draw(&mut edit, true), Cursor::Ibeam);
+        assert_eq!(draw(&mut edit, false), Cursor::Arrow);
+        // A read-only box asks for the forbidden sign instead.
+        edit.editable = false;
+        assert_eq!(draw(&mut edit, true), Cursor::NotAllowed);
+        // The plain draw asks for nothing, hovered or not.
+        let _ = take_cursor();
+        edit.draw(&mut HudBatch::scratch([640, 480]), &atlas, None);
+        assert_eq!(take_cursor(), Cursor::Arrow);
+        // An append-only field takes input: hovered asks for the I-beam.
+        for (hovered, want) in [(true, Cursor::Ibeam), (false, Cursor::Arrow)] {
+            let _ = take_cursor();
+            append_field_hovered(
+                &mut HudBatch::scratch([640, 480]),
+                &atlas,
+                "abc",
+                (10.0, 20.0, 80.0),
+                (u32::MAX, true),
+                50,
+                false,
+                true,
+                0,
+                hovered,
+            );
+            assert_eq!(take_cursor(), want);
+        }
+        let _ = take_cursor();
+        append_field(
+            &mut HudBatch::scratch([640, 480]),
+            &atlas,
+            "abc",
+            (10.0, 20.0, 80.0),
+            (u32::MAX, true),
+            50,
+            false,
+            true,
+            0,
+        );
+        assert_eq!(take_cursor(), Cursor::Arrow);
     }
     #[test]
     fn held_scrollbars_follow_the_pointer_and_stop_at_the_ends() {

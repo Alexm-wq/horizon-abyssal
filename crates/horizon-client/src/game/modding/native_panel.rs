@@ -709,7 +709,8 @@ impl Game<'_> {
             rgba(224, 224, 224, 255)
         };
         let mut search = search.clone();
-        search.draw_with_skin(batch, &self.gui.atlas, None, skin);
+        let hovered = search.hovered_at(cursor);
+        search.draw_with_skin_hovered(batch, &self.gui.atlas, None, skin, hovered);
         self.panel.search = Some(search);
         if let Some(rect @ [x, y, width, height]) = layout.settings {
             let hovered = inside(cursor, rect);

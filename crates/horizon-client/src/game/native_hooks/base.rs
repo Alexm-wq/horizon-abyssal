@@ -5197,6 +5197,7 @@ mod held_break_slot_tests {
         // `hurtAndBreak(1, player, hand.asEquipmentSlot())`: the default
         // break slot is the acting hand's, explicit or not.
         for (explicit, event) in [(true, 48), (false, 48)] {
+            game.guest_equipment_breaks.clear();
             let mut tool = ItemStack::new("minecraft:flint_and_steel", 1);
             tool.damage = max - 1;
             game.offhand = Some(tool);
@@ -5207,16 +5208,17 @@ mod held_break_slot_tests {
             }
             assert!(game.offhand.is_none());
             assert_eq!(game.inventory[game.selected], Some(main.clone()));
-            assert_eq!(*game.guest_equipment_breaks.last().unwrap(), event);
+            assert_eq!(game.guest_equipment_breaks, [event]);
         }
         // The main hand acting still reports the main-hand slot.
+        game.guest_equipment_breaks.clear();
         game.hand = Hand::Main;
         let mut tool = ItemStack::new("minecraft:flint_and_steel", 1);
         tool.damage = max - 1;
         game.inventory[game.selected] = Some(tool);
         game.damage_held(1);
         assert!(game.inventory[game.selected].is_none());
-        assert_eq!(*game.guest_equipment_breaks.last().unwrap(), 47);
+        assert_eq!(game.guest_equipment_breaks, [47]);
         game.inventory[game.selected] = Some(main);
         game.hand = Hand::Off;
         game.set_mode_id(1);

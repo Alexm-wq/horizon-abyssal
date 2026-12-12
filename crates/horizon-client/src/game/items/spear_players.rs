@@ -7,7 +7,7 @@
 //! (`attackVisualEffects`, `itemAttackInteraction`, `damageStatsAndHearts`,
 //! the exhaustion, and the hit's feedback) follows as the attacker again.
 use super::{Game, lan_pvp::Victim};
-use horizon_client::{health::HurtSource, spear::Kinetic, text::Text};
+use horizon_client::{health::HurtSource, items::ItemStack, spear::Kinetic, text::Text};
 use horizon_core::geometry::{Aabb, Vec3};
 
 /// Another player a spear can reach in the acting player's turn, taken from
@@ -56,6 +56,10 @@ pub(super) struct PlayerStab {
     disable_blocking: f32,
     item: Option<Text>,
     ignite: f32,
+    /// `Player.stabAttack`'s captured `weaponItem` (`getItemBySlot(slot)` at
+    /// the stab's start): the attacker's side of this stab reads this stack,
+    /// not whatever the hand holds when the stab lands.
+    weapon: Option<ItemStack>,
 }
 
 /// The stabs of one charge tick or one jab on players.
@@ -83,6 +87,8 @@ struct Landed {
     feet: [f64; 3],
     width: f64,
     height: f64,
+    /// The stab's captured weapon stack (see `PlayerStab::weapon`).
+    weapon: Option<ItemStack>,
 }
 
 /// A spear's push on a player as the native hooks name it.
@@ -218,6 +224,7 @@ impl Game<'_> {
                     .and_then(|host| host.hub.guest(victim))
                     .map(|g| g.position),
             ),
+            weapon: self.held().cloned(),
         })
     }
 
@@ -323,6 +330,7 @@ impl Game<'_> {
                     feet,
                     width,
                     height,
+                    weapon: s.weapon.clone(),
                 };
                 (landed, thorns)
             })
@@ -338,20 +346,26 @@ impl Game<'_> {
     /// mob's stab gave it already.
     fn after_player_stabs(&mut self, batch: &StabBatch, landed: &[Landed]) {
         let mut affected = false;
+        // Once wear (or a post-attack effect) breaks or replaces the captured
+        // weapon, a later stab's `Player.stabAttack` would capture the empty
+        // hand in vanilla, so its weapon side does not run.
+        let mut weapon_gone = false;
         for l in landed.iter().filter(|l| l.affected) {
             affected = true;
             // attackVisualEffects: no attack sound, the enchantments' magic crit.
             if l.magic {
                 self.critical_hit(self.lan_acting, l.id, l.feet, l.width, l.height, true);
             }
-            // itemAttackInteraction: hurtEnemy (statistic, wear), and the
-            // post-attack enchantments when the target was hurt.
-            if let Some(stack) = self.held().cloned() {
+            // itemAttackInteraction on the stack `stabAttack` captured for
+            // this stab: hurtEnemy (statistic, wear), and the post-attack
+            // enchantments when the target was hurt.
+            if !weapon_gone && let Some(stack) = &l.weapon {
                 self.award_stat("used", &stack.item, 1);
                 if l.hurt {
-                    self.post_attack_bursts(&stack, "minecraft:player", Some(l.feet));
+                    self.post_attack_bursts(stack, "minecraft:player", Some(l.feet));
                 }
-                self.weapon_wear(&stack);
+                self.weapon_wear(stack);
+                weapon_gone = !self.held().is_some_and(|held| held.item == stack.item);
             }
             self.damage_stats_and_hearts(l.actual, l.feet, l.height);
             if let Some(p) = self.player.as_mut()
@@ -368,5 +382,70 @@ impl Game<'_> {
         } else {
             self.play_at_feet(batch.kinetic.hit_sound);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn landed(weapon: Option<ItemStack>) -> Landed {
+        Landed {
+            hurt: false,
+            magic: false,
+            affected: true,
+            actual: 0.0,
+            id: 7,
+            feet: [0.0, 64.0, 0.0],
+            width: 0.6,
+            height: 1.8,
+            weapon,
+        }
+    }
+
+    fn batch() -> StabBatch {
+        StabBatch {
+            attacker: 12,
+            kinetic: Kinetic::of("minecraft:iron_spear").unwrap(),
+            charge: true,
+            felt: true,
+            stabs: Vec::new(),
+        }
+    }
+
+    /// `Player.stabAttack` captures its weapon at the stab's start, so when
+    /// the hand holds something else by the time the stab lands, the used
+    /// statistic and its wear still belong to the captured spear; the next
+    /// stab in the batch captures the empty (replaced) hand in vanilla and
+    /// counts nothing more.
+    #[test]
+    #[ignore = "daily"]
+    fn player_stab_awards_the_captured_weapon_not_the_swapped_hand() {
+        let mut game = crate::game::native_machines::tests::server_game();
+        game.creative = false;
+        *game.held_mut() = Some(ItemStack::new("minecraft:stick", 1));
+        let spear = ItemStack::new("minecraft:iron_spear", 1);
+        let landed = [landed(Some(spear.clone())), landed(Some(spear))];
+        game.after_player_stabs(&batch(), &landed);
+        assert_eq!(game.stats.get("used", "minecraft:iron_spear"), 1);
+        assert_eq!(game.stats.get("used", "minecraft:stick"), 0);
+    }
+
+    /// A spear that breaks on the first stab's wear is the emptied stack for
+    /// the next stab in vanilla: one used count for the batch, not one per
+    /// victim.
+    #[test]
+    #[ignore = "daily"]
+    fn player_stab_breaking_its_spear_counts_once_for_the_batch() {
+        let mut game = crate::game::native_machines::tests::server_game();
+        game.creative = false;
+        let max_damage = game.items().get("minecraft:iron_spear").unwrap().max_damage;
+        let mut spear = ItemStack::new("minecraft:iron_spear", 1);
+        spear.damage = max_damage - 1;
+        *game.held_mut() = Some(spear.clone());
+        let landed = [landed(Some(spear.clone())), landed(Some(spear))];
+        game.after_player_stabs(&batch(), &landed);
+        assert!(game.held().is_none());
+        assert_eq!(game.stats.get("used", "minecraft:iron_spear"), 1);
     }
 }

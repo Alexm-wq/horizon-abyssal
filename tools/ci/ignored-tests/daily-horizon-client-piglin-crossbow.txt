@@ -1,0 +1,5 @@
+# A crossbow piglin's fight walk stops at projectile range less the margin
+# (`BehaviorUtils.isWithinAttackRange`), and its crossbow charges from the
+# full range while walking in; using prepared vanilla resources.
+horizon-client-lib mobs::piglin::target_priority_tests::a_crossbow_piglin_stops_walking_at_projectile_range_but_a_brute_does_not lib daily resources
+horizon-client-lib mobs::illager::tests::the_piglin_crossbow_charges_while_walking_in_and_stops_at_seven_blocks lib daily resources

@@ -451,9 +451,15 @@ enum Crossbow {
 }
 /// `RangedCrossbowAttackGoal`.
 #[derive(Clone, Debug)]
-struct CrossbowAttack {
+pub struct CrossbowAttack {
     speed: f64,
     radius_sqr: f64,
+    /// Brain (`CrossbowAttack` behaviour) users only: the walk stops at
+    /// `BehaviorUtils.isWithinAttackRange(body, target, 1)`, one block
+    /// inside the charge range, and movement is the fight activity's walk
+    /// target (set whenever the target is unseen or beyond it), not the
+    /// goal's see-time and attack-delay rules. Goal users keep `None`.
+    walk_stop_sqr: Option<f64>,
     state: Crossbow,
     see_time: i32,
     attack_delay: i32,
@@ -466,6 +472,7 @@ impl CrossbowAttack {
         Self {
             speed,
             radius_sqr: radius * radius,
+            walk_stop_sqr: None,
             state: Crossbow::Uncharged,
             see_time: 0,
             attack_delay: 0,
@@ -474,9 +481,18 @@ impl CrossbowAttack {
         }
     }
 }
-/// The crossbow goal for other crossbow users (piglins).
-pub fn crossbow_goal(speed: f64, radius: f64) -> impl Goal {
-    CrossbowAttack::new(speed, radius)
+/// The crossbow goal for other crossbow users (piglins). A piglin's fight
+/// activity pairs the `CrossbowAttack` behaviour (it charges within the
+/// crossbow's default projectile range, `isWithinAttackRange` margin 0)
+/// with `SetWalkTargetFromAttackTargetIfTargetOutOfReach`, which keeps the
+/// walk going until the target is within that range less its margin of 1:
+/// so the piglin walks and charges between the two, and stops at the
+/// inner one.
+pub fn crossbow_goal(speed: f64, radius: f64) -> CrossbowAttack {
+    CrossbowAttack {
+        walk_stop_sqr: Some((radius - 1.0) * (radius - 1.0)),
+        ..CrossbowAttack::new(speed, radius)
+    }
 }
 /// `CrossbowItem.getChargeDuration` (25 ticks, 5 fewer per level of Quick Charge).
 pub fn charge_ticks(m: &Mob) -> i32 {
@@ -610,11 +626,18 @@ impl Goal for CrossbowAttack {
         }
         self.see_time += if sees { 1 } else { -1 };
         let d2 = m.distance_sqr(t.position);
-        let needs_to_move = (d2 > self.radius_sqr || self.see_time < 5) && self.attack_delay == 0;
+        // The brain walk target stands while the target is unseen or beyond
+        // the stop range; the goal walks until it has seen the target for
+        // five ticks inside its radius, and rests while its attack delay
+        // runs.
+        let needs_to_move = match self.walk_stop_sqr {
+            Some(stop_sqr) => !sees || d2 > stop_sqr,
+            None => (d2 > self.radius_sqr || self.see_time < 5) && self.attack_delay == 0,
+        };
         if needs_to_move {
             self.path_delay -= 1;
             if self.path_delay <= 0 {
-                let speed = if self.state == Crossbow::Uncharged {
+                let speed = if self.walk_stop_sqr.is_some() || self.state == Crossbow::Uncharged {
                     self.speed
                 } else {
                     self.speed * 0.5
@@ -630,7 +653,14 @@ impl Goal for CrossbowAttack {
         match self.state {
             Crossbow::Uncharged => {
                 // `startUsingItem`: the sounds come from the item as it is used.
-                if !needs_to_move {
+                // The brain behaviour charges within its range even while
+                // the walk target still stands (between the two ranges);
+                // the goal charges only once it need not move.
+                let in_range = match self.walk_stop_sqr {
+                    Some(_) => sees && d2 <= self.radius_sqr,
+                    None => !needs_to_move,
+                };
+                if in_range {
                     self.state = Crossbow::Charging;
                     m.extra.flag = true;
                     m.extra.using_item = 0;
@@ -1232,6 +1262,64 @@ mod tests {
                 );
                 assert_eq!(shot, Some((Hostile, 1.0)), "quick charge {quick_charge}");
             }
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// A piglin's fight activity pairs the brain `CrossbowAttack`
+    /// behaviour with `SetWalkTargetFromAttackTargetIfTargetOutOfReach`:
+    /// it starts charging within the crossbow's range (8) while the walk
+    /// target still stands, and the walk stops one block inside that
+    /// (`isWithinAttackRange` margin 1), so seven and a half blocks out it
+    /// charges and walks, and six blocks out it stands charging.
+    #[test]
+    #[ignore = "daily"]
+    fn the_piglin_crossbow_charges_while_walking_in_and_stops_at_seven_blocks() {
+        use crate::mobs::world::{test_player, with_test_world};
+        let ran = with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:piglin"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.extra
+                .set_main_hand_stack(Some(ItemStack::new("minecraft:crossbow", 1)));
+            m.ai.target = Some(Who::Player);
+            let mut goal = crossbow_goal(1.0, 8.0);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            // Seven and a half blocks out: inside the charge range, outside
+            // the walk-stop range.
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(8.0, 64.0, 0.5)));
+            m.ai.seen_cache = vec![(Who::Player, true)];
+            goal.tick(
+                &mut m,
+                &mut Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                },
+            );
+            assert_eq!(
+                goal.state,
+                Crossbow::Charging,
+                "charging starts at 7.5 blocks"
+            );
+            assert!(goal.path_delay > 0, "the walk target still stands");
+            // Six blocks out: the walk stops (the goal rests it), charging
+            // goes on.
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(6.5, 64.0, 0.5)));
+            m.ai.seen_cache = vec![(Who::Player, true)];
+            let mut events = Vec::new();
+            goal.tick(
+                &mut m,
+                &mut Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                },
+            );
+            assert_eq!(goal.state, Crossbow::Charging, "still charging");
+            assert_eq!(goal.path_delay, 0, "the walk stopped inside seven blocks");
         });
         assert!(ran, "vanilla data is missing");
     }

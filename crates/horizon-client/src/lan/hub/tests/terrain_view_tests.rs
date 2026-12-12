@@ -358,16 +358,19 @@ fn far_column_turned_away_at_encode_lets_later_columns_go_first() {
     let (mut hub, rx, mut world) = setup();
     hub.far = Some(crate::lan::far::Far::reading(64, Arc::new(|_, _, _| None)));
     hub.guests.update(2, |g| g.placed = false);
-    // Both of the second guest's far columns are resident and protected-ready: (0, 0)
-    // carries live block-entity tags, so its body counts against the shared budget.
+    // Expose the machine's east face so its cell survives filtering as a live candidate;
+    // the buried chest still makes the column a shared protected body, and live bodies
+    // count against the shared budget.
+    Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap()).set(13, 64, 1, 0);
+    // Both of the second guest's far columns are resident and protected-ready.
     let rules = hub.terrain_rules(2).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         hub.prepare_terrain_pass();
-        if [(0, 0), (1, 0)]
-            .iter()
-            .all(|at| hub.protected_ready(&rules, &world, &|_, _| None, *at).is_some())
-        {
+        if [(0, 0), (1, 0)].iter().all(|at| {
+            hub.protected_ready(&rules, &world, &|_, _| None, *at)
+                .is_some()
+        }) {
             break;
         }
         assert!(Instant::now() < deadline);
@@ -397,12 +400,15 @@ fn far_column_turned_away_at_encode_lets_later_columns_go_first() {
     });
     send_chunks(&mut hub, &mut world);
     let received = |packets: &[C], at: (i32, i32)| {
-        packets.iter().any(|packet| {
-            matches!(packet, C::LevelChunkWithLight(chunk) if (chunk.x, chunk.z) == at)
-        })
+        packets.iter().any(
+            |packet| matches!(packet, C::LevelChunkWithLight(chunk) if (chunk.x, chunk.z) == at),
+        )
     };
     let packets = drain(&rx[1]);
-    assert!(received(&packets, (1, 0)), "the later column should go first");
+    assert!(
+        received(&packets, (1, 0)),
+        "the later column should go first"
+    );
     assert!(
         !received(&packets, (0, 0)),
         "the rejected column waits its next turn"

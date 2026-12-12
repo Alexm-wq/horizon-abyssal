@@ -2871,6 +2871,7 @@ mod tests {
         assert!(!is_air_hover_candidate(
             &Played {
                 client: [0.0, 0.42, 0.0],
+                off: [0.0, 0.0, 0.0],
                 ..hover
             },
             false

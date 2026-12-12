@@ -453,6 +453,8 @@ pub struct Guest {
     pub far_queue: Vec<(i32, i32)>,
     /// Where the bounded far-ring scan resumes; reset when the view changes.
     pub far_cursor: usize,
+    /// First far column waiting for a read slot or its result.
+    pub far_retry: Option<usize>,
     /// PlayerChunkSender: batches sent but not yet acknowledged, how many
     /// may be (1 until the client's first acknowledgement, then 10), the
     /// rate the client asks for and the chunks the next batch may hold.
@@ -961,6 +963,7 @@ impl Guest {
             chunk_queue: Vec::new(),
             far_queue: Vec::new(),
             far_cursor: 0,
+            far_retry: None,
             unacknowledged: 0,
             max_unacknowledged: 1,
             chunks_per_tick: 9.0,

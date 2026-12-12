@@ -43,6 +43,7 @@ pub(crate) struct Installed {
     pub(crate) arm_poses: Vec<crate::client::arm_pose::PoseInfo>,
     pub(crate) structure_types: Vec<crate::world::structure_type::StructureTypeInfo>,
     pub(crate) dimensions: Vec<crate::world::dimension::DimensionInfo>,
+    pub(crate) preset_spawn_centers: Vec<(Box<str>, Arc<dyn crate::PresetSpawnCenter>)>,
     pub(crate) chunk_generators: Vec<crate::world::chunk_generator::ChunkGeneratorInfo>,
     /// `(level, generator)` of each `replace_level_generator`, the generator's full id.
     pub(crate) level_generators: Vec<(Box<str>, Box<str>)>,

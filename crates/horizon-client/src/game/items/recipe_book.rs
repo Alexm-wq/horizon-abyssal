@@ -1617,9 +1617,12 @@ impl Game<'_> {
             return None;
         }
         let now = Instant::now();
+        let container = self.remote_menu_id();
         let seen = (
-            self.remote_menu_id(),
-            self.remote.as_ref().map_or(0, |r| r.state_id),
+            container,
+            self.remote
+                .as_ref()
+                .map_or(0, |r| r.state_id_for(container)),
             (self.inventory.iter().take(36))
                 .chain(&self.craft_grid)
                 .cloned()
@@ -1902,7 +1905,9 @@ impl Game<'_> {
         let book_type = self.active_book()?;
         self.ensure_book();
         if !self.shift_down_or_ctrl() {
-            self.recipe_ui.time += self.frame_ticks;
+            // `RecipeBookComponent.time += a`, `a` the screen's
+            // `getGameTimeDeltaTicks` from `Gui.extractRenderState`.
+            self.recipe_ui.time += self.clock.game_time_delta_ticks();
         }
         let (ox, _) = self.inventory_origin(batch);
         let cursor = self.cursor;
@@ -2176,8 +2181,9 @@ impl Game<'_> {
             [panel_x as f32, panel_y as f32, WIDTH, HEIGHT],
             covers_menu,
         );
-        // The squeeze animations run down with the frames.
-        let frame = self.frame_ticks;
+        // The squeeze animations run down by the screen's delta ticks
+        // (`RecipeButton.animationTime -= a`).
+        let frame = self.clock.game_time_delta_ticks();
         for e in &mut self.recipe_ui.tab_anim {
             e.1 -= frame;
         }

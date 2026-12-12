@@ -168,14 +168,25 @@ impl Game<'_> {
                     );
                     continue;
                 }
-                let Some(kind) = self
+                let Some((kind, origin)) = self
                     .spawned_projectile(id)
-                    .map(Projectile::entity_type)
+                    .map(|projectile| {
+                        (
+                            projectile.entity_type(),
+                            [
+                                projectile.position.x,
+                                projectile.position.y,
+                                projectile.position.z,
+                            ],
+                        )
+                    })
                     .or_else(|| {
-                        self.rockets
-                            .iter()
-                            .find(|r| r.id == id)
-                            .map(|_| "minecraft:firework_rocket")
+                        self.rockets.iter().find(|r| r.id == id).map(|r| {
+                            (
+                                "minecraft:firework_rocket",
+                                [r.position.x, r.position.y, r.position.z],
+                            )
+                        })
                     })
                 else {
                     return;
@@ -183,6 +194,9 @@ impl Game<'_> {
                 let ctx = EffectContext {
                     this: Some(kind),
                     items: Some(world_items!(self)),
+                    // `Enchantment.entityContext`: ORIGIN is the projectile's
+                    // position.
+                    origin: Some(origin),
                     ..Default::default()
                 };
                 let matches = conditional.get("requirements").is_none_or(|r| {

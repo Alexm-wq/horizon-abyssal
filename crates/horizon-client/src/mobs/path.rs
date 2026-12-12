@@ -1825,9 +1825,23 @@ impl<'a, 'w> Finder<'a, 'w> {
                 }
             }
         }
-        let build = |s: &Self, t: &Target, reached: bool| -> Option<Path> {
-            let mut n = t.best?;
-            let mut nodes = vec![];
+        let measure = |s: &Self, t: &Target| -> Option<(usize, f32)> {
+            let best = t.best?;
+            let end = &s.nodes[best as usize];
+            let dist = ((end.x - t.pos[0]).abs()
+                + (end.y - t.pos[1]).abs()
+                + (end.z - t.pos[2]).abs()) as f32;
+            let mut len = 1usize;
+            let mut n = best;
+            while let Some(c) = s.nodes[n as usize].came_from {
+                len += 1;
+                n = c;
+            }
+            Some((len, dist))
+        };
+        let build = |s: &Self, t: &Target, len: usize, reached: bool| -> Path {
+            let mut n = t.best.expect("measured target has best node");
+            let mut nodes = Vec::with_capacity(len);
             loop {
                 let node = &s.nodes[n as usize];
                 nodes.push(PathNode {
@@ -1842,23 +1856,21 @@ impl<'a, 'w> Finder<'a, 'w> {
                 }
             }
             nodes.reverse();
-            Some(Path::new(nodes, t.pos, reached))
+            Path::new(nodes, t.pos, reached)
         };
         if targets.iter().any(|t| t.reached) {
             targets
                 .iter()
                 .filter(|t| t.reached)
-                .filter_map(|t| build(&self, t, true))
-                .min_by_key(|p| p.nodes.len())
+                .filter_map(|t| measure(&self, t).map(|(len, _)| (t, len)))
+                .min_by_key(|&(_, len)| len)
+                .map(|(t, len)| build(&self, t, len, true))
         } else {
             targets
                 .iter()
-                .filter_map(|t| build(&self, t, false))
-                .min_by(|a, b| {
-                    a.dist_to_target
-                        .total_cmp(&b.dist_to_target)
-                        .then(a.nodes.len().cmp(&b.nodes.len()))
-                })
+                .filter_map(|t| measure(&self, t).map(|(len, dist)| (t, len, dist)))
+                .min_by(|a, b| a.2.total_cmp(&b.2).then(a.1.cmp(&b.1)))
+                .map(|(t, len, _)| build(&self, t, len, false))
         }
     }
 }

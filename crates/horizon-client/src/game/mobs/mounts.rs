@@ -555,12 +555,15 @@ impl Game<'_> {
         let Some((index, loved)) = self.animal_love_decision(index, eligible) else {
             return true;
         };
+        let cause = self.acting_player_uuid();
         let m = &mut self.mobs[index];
         let loved = loved && m.extra.tame;
         let mut used = eligible;
         if loved {
             m.extra.in_love = 600;
             m.extra.love_player = true;
+            // Animal.setInLove: the feeder, saved as LoveCause.
+            m.extra.love_cause = Some(cause);
         }
         if m.health < m.attrs.max_health && heal > 0.0 {
             m.heal(&self.loop_context, heal);
@@ -881,27 +884,38 @@ impl Game<'_> {
     /// `AbstractBoat.getDismountLocationForPassenger` for a mob rider: standing only
     /// (`LivingEntity.getDismountPoses`), in its own box.
     pub(super) fn boat_mob_dismount(&self, boat: &super::boats::Boat, m: &Mob) -> Vec3 {
-        let (width, height) = (m.width(), m.height());
-        let rider = Rider {
-            yaw: m.yaw,
-            width,
-            poses: vec![(
-                Pose::Standing,
-                Dimensions {
-                    width,
-                    height,
-                    eye_height: height * 0.85,
-                },
-            )],
-            main_arm_left: false,
-        };
+        self.boat_mob_dismount_full(boat, m).0
+    }
+
+    /// The same, with the pose (`setPose`) a mob rider takes there.
+    pub(super) fn boat_mob_dismount_full(
+        &self,
+        boat: &super::boats::Boat,
+        m: &Mob,
+    ) -> (Vec3, Option<Pose>) {
+        let rider = mob_rider(m);
         boat_dismount_location(
             boat.position,
             boat.bounds(),
             &rider,
             &GameDismountWorld(self),
         )
-        .0
+    }
+
+    /// `getDismountLocationForPassenger` for a mob rider off a mob vehicle:
+    /// the vehicle's own search (a strider's lava-avoiding one, a horse's
+    /// sides, an animal's ring of blocks), standing only
+    /// (`LivingEntity.getDismountPoses`), and the pose it sets there. A
+    /// happy ghast lets the rider out on top of its box.
+    pub(super) fn mount_mob_dismount(&self, mount: &Mob, rider: &Mob) -> (Vec3, Option<Pose>) {
+        if mount.species() == Species::HappyGhast {
+            return (on_top(mount), None);
+        }
+        dismount_location(
+            &Mount::of(mount),
+            &mob_rider(rider),
+            &GameDismountWorld(self),
+        )
     }
 
     /// The same player search when the mount is lent out during a mob tick.
@@ -1016,6 +1030,17 @@ impl Game<'_> {
                     if let Some(conn) = rider {
                         self.as_guest(conn, |g| g.dismount_mount());
                     }
+                }
+                // `ejectPassengers`: a mob passenger gets off too, including
+                // one retained off level (its mount link survives in
+                // `persist.off_level` and `dismount_mob` resolves it there).
+                let riders: Vec<u32> = self
+                    .mob_objects()
+                    .filter(|m| m.extra.mount == Some(mob) && !m.removed)
+                    .map(|m| m.id)
+                    .collect();
+                for rider in riders {
+                    self.dismount_mob(rider);
                 }
                 // RunAroundLikeCrazyGoal.tick: entity event 6, smoke.
                 self.mob_event_particles(mob, 6);
@@ -1221,6 +1246,25 @@ struct Rider {
 }
 /// `Player.getDismountPoses`: standing, crouching, then crawling.
 const DISMOUNT_POSES: [Pose; 3] = [Pose::Standing, Pose::Crouching, Pose::Swimming];
+/// A mob rider getting off: its yaw and width, and its one dismount pose,
+/// standing (`LivingEntity.getDismountPoses`), in its own box
+/// (`getLocalBoundsForPose`).
+fn mob_rider(m: &Mob) -> Rider {
+    let (width, height, eye_height) = m.dims_in_pose(mod_api::Pose::Standing);
+    Rider {
+        yaw: m.yaw,
+        width: m.width(),
+        poses: vec![(
+            Pose::Standing,
+            Dimensions {
+                width: width as f32,
+                height: height as f32,
+                eye_height: eye_height as f32,
+            },
+        )],
+        main_arm_left: m.main_arm_left(),
+    }
+}
 /// The rider's box in each dismount pose, at their `minecraft:scale`.
 pub(super) fn rider_poses(p: &PlayerMotion) -> Vec<(Pose, Dimensions)> {
     // EntityDimensions.scale: every player pose scales alike, so the
@@ -2247,6 +2291,99 @@ mod tests {
             game.mobs[0].random.clone().next_float(),
             horizon_core::random::LegacyRandom::new(13).next_float(),
             "the mount's own random drew nothing"
+        );
+    }
+
+    /// `AbstractChestedHorse.mobInteract`: a baby llama while either hand
+    /// holds a golden dandelion skips `fedFood` (and anger/chest) and goes
+    /// to `Animal.mobInteract`: wheat in the acting hand is used up and the
+    /// baby ages by a tenth of the time left (120 s at -24000, forced),
+    /// with no temper, heal or sound -- the same wheat without the
+    /// dandelion goes through `handleEating` (+10 s). An age-locked baby
+    /// cannot age up, so the guarded wheat passes; a guarded chest is
+    /// never equipped; and a golden dandelion in the main hand during the
+    /// 40-tick age-lock cooldown does not make an untamed baby mad.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guarded_baby_llama_ages_through_animal_and_is_not_made_mad() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        mount(&mut game, "minecraft:llama", 1, [0.5, 64.0, 0.5], 9);
+        game.mobs[0].extra.age = -24000;
+        game.offhand = Some(ItemStack::new("minecraft:golden_dandelion", 1));
+        let (used, shown) = equip(&mut game, "minecraft:wheat");
+        assert!(
+            used,
+            "offhand dandelion: Animal still feeds the guarded baby: {shown:?}"
+        );
+        assert_eq!(
+            game.mobs[0].extra.age, -21600,
+            "a tenth of the 1200 s left: ageUp(120, forced)"
+        );
+        assert_eq!(game.mobs[0].extra.forced_age, 2400, "the forced delta");
+        assert_eq!(game.mobs[0].extra.forced_age_timer, 40);
+        assert_eq!(equine::temper(&game.mobs[0]), 0, "no fedFood temper");
+        assert!(!game.mobs[0].extra.chested, "no chest");
+        assert_eq!(game.riding, None, "nobody is seated");
+        assert!(shown.sounds.is_empty(), "no eating sound: {shown:?}");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(1),
+            "one wheat is used up"
+        );
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.forced_age = 0;
+        game.mobs[0].extra.forced_age_timer = 0;
+        game.offhand = None;
+        let (used, _) = equip(&mut game, "minecraft:wheat");
+        assert!(used, "without the dandelion the baby eats the wheat");
+        assert_eq!(game.mobs[0].extra.age, -23800, "wheat ages a llama by 10 s");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(1),
+            "one wheat is consumed"
+        );
+
+        // An age-locked baby cannot age up: the guarded wheat passes.
+        mount(&mut game, "minecraft:llama", 2, [2.5, 64.0, 2.5], 13);
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.age_locked = true;
+        game.offhand = Some(ItemStack::new("minecraft:golden_dandelion", 1));
+        let (used, shown) = equip(&mut game, "minecraft:wheat");
+        assert!(!used, "a locked baby ages not at all: {shown:?}");
+        assert_eq!(game.mobs[0].extra.age, -24000);
+        assert_eq!(game.mobs[0].extra.forced_age, 0);
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(2),
+            "the wheat is kept"
+        );
+
+        // A guarded baby clicked with a chest is never chested.
+        mount(&mut game, "minecraft:llama", 3, [4.5, 64.0, 4.5], 17);
+        game.mobs[0].extra.age = -24000;
+        let (used, _) = equip(&mut game, "minecraft:chest");
+        assert!(!used, "the chest branch is skipped too");
+        assert!(!game.mobs[0].extra.chested, "no chest is equipped");
+
+        mount(&mut game, "minecraft:llama", 4, [6.5, 64.0, 6.5], 13);
+        game.offhand = None;
+        game.mobs[0].extra.tame = false;
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.age_lock_particle_timer = 40;
+        let (used, shown) = equip(&mut game, "minecraft:golden_dandelion");
+        assert!(
+            !used,
+            "a cooldown dandelion takes the super path, not the mad branch: {shown:?}"
+        );
+        assert!(shown.sounds.is_empty(), "no angry sound: {shown:?}");
+        assert_eq!(game.riding, None, "nobody is seated");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(2),
+            "the dandelion is kept"
         );
     }
 

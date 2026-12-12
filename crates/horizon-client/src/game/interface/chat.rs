@@ -2060,6 +2060,14 @@ impl Game<'_> {
             self.ui.command_clocks.get(clock).map_or(0, |c| c.0)
         }
     }
+    /// The named clock's total the sky samples a timeline on: a remote
+    /// client's `ClientClockManager` total, else the integrated server's.
+    pub(in crate::game) fn named_clock_time(&self, clock: &str) -> i64 {
+        match &self.remote {
+            Some(remote) => remote.clock_time_by_name(clock),
+            None => self.command_clock_time(clock),
+        }
+    }
     pub(in crate::game) fn set_command_clock_time(&mut self, clock: &str, total: i64) {
         if clock == "minecraft:the_end" {
             self.world.end_clock = total;
@@ -2176,6 +2184,7 @@ impl Game<'_> {
             fire_spread_radius_around_player: r
                 .int_at(horizon_client::gamerules::vanilla::FIRE_SPREAD_RADIUS_AROUND_PLAYER),
             spread_vines: r.bool_at(horizon_client::gamerules::vanilla::SPREAD_VINES),
+            tnt_explodes: r.bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES),
         }
     }
     /// Apply rules mirrored in other state (natural regeneration, difficulty).

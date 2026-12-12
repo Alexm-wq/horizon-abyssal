@@ -1,8 +1,7 @@
 //! Stable entity material grouping with renderer-owned, reusable CPU scratch.
 use super::Vertex;
-use super::native_entity::EntityRuns;
+use super::native_entity::{EntityRuns, with_ray_layer};
 use super::rt::scene::GEOMETRIES;
-use horizon_shader_api::stages::RAY_ENTITY_QUAD;
 
 /// Entity materials by a quad's overlay (`Vertex::layer`), in draw order:
 /// ordinary entities, world text drawn with a depth bias (35,
@@ -20,6 +19,9 @@ use horizon_shader_api::stages::RAY_ENTITY_QUAD;
 /// Sorted still-fluid geometry follows, then the two native world-canvas text materials,
 /// NORMAL and POLYGON_OFFSET. Material storage order is independent of their draw stages.
 const MATERIALS: usize = 16;
+/// The materials a pack's `[entity]` stage draws, its runs' quads taking their kind
+/// (`tag_kinds`): ordinary entities, translucent items and improved transparency's.
+const STAGED: [usize; 3] = [0, 8, 9];
 pub const TERRAIN_MODEL_SOLID_OVERLAY: u32 = 42;
 pub const TERRAIN_MODEL_CUTOUT_OVERLAY: u32 = 43;
 pub const TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY: u32 = 44;
@@ -44,6 +46,10 @@ pub const FLUID_OVERLAY: u32 = 41;
 /// (`RenderTypes.entityTranslucent`, `entityTranslucentEmissive`, `eyes`,
 /// `breezeWind`). Only the improved transparency path reads it.
 pub const OIT_ENTITY: u32 = 1 << 24;
+/// A bit of `Vertex::layer`, above the native entity kind bits: a banner pattern layer
+/// (`RenderPipelines.BANNER_PATTERN`: translucent, no depth write). Only the shader-pack path
+/// reads it, to draw these quads blended under `gbuffers_block`.
+pub const BANNER_PATTERN: u32 = 1 << 29;
 /// `RenderPipelines.DRAGON_RAYS`: untextured colour, additive with depth writes.
 pub const DRAGON_RAYS_OVERLAY: u32 = 37;
 /// `RenderPipelines.ENTITY_CUTOUT_DISSOLVE` (the dying dragon): a pixel is dropped where the
@@ -222,7 +228,7 @@ impl EntityBatch {
         let bits = self.ray_kinds.bits((0..quads.len() as u32).map(|q| q * 4));
         for (quad, bits) in quads.iter().zip(bits) {
             if bits != 0 && matches!(material(quad[0].layer, self.oit), 0 | 9) {
-                let extra = bits | RAY_ENTITY_QUAD;
+                let extra = with_ray_layer(bits);
                 self.combined.extend(quad.iter().map(|v| Vertex {
                     layer: v.layer | extra,
                     ..*v
@@ -357,17 +363,17 @@ impl EntityBatch {
         self.ray_ranges = [(0, counts[0]), (oit_first, counts[9]), (end, 0)]
             .map(|(first, quads)| (first as u32, quads as u32));
         self.oit = oit;
-        self.tag_kinds(oit_first);
+        self.tag_kinds(&counts);
         counts.map(|count| count as u32)
     }
 
-    /// Writes into each ordinary or improved transparency quad's layer the kind of the run of
-    /// `kinds` it is in, and that it is in the ray scene's entity layer (`RAY_ENTITY_QUAD`), and
-    /// forgets the runs: they are one frame's. The other materials' quads take none, in a run
-    /// or not: each has a pipeline of its own, the same with the stage as without (so a
-    /// translucent item an entity holds is Horizon's until items draw through the stage).
-    /// `oit_first` is the first improved transparency quad in `combined`.
-    fn tag_kinds(&mut self, oit_first: usize) {
+    /// Writes into each quad's layer of the materials the stage draws (`STAGED`) the kind of the
+    /// run of `kinds` it is in, and whether it is in the ray scene's entity layer
+    /// (`with_ray_layer`, ordinary and improved transparency's quads only), and forgets the
+    /// runs: they are one frame's. The other materials' quads take none, in a run or not: each
+    /// has a pipeline of its own, the same with the stage as without. `counts` is each
+    /// material's quads in `combined`, in order.
+    fn tag_kinds(&mut self, counts: &[usize]) {
         self.quad_ids.clear();
         if self.kinds.is_empty() {
             return;
@@ -375,7 +381,8 @@ impl EntityBatch {
         let combined = self.combined.as_chunks_mut::<4>().0;
         self.quad_ids.resize(combined.len(), 0);
         // Each material's quads are together in `combined`, in the order the game drew them.
-        for (material, first) in [(0, 0), (9, oit_first)] {
+        for material in STAGED {
+            let first = counts[..material].iter().sum::<usize>();
             if self.runs[material].is_empty() {
                 continue;
             }
@@ -387,7 +394,10 @@ impl EntityBatch {
             for ((quad, (bits, id)), slot) in combined[first..].iter_mut().zip(tags).zip(ids) {
                 *slot = id;
                 if bits != 0 {
-                    let extra = bits | RAY_ENTITY_QUAD;
+                    // The ray scene's entity layer takes the ordinary and improved
+                    // transparency's quads (`ray_ranges`), not the translucent items'.
+                    let ray = matches!(material, 0 | 9);
+                    let extra = if ray { with_ray_layer(bits) } else { bits };
                     for vertex in quad {
                         vertex.layer |= extra;
                     }

@@ -10,7 +10,7 @@ import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
-from tools.server_bench import drain, parse_args, spread, spread_points
+from tools.server_bench import drain, engine_memory, parse_args, spread, spread_points, worker_utilization
 from tools.server_bench import (DONE, PERF, PUMPKIN_READY, RUN_RECORD, TICK_AVERAGE, TICK_PERCENTILES, finish_profile,
                                 pumpkin_config, report_line, start_profile, work)
 
@@ -300,6 +300,69 @@ class SpreadTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             spread(server, ['{"t":1,"online":0,"failed":2}\n'], 2, 100, 12345, wait=0)
         self.assertEqual(server.typed, [])
+
+
+class WorkerUtilizationTests(unittest.TestCase):
+    def sample(self, at, workers, tids, cpu):
+        return {'at': at, 'workers': workers, 'worker_tids': tids, 'worker_cpu': cpu}
+
+    def test_elapsed_worker_seconds_and_retired_workers(self):
+        # 2 workers over 2 s burning 2 CPU s, one retires (its seconds leave the total: that
+        # interval is skipped), then 1 worker over 2 s burning 2 CPU s: 4 used / 6 available.
+        samples = [self.sample(0.0, 2, ('1', '2'), 0.0),
+                   self.sample(2.0, 2, ('1', '2'), 2.0),
+                   self.sample(3.0, 1, ('1',), 3.0),
+                   self.sample(5.0, 1, ('1',), 5.0)]
+        self.assertEqual(worker_utilization(samples), round(4 / 6, 3))
+
+    def test_no_complete_interval_is_unavailable(self):
+        samples = [self.sample(0.0, 1, ('1',), 1.0),
+                   self.sample(1.0, 1, ('2',), 1.0)]
+        self.assertIsNone(worker_utilization(samples))
+
+    def test_negative_linger_is_rejected(self):
+        self.assertEqual(parse_args([]).linger, 0)
+        self.assertEqual(parse_args(['--linger', '3']).linger, 3)
+        with self.assertRaises(SystemExit):
+            parse_args(['--linger', '-1'])
+
+
+class EngineMemoryTests(unittest.TestCase):
+    def test_error_and_bad_auth_replies_are_none(self):
+        import socket
+        import threading
+
+        def serve(replies):
+            listener = socket.socket()
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+
+            def run():
+                conn, _ = listener.accept()
+                with conn.makefile('rw', encoding='utf-8') as stream:
+                    for reply in replies:
+                        stream.readline()
+                        stream.write(json.dumps(reply) + '\n')
+                        stream.flush()
+                conn.close()
+                listener.close()
+
+            threading.Thread(target=run, daemon=True).start()
+            return port
+
+        def directory(port):
+            folder = tempfile.TemporaryDirectory()
+            self.addCleanup(folder.cleanup)
+            root = Path(folder.name)
+            (root / '.horizon').mkdir()
+            (root / '.horizon/engine.json').write_text(json.dumps({'port': port, 'token': 't'}))
+            return root
+
+        report = {'process': {}, 'job_pool': {}, 'named_mb': 1.0}
+        self.assertEqual(engine_memory(directory(serve([{'ok': True}, report]))), report)
+        self.assertIsNone(engine_memory(directory(serve([{'ok': True}, {'error': 'game exited'}]))))
+        self.assertIsNone(engine_memory(directory(serve([{'error': 'bad token'}]))))
 
 
 class BotStderrTests(unittest.TestCase):

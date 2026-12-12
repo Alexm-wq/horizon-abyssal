@@ -89,6 +89,7 @@ impl Game<'_> {
                 self.options.execution_role,
             )?;
         }
+        self.drop_legacy_pack_selection();
         // PlayerEvent.SaveToFile for the owner, once level.dat is written.
         if let Some((uuid, name)) = stored_owner {
             let directory = horizon_client::lan::playerdata::directory(&self.world_root);

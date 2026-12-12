@@ -24,8 +24,8 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZBEHAV\0";
-const VERSION: u32 = 3;
-const FILE_NAME: &str = "behaviours-v3.bin";
+const VERSION: u32 = 4;
+const FILE_NAME: &str = "behaviours-v4.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
 const REGISTRY_VERSION: u32 = 1;
 const REGISTRY_FILE_NAME: &str = "registry-v1.bin";
@@ -51,6 +51,7 @@ struct Snapshot {
     fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<Block>,
     items: HashMap<String, Item>,
+    item_tags: HashMap<String, Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -158,10 +159,25 @@ fn hash_build(hasher: &mut Sha256) {
 }
 
 fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
+    keyed_fingerprint(b"horizon resolved behaviours 2", &[], registry, root)
+}
+
+/// A snapshot key over `label`, this build ([`hash_build`]), `extra_build`
+/// (the code of a crate above this one that resolves its own snapshot), the
+/// block-table sources ([`sources_digest`]) and `registry`.
+fn keyed_fingerprint(
+    label: &[u8],
+    extra_build: &[&str],
+    registry: &BlockRegistry,
+    root: &Path,
+) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
-    hasher.update(b"horizon resolved behaviours 2");
+    hasher.update(label);
     // The build that resolved the tables.
     hash_build(&mut hasher);
+    for extra in extra_build {
+        hash_str(&mut hasher, extra);
+    }
     hasher.update(sources_digest(root)?);
     // The registry argument may be modified independently of facts.json.
     hasher.update((registry.len() as u64).to_le_bytes());
@@ -188,9 +204,13 @@ fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-/// The source files the snapshot is resolved from, as their lengths and
-/// modification times, and the hash of their contents.
-type Sources = (Vec<(PathBuf, u64, Option<SystemTime>)>, [u8; 32]);
+/// The source files a snapshot is resolved from, as their paths, lengths and
+/// modification times: cheap to take (metadata only, no hashing), so a caller
+/// that loads its tables from those sources can stamp them first and a
+/// background store can skip its write if they changed while it loaded.
+pub type SourceStamps = Vec<(PathBuf, u64, Option<SystemTime>)>;
+/// Source stamps and the hash of their contents.
+type Sources = (SourceStamps, [u8; 32]);
 /// Source hashes already computed by this process: the client's tables and
 /// the world generator's are loaded from the same folder, and hashing its
 /// 70 MB again took a third of a second on a 4-thread laptop. A file whose
@@ -198,6 +218,12 @@ type Sources = (Vec<(PathBuf, u64, Option<SystemTime>)>, [u8; 32]);
 static SOURCES: Mutex<Vec<Sources>> = Mutex::new(Vec::new());
 
 fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
+    paths_digest(root, &source_paths(root)?)
+}
+
+/// The files [`sources_digest`] hashes: the block-table sources under `root`
+/// and every fluid tag beside them.
+fn source_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = [
         "facts.json",
         "block-behaviours.json",
@@ -213,7 +239,38 @@ fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
         .collect::<io::Result<_>>()?;
     fluids.sort();
     paths.extend(fluids);
-    paths_digest(root, &paths)
+    // The item tags the loader resolves (nested tag files included), like
+    // the fluid ones. A root without them resolves none, so a missing
+    // folder contributes no files instead of failing the digest.
+    let item_dir = root.join("data/minecraft/tags/item");
+    if item_dir.is_dir() {
+        let mut items = Vec::new();
+        let mut pending = vec![item_dir];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    items.push(path);
+                }
+            }
+        }
+        items.sort();
+        paths.extend(items);
+    }
+    Ok(paths)
+}
+
+/// `paths` as their lengths and modification times.
+fn path_stamps(paths: &[PathBuf]) -> io::Result<SourceStamps> {
+    paths
+        .iter()
+        .map(|path| {
+            let meta = fs::metadata(path)?;
+            Ok((path.clone(), meta.len(), meta.modified().ok()))
+        })
+        .collect()
 }
 
 /// `paths` as the hash of their names (relative to `root`), lengths and
@@ -221,13 +278,7 @@ fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
 /// lengths and modification times in [`SOURCES`]: a file that changed is read
 /// again.
 fn paths_digest(root: &Path, paths: &[PathBuf]) -> io::Result<[u8; 32]> {
-    let stamps = paths
-        .iter()
-        .map(|path| {
-            let meta = fs::metadata(path)?;
-            Ok((path.clone(), meta.len(), meta.modified().ok()))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let stamps = path_stamps(paths)?;
     let known = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, digest)) = known.iter().find(|(s, _)| *s == stamps) {
         return Ok(*digest);
@@ -254,7 +305,14 @@ fn hash_file(hasher: &mut Sha256, root: &Path, path: &Path) -> io::Result<()> {
     let relative = path
         .strip_prefix(root)
         .map_err(|e| invalid(e.to_string()))?;
-    hash_str(hasher, &relative.to_string_lossy());
+    hash_str(
+        hasher,
+        &relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    );
     let bytes = fs::read(path)?;
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(hash_contents(&bytes));
@@ -580,6 +638,16 @@ impl Snapshot {
                 )
             })
             .collect();
+        let item_tags = behaviours
+            .item_tags
+            .iter()
+            .map(|(name, members)| {
+                (
+                    name.clone(),
+                    members.iter().cloned().collect::<Vec<String>>(),
+                )
+            })
+            .collect();
         Self {
             tags,
             facts,
@@ -589,6 +657,7 @@ impl Snapshot {
             fluid_definitions: behaviours.fluid_definitions.clone(),
             blocks,
             items,
+            item_tags,
         }
     }
 
@@ -769,6 +838,11 @@ impl Snapshot {
             fluid_definitions: self.fluid_definitions,
             blocks,
             items,
+            item_tags: self
+                .item_tags
+                .into_iter()
+                .map(|(name, members)| (name, members.into_iter().collect()))
+                .collect(),
             potted_by_content,
             liquid_blocks,
             dynamic,
@@ -998,6 +1072,70 @@ fn write_registry(
     )
 }
 
+/// Snapshots that crates above this one keep of their own tables resolved
+/// from the same block sources (`horizon-items`' block facts), in the same
+/// folder, with the same format, key and checks as the behaviour snapshot.
+/// Every miss, mismatch or error is `None` (or a skipped write): the caller
+/// then uses its source loader.
+pub mod shared {
+    pub use super::SourceStamps;
+    use super::*;
+
+    /// The cache folder ([`super::set_dir`]), if one was set. Without it the
+    /// caller uses its source loader and stores nothing.
+    pub fn dir() -> Option<&'static Path> {
+        DIR.get().map(PathBuf::as_path)
+    }
+
+    /// The key of a snapshot resolved from `registry` and the block sources
+    /// under `root` by code hashed as `build` (the caller's own build hash; this
+    /// crate's is always included). `label` names the table and its layout.
+    pub fn fingerprint(
+        label: &str,
+        build: &[&str],
+        registry: &BlockRegistry,
+        root: &Path,
+    ) -> io::Result<[u8; 32]> {
+        keyed_fingerprint(label.as_bytes(), build, registry, root)
+    }
+
+    /// The block sources under `root` as their paths, lengths and
+    /// modification times ([`SourceStamps`]): the same files
+    /// [`fingerprint`] hashes, without hashing them. Take them before
+    /// loading tables from `root`; a store that recomputes them (cheaply,
+    /// on its own thread) and finds them changed must not write, or its
+    /// key would describe sources other than the ones its facts came from.
+    pub fn source_stamps(root: &Path) -> io::Result<SourceStamps> {
+        path_stamps(&source_paths(root)?)
+    }
+
+    /// The decompressed payload of `dir/file_name` when it is a
+    /// `magic`/`version` snapshot made for the key `fingerprint` returns.
+    /// The key is only computed when the file exists.
+    pub fn read(
+        dir: &Path,
+        file_name: &str,
+        magic: &[u8; 8],
+        version: u32,
+        fingerprint: impl FnOnce() -> io::Result<[u8; 32]>,
+    ) -> Option<Vec<u8>> {
+        let bytes = fs::read(dir.join(file_name)).ok()?;
+        decode_snapshot(&bytes, magic, version, &fingerprint().ok()?)
+    }
+
+    /// Replace `dir/file_name`, atomically, with a snapshot of `serialized`.
+    pub fn write(
+        dir: &Path,
+        file_name: &str,
+        magic: &[u8; 8],
+        version: u32,
+        fingerprint: &[u8; 32],
+        serialized: &[u8],
+    ) -> io::Result<()> {
+        write_snapshot(dir, file_name, magic, version, fingerprint, serialized)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,7 +1186,27 @@ mod tests {
                 .unwrap();
             }
         }
+        copy_tree(
+            &source.join("data/minecraft/tags/item"),
+            &dir.join("data/minecraft/tags/item"),
+        );
         Some(FixtureDir(dir))
+    }
+
+    /// Copy a tag folder tree (nested tag files included) into the fixture.
+    fn copy_tree(source: &Path, dest: &Path) {
+        if !source.is_dir() {
+            return;
+        }
+        fs::create_dir_all(dest).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &dest.join(entry.file_name()));
+            } else {
+                fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1158,6 +1316,22 @@ mod tests {
         fs::write(&tags, bytes).unwrap();
         assert_ne!(sources_digest(&root.0).unwrap(), first);
         assert_eq!(entries(), 2);
+    }
+
+    /// An item tag file is a resolved source: changing one (here at the same
+    /// length) changes the digest, so a tag-only bundle update cannot serve
+    /// a stale snapshot.
+    #[test]
+    fn an_item_tag_change_changes_the_sources_digest() {
+        let Some(root) = fixture() else {
+            return;
+        };
+        let axes = root.0.join("data/minecraft/tags/item/axes.json");
+        let first = sources_digest(&root.0).unwrap();
+        let mut bytes = fs::read(&axes).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&axes, &bytes).unwrap();
+        assert_ne!(sources_digest(&root.0).unwrap(), first);
     }
 
     #[test]

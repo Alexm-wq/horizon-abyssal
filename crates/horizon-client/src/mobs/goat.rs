@@ -98,7 +98,7 @@ pub fn register(m: &mut Mob) {
 /// activity first, so the ram cooldown runs, and the long jump activity wants
 /// no tempting player, no breed target and no walk target (the navigation is
 /// idle).
-pub(super) fn long_jump_activity(m: &Mob, w: &MobWorld) -> bool {
+pub(super) fn long_jump_activity(m: &mut Mob, w: &MobWorld) -> bool {
     ram_cooldown(m) > 0 && m.ai.nav.is_done() && !tempted(m, w) && !breeding(m, w)
 }
 /// `TemptingSensor.forAnimal`: a player within 10 blocks holds goat food.
@@ -117,14 +117,22 @@ fn tempted(m: &Mob, w: &MobWorld) -> bool {
 }
 /// `AnimalMakeLove.checkExtraStartConditions`: the goat is in love and an
 /// adult goat in love is near, so `BREED_TARGET` is set or about to be.
-fn breeding(m: &Mob, w: &MobWorld) -> bool {
+/// `findValidBreedPartner` searches the *visible* living entities for one
+/// that is not panicking, so a panicking or unseen partner sets no target.
+fn breeding(m: &mut Mob, w: &MobWorld) -> bool {
+    if m.extra.in_love <= 0 {
+        return false;
+    }
     let id = m.id;
-    m.extra.in_love > 0
-        && w.nearby(m.position, 8.0, move |s| {
-            s.id != id && s.species == super::Species::Goat && s.in_love && !s.baby
+    let partners: Vec<u32> = w
+        .nearby(m.position, 8.0, move |s| {
+            s.id != id && s.species == super::Species::Goat && s.in_love && !s.baby && !s.panicking
         })
-        .next()
-        .is_some()
+        .map(|s| s.id)
+        .collect();
+    partners
+        .into_iter()
+        .any(|partner| m.sees(w, Who::Mob(partner)))
 }
 
 /// `Goat.handleEntityEvent`: 58 lowers the head, 59 raises it.
@@ -330,8 +338,7 @@ impl Goal for Ram {
         ram_cooldown(m) <= 0 && !tempted(m, cx.w) && !breeding(m, cx.w)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let g = &m.extra.goat;
-        match g.phase {
+        match m.extra.goat.phase {
             Phase::Done => false,
             Phase::Prepare => {
                 // `GoatAi.updateActivity` runs every tick: a player who starts
@@ -339,13 +346,18 @@ impl Goal for Ram {
                 // activity away and `PrepareRamNearestTarget.stop` starts the
                 // cooldown. (A charge under way keeps `RAM_TARGET`; only its own
                 // `canStillUse` ends that one.)
-                !tempted(m, cx.w)
-                    && !breeding(m, cx.w)
-                    && g.time <= PREPARE_TIME_OUT
-                    && g.candidate
-                        .is_some_and(|c| target_info(cx.w, c.target).is_some_and(|t| t.alive))
+                let g = &m.extra.goat;
+                let (time, target_alive) = (
+                    g.time,
+                    g.candidate
+                        .is_some_and(|c| target_info(cx.w, c.target).is_some_and(|t| t.alive)),
+                );
+                !tempted(m, cx.w) && !breeding(m, cx.w) && time <= PREPARE_TIME_OUT && target_alive
             }
-            Phase::RamStart | Phase::Ram => g.ram_target.is_some() && g.time <= RAM_TIME_OUT,
+            Phase::RamStart | Phase::Ram => {
+                let g = &m.extra.goat;
+                g.ram_target.is_some() && g.time <= RAM_TIME_OUT
+            }
         }
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -840,6 +852,69 @@ mod ram_tests {
             stone.player = Some(p);
             assert!(due(&mut goat, &stone));
         });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `AnimalMakeLove.findValidBreedPartner` searches the visible living
+    /// entities for a partner that is not panicking, so neither a panicking
+    /// nor an unseen in-love goat sets `BREED_TARGET`: the ram activity is
+    /// not suppressed for either, only for a calm partner in sight.
+    #[test]
+    #[ignore = "daily"]
+    fn a_panicking_or_unseen_partner_does_not_block_a_ram() {
+        use crate::mobs::world::with_built_test_world;
+        let kind = fake_goat();
+        let mut partner = Mob::new(9, kind.clone(), Vec3::new(2.5, 64.0, 0.5), 0.0);
+        partner.extra.in_love = 600;
+        let mut goat = Mob::new(7, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+        goat.extra.in_love = 600;
+        let ram_due = |goat: &mut Mob, w: &MobWorld| {
+            let mut damage = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            Ram.can_use(
+                goat,
+                &mut Cx {
+                    w,
+                    level: &mut damage.level(),
+                    events: &mut events,
+                },
+            )
+        };
+        // A calm partner in sight is a breed target: no ram.
+        let calm = [partner.seen(None, &crate::items::Items::empty())];
+        let ran = with_test_world(&calm, |w, _| {
+            let mut goat = goat.clone();
+            assert!(!ram_due(&mut goat, w), "a calm partner in sight blocks");
+        });
+        assert!(ran, "vanilla data is missing");
+        // A panicking partner is none: the ram is due again.
+        partner.ai.panicking = true;
+        let panicking = [partner.seen(None, &crate::items::Items::empty())];
+        let ran = with_test_world(&panicking, |w, _| {
+            let mut goat = goat.clone();
+            assert!(ram_due(&mut goat, w), "a panicking partner does not block");
+        });
+        assert!(ran, "vanilla data is missing");
+        partner.ai.panicking = false;
+        // Behind a wall the partner is not in the visible list either.
+        let calm = [partner.seen(None, &crate::items::Items::empty())];
+        let ran = with_built_test_world(
+            &calm,
+            |world, registry| {
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                );
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for y in [64, 65] {
+                    world.set(1, y, 0, stone).unwrap();
+                }
+            },
+            |w, _| {
+                let mut goat = goat.clone();
+                assert!(ram_due(&mut goat, w), "an unseen partner does not block");
+            },
+        );
         assert!(ran, "vanilla data is missing");
     }
 

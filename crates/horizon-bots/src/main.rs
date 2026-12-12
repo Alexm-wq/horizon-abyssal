@@ -125,8 +125,13 @@ horizon-bots: load-test bots for a Minecraft Java Edition 26.3 server (offline m
                          LOD Distance D does: one pass of its plan, nearest first; the report gives each
                          bot's tiles, bytes and seconds (src/far.rs), and each second's line how many bots
                          finished their pass (far_done)
+  --far-inflight N       requests waiting at once at most; default the server's offer, which is also the most (1: each
+                         tile's round trip alone)
   --far-after S          start asking S seconds after joining (after a /tp to spread the bots); default 3
   --far-exit             stop (and write the report) once every bot has finished its far pass, instead of at --seconds
+  --far-follow           keep asking for the plan around where the bot is now, as a client does while its player moves
+                         (a flight, a /tp): after its first pass it plans again each chunk it moves, and the report
+                         says how long the tiles near it waited and how many it was sent that it no longer wanted
   --far-dump DIR         keep every tile each bot got in DIR/<name>.tiles, to compare servers byte for byte
   --height H             blocks above spawn the bots fly at (walk, explore, idle); default 24
   --ground               claim the ground in every move (with --height 0 on a flat world: walking
@@ -237,7 +242,9 @@ struct Options {
     /// --far: far terrain out to this many chunks (0: none), from this long after joining.
     far: u32,
     far_after: f64,
+    far_inflight: usize,
     far_exit: bool,
+    far_follow: bool,
     far_dump: Option<String>,
 }
 
@@ -277,7 +284,9 @@ fn options() -> Result<Options, String> {
         timer: 1.0,
         far: 0,
         far_after: 3.0,
+        far_inflight: usize::MAX,
         far_exit: false,
+        far_follow: false,
         far_dump: None,
     };
     let mut args = std::env::args().skip(1);
@@ -308,6 +317,10 @@ fn options() -> Result<Options, String> {
         }
         if arg == "--far-exit" {
             o.far_exit = true;
+            continue;
+        }
+        if arg == "--far-follow" {
+            o.far_follow = true;
             continue;
         }
         let value = args.next().ok_or(format!("{arg} needs a value"))?;
@@ -391,6 +404,12 @@ fn options() -> Result<Options, String> {
                 }
             }
             "--far-after" => o.far_after = value.parse().map_err(|_| number("seconds"))?,
+            "--far-inflight" => {
+                o.far_inflight = value.parse().map_err(|_| number("1 or more"))?;
+                if o.far_inflight == 0 {
+                    return Err(format!("--far-inflight {value}: 1 or more"));
+                }
+            }
             "--far-dump" => o.far_dump = Some(value),
             "--give" => {
                 for part in value.split(',') {
@@ -516,6 +535,8 @@ struct Bot {
     counters: OnceLock<Arc<Counters>>,
     /// The bot stopped reading (--no-read).
     deaf: AtomicBool,
+    /// A proxy sent the connection back to configuration: the bot sends nothing of the play state until it is over.
+    configuring: AtomicBool,
     /// `--attack`: each target's UUID and, once AddEntity showed it, its entity id.
     target: Mutex<Vec<(u128, Option<i32>)>>,
     /// The last SetHealth.
@@ -905,7 +926,7 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 /// Handshake, offline login and configuration; returns the connection in the play state.
-fn join(o: &Options, name: &str) -> Result<Connection, String> {
+fn join(o: &Options, name: &str, far: &far::Far) -> Result<Connection, String> {
     let mut c = Connection::connect(&o.host, o.port, Duration::from_secs(10)).map_err(err)?;
     c.send(
         &handshake::Serverbound::Intention(Intention {
@@ -959,7 +980,6 @@ fn join(o: &Options, name: &str) -> Result<Connection, String> {
             login::Clientbound::Unknown(..) => {}
         }
     }
-    use ids::configuration::clientbound as cb;
     c.send(
         &configuration::Serverbound::ClientInformation(configuration::ClientInformation::new(
             o.view_distance,
@@ -980,8 +1000,43 @@ fn join(o: &Options, name: &str) -> Result<Connection, String> {
         )
         .map_err(err)?;
     }
+    configure(o.brand.as_deref(), far, &mut c)?;
+    Ok(c)
+}
+
+/// A connection in the configuration phase, as `configure` reads and answers it.
+trait Phase {
+    fn recv(&mut self) -> Result<(i32, Vec<u8>), String>;
+    fn send(&mut self, body: &[u8]) -> Result<(), String>;
+}
+impl Phase for Connection {
+    fn recv(&mut self) -> Result<(i32, Vec<u8>), String> {
+        Connection::recv(self).map_err(err)
+    }
+    fn send(&mut self, body: &[u8]) -> Result<(), String> {
+        Connection::send(self, body).map_err(err)
+    }
+}
+/// The play loop's halves, when a proxy sends the connection back to configuration (`read`).
+struct Reconfiguring<'a>(
+    &'a mut horizon_protocol::connection::ConnReader,
+    &'a Mutex<ConnWriter>,
+);
+impl Phase for Reconfiguring<'_> {
+    fn recv(&mut self) -> Result<(i32, Vec<u8>), String> {
+        self.0.recv().map_err(err)
+    }
+    fn send(&mut self, body: &[u8]) -> Result<(), String> {
+        lock(self.1).send(body).map_err(err)
+    }
+}
+
+/// Answers the server's configuration, up to its FinishConfiguration: at a join, and again when a
+/// proxy's next server configures the connection a second time.
+fn configure(brand: Option<&str>, far: &far::Far, phase: &mut impl Phase) -> Result<(), String> {
+    use ids::configuration::clientbound as cb;
     loop {
-        let (id, body) = c.recv().map_err(err)?;
+        let (id, body) = phase.recv()?;
         let reply = match id {
             cb::SELECT_KNOWN_PACKS
             | cb::CUSTOM_PAYLOAD
@@ -993,7 +1048,12 @@ fn join(o: &Options, name: &str) -> Result<Connection, String> {
             | cb::FINISH_CONFIGURATION => {
                 match configuration::Clientbound::decode(id, &body).map_err(err)? {
                     configuration::Clientbound::CustomPayload(p) => {
-                        let Some(answer) = raw_protocol_answer(o.brand.as_deref(), &p)? else {
+                        // The far terrain offer: the limits the bot keeps to.
+                        if p.channel == far::CHANNEL {
+                            far.offered(&p.data);
+                            continue;
+                        }
+                        let Some(answer) = raw_protocol_answer(brand, &p)? else {
                             continue;
                         };
                         configuration::Serverbound::CustomPayload(answer)
@@ -1019,16 +1079,17 @@ fn join(o: &Options, name: &str) -> Result<Connection, String> {
                         return Err(format!("disconnected during configuration: {reason}"));
                     }
                     configuration::Clientbound::FinishConfiguration(_) => {
-                        c.send(&configuration::Serverbound::FinishConfiguration(Empty).encode())
-                            .map_err(err)?;
-                        return Ok(c);
+                        phase.send(
+                            &configuration::Serverbound::FinishConfiguration(Empty).encode(),
+                        )?;
+                        return Ok(());
                     }
                     _ => continue,
                 }
             }
             _ => continue,
         };
-        c.send(&reply.encode()).map_err(err)?;
+        phase.send(&reply.encode())?;
     }
 }
 
@@ -1128,6 +1189,7 @@ fn read(
     track: bool,
     ack_rate: Option<f32>,
     mut capture: Option<Capture>,
+    brand: Option<String>,
 ) {
     use ids::play::clientbound as cb;
     use ids::play::serverbound as sb;
@@ -1178,13 +1240,33 @@ fn read(
         let sent = match id {
             cb::SET_TIME => {
                 *lock(&bot.server_time) = r.i64().ok();
+                // Only the periodic update (every 20 ticks, no clocks) samples
+                // the delay series: a clock jump or rate change also sends one,
+                // halfway between periodics, which is not packet delay.
+                if matches!(
+                    play::Clientbound::decode(id, &body),
+                    Ok(play::Clientbound::SetTime(t)) if t.clocks.is_empty()
+                ) {
+                    bot.far.time_packet();
+                }
                 Ok(())
             }
             cb::CUSTOM_PAYLOAD => {
+                let mut sent = Ok(());
                 if r.string(32767).is_ok_and(|channel| channel == far::CHANNEL) {
                     bot.far.reply(&body[body.len() - r.remaining()..]);
+                    // The next requests go as soon as a reply makes room, not on the next tick.
+                    for data in bot.far.requests() {
+                        sent = send(
+                            play::Serverbound::CustomPayload(configuration::CustomPayload {
+                                channel: far::CHANNEL.into(),
+                                data,
+                            })
+                            .encode(),
+                        );
+                    }
                 }
-                Ok(())
+                sent
             }
             cb::KEEP_ALIVE => match r.i64() {
                 Ok(v) => send(raw(sb::KEEP_ALIVE, |w| w.i64(v))),
@@ -1298,19 +1380,42 @@ fn read(
                 lock(&bot.entities).update(id, &body);
                 Ok(())
             }
-            cb::DISCONNECT | cb::START_CONFIGURATION => {
-                bot.online.store(false, Ordering::SeqCst);
-                *lock(&bot.error) = Some(if id == cb::DISCONNECT {
-                    format!(
-                        "disconnected: {}",
-                        String::from_utf8_lossy(&body)
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .collect::<String>()
+            // A proxy's next server (`[proxy]`, a restart): the client acknowledges, is configured again
+            // (the proxy replays what it said at its first login) and play goes on.
+            cb::START_CONFIGURATION => {
+                bot.configuring.store(true, Ordering::SeqCst);
+                bot.far.reconfiguring();
+                // The writer's lock is let go before `configure` takes it again for each answer.
+                let acknowledged = lock(&writer)
+                    .send(&play::Serverbound::ConfigurationAcknowledged(Empty).encode())
+                    .map_err(err);
+                let again = acknowledged.and_then(|()| {
+                    configure(
+                        brand.as_deref(),
+                        &bot.far,
+                        &mut Reconfiguring(&mut reader, &writer),
                     )
-                } else {
-                    "sent back to configuration".into()
                 });
+                bot.configuring.store(false, Ordering::SeqCst);
+                bot.far.reconfigured();
+                match again {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        bot.online.store(false, Ordering::SeqCst);
+                        *lock(&bot.error) = Some(format!("configuring again: {e}"));
+                        return;
+                    }
+                }
+            }
+            cb::DISCONNECT => {
+                bot.online.store(false, Ordering::SeqCst);
+                *lock(&bot.error) = Some(format!(
+                    "disconnected: {}",
+                    String::from_utf8_lossy(&body)
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>()
+                ));
                 return;
             }
             _ => Ok(()),
@@ -1333,7 +1438,7 @@ fn run_bot(
 ) {
     let name = format!("{}{index}", o.name);
     let asked = Instant::now();
-    let connection = match join(&o, &name) {
+    let connection = match join(&o, &name, &bot.far) {
         Ok(c) => c,
         Err(e) => {
             *lock(&bot.error) = Some(e);
@@ -1357,7 +1462,8 @@ fn run_bot(
             .then(|| o.capture.as_deref().and_then(Capture::create))
             .flatten();
         let ack_rate = o.ack_rate;
-        thread::spawn(move || read(reader, writer, bot, track, ack_rate, capture));
+        let brand = o.brand.clone();
+        thread::spawn(move || read(reader, writer, bot, track, ack_rate, capture, brand));
     }
     use ids::play::serverbound as sb;
     // Wait for the spawn position. The walk centres on it, until a teleport moves the bot far (`re_anchor`).
@@ -1379,7 +1485,17 @@ fn run_bot(
         // Where the bots gather, for a client that comes to watch them (tools/perf_bench.py --server-bots).
         println!("{}", json!({ "spawn": spawn }));
     }
-    let send = |body: Vec<u8>| lock(&writer).send(&body).is_ok();
+    // Nothing of the play state goes out while a proxy has the connection in configuration again.
+    // The flag is read under the writer's lock: the acknowledgement takes that lock too, so a packet
+    // either goes out in play before it, or is dropped here instead of landing in configuration.
+    let send = |body: Vec<u8>| {
+        let mut writer = lock(&writer);
+        if bot.configuring.load(Ordering::SeqCst) {
+            true
+        } else {
+            writer.send(&body).is_ok()
+        }
+    };
     if !o.no_loaded {
         send(raw(sb::PLAYER_LOADED, |_| {}));
     }
@@ -1449,7 +1565,12 @@ fn run_bot(
         let here = ((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
         // The abusive client doesn't wait for its chunk, as a real client must.
         let mut survival_move = false;
-        if let Some(survival) = &mut survival {
+        if bot.configuring.load(Ordering::SeqCst) {
+            // In configuration again: `send` drops what this tick would write, so nothing here may
+            // advance as if it had been written (the position, the explored distance, an attack).
+            // The movement send at the tick's end still goes through `send`, which drops it and
+            // reports it written, so the bot is not marked offline for a pause.
+        } else if let Some(survival) = &mut survival {
             if lock(&bot.held).contains(&here) {
                 survival_move =
                     survival.tick(&mut pos, &mut lock(bot.survival.as_ref().unwrap()), &send);
@@ -1628,6 +1749,7 @@ fn run_bot(
         if joined.elapsed().as_secs_f64() >= o.attack_after
             && tick % 10 == 0
             && rounds < o.attack_rounds
+            && !bot.configuring.load(Ordering::SeqCst)
         {
             let targets: Vec<i32> = lock(&bot.target).iter().filter_map(|t| t.1).collect();
             // A round counts once a target is known.
@@ -1645,7 +1767,11 @@ fn run_bot(
         if o.far > 0 && joined.elapsed().as_secs_f64() >= o.far_after {
             let dump =
                 (o.far_dump.as_ref()).map(|dir| PathBuf::from(dir).join(format!("{name}.tiles")));
-            bot.far.start(pos, i32::from(o.view_distance), o.far, dump);
+            bot.far
+                .start(pos, i32::from(o.view_distance), o.far, o.far_inflight, dump);
+            if o.far_follow {
+                bot.far.follow(pos);
+            }
             for data in bot.far.requests() {
                 send(
                     play::Serverbound::CustomPayload(configuration::CustomPayload {
@@ -1954,6 +2080,7 @@ mod tests {
                 bot,
                 false,
                 ack_rate,
+                None,
                 None,
             )
         });

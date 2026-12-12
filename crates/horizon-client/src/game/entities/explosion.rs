@@ -8,7 +8,8 @@ use super::{
 };
 use horizon_client::health::DamageLevel;
 use horizon_client::{
-    Result, blocks::Fluid, collisions::SceneCollisions, items::ItemStack, mobs::Who, text::Text,
+    Result, blocks::Fluid, collisions::SceneCollisions, items::ItemStack, mobs::Who,
+    projectiles::ProjectileKind, text::Text,
 };
 use horizon_core::{
     geometry::{Vec3, VoxelShape},
@@ -246,6 +247,18 @@ pub(super) fn blast_spares_decorations(
     source_in_water || mob_refused || (!mob_griefing && !interaction.affects_blocklike())
 }
 
+/// `#minecraft:redirectable_projectile` membership by kind: a ghast's
+/// fireball and both wind charges (not a small fireball, whose type is
+/// `minecraft:small_fireball`).
+fn redirectable_projectile_kind(kind: &ProjectileKind) -> bool {
+    matches!(
+        kind,
+        ProjectileKind::LargeFireball { .. }
+            | ProjectileKind::WindCharge
+            | ProjectileKind::BreezeWindCharge
+    )
+}
+
 /// How far the blast's `center` is from `p`.
 fn blast_distance(center: [f64; 3], p: [f64; 3]) -> f64 {
     ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt()
@@ -473,6 +486,98 @@ impl Game<'_> {
         // it directly, even after its own tick marked it removed.
         self.combat.explosion_source.map(Who::Mob)
     }
+    /// `damageSource.getEntity()` for a redirectable projectile in this
+    /// blast (`ServerExplosion.hurtEntities`): `DamageSource.getEntity()`
+    /// is the *causing* entity, which the walk already resolves as the
+    /// blast's kill credit (`explosion_kill_credit`): an explicit
+    /// crystal/cart cause, a primed TNT's owner, a projectile's living
+    /// owner, the exploding mob itself, or none. Resolved here to a
+    /// projectile's owner fields (who, UUID, guest); the causing entity
+    /// is always living or null, never a vehicle. A causing mob that is
+    /// not (or no longer) in the level — the creeper its own blast
+    /// removed, a dragon or stand a native blast names — keeps only its
+    /// UUID, as an unresolved `EntityReference` does. No causing entity
+    /// (an unowned TNT, an ownerless crystal/cart source, a bed's blast)
+    /// clears the owner, as `EntityReference.of(null)` does.
+    fn blast_damage_owner(
+        &mut self,
+        credit: Option<super::commands::Target>,
+    ) -> (Option<Who>, Option<[i32; 4]>, Option<u32>) {
+        use super::commands::Target;
+        match credit {
+            None => (None, None, None),
+            Some(Target::Player) => (Some(Who::Player), self.player_uuid_of(None), None),
+            Some(Target::Guest(conn)) => (
+                Some(Who::Player),
+                self.player_uuid_of(Some(conn)),
+                Some(conn),
+            ),
+            Some(Target::Mob(id)) => {
+                if self.mobs.iter().any(|m| m.id == id && !m.removed) {
+                    (Some(Who::Mob(id)), Some(self.uuid_for(id)), None)
+                } else {
+                    let uuid = self
+                        .persist
+                        .uuids
+                        .get(&id)
+                        .copied()
+                        .or_else(|| Some(self.uuid_for(id)));
+                    (None, uuid, None)
+                }
+            }
+            Some(_) => (None, None, None),
+        }
+    }
+
+    /// `Projectile.setOwner(damageSource.getEntity())` for the projectile
+    /// at `i` when its type is in `#minecraft:redirectable_projectile` (a
+    /// ghast's fireball and both wind charges): it is the blast's causing
+    /// entity's now, for the damage credit and the deflection checks that
+    /// read `owner` from here on. Anything else keeps its owner.
+    fn blast_set_projectile_owner(
+        &mut self,
+        i: usize,
+        fields: &(Option<Who>, Option<[i32; 4]>, Option<u32>),
+    ) {
+        self.creatures.projectiles.update(i, |p| {
+            if redirectable_projectile_kind(&p.kind) {
+                (p.owner, p.owner_uuid, p.guest) = *fields;
+                p.owner_vehicle = None;
+            }
+        });
+    }
+
+    /// The `setOwner` half of `hurtEntities` for a projectile the blast
+    /// does not push: a wind charge's `push` is empty in vanilla, yet the
+    /// owner still changes when the blast does not ignore it and it stands
+    /// within the diameter. Its motion stays as it was.
+    fn blast_redirect_projectile(
+        &mut self,
+        handle: EntityHandle,
+        center: [f64; 3],
+        diameter: f64,
+        blast: &Blast,
+        fields: &(Option<Who>, Option<[i32; 4]>, Option<u32>),
+    ) {
+        let EntityHandle::Projectile(i) = handle else {
+            return;
+        };
+        if with_entity!(self, handle, e => e.ignores_explosion(blast)) {
+            return;
+        }
+        self.creatures.projectiles.update(i, |p| {
+            if !redirectable_projectile_kind(&p.kind) {
+                return;
+            }
+            let feet = p.position;
+            if blast_distance(center, [feet.x, feet.y, feet.z]) / diameter > 1.0 {
+                return;
+            }
+            (p.owner, p.owner_uuid, p.guest) = *fields;
+            p.owner_vehicle = None;
+        });
+    }
+
     /// `ServerExplosion.getSeenPercent` for an entity box.
     pub(in crate::game) fn seen_percent(
         &self,
@@ -1084,6 +1189,11 @@ impl Game<'_> {
         // `VehicleEntity.hurtServer` credits its ENTITY_DAMAGE to
         // `DamageSource.getEntity`, which for a blast is its indirect source.
         let blast_by = self.explosion_kill_credit();
+        // `ServerExplosion.hurtEntities`: a redirectable projectile the
+        // blast pushes becomes `damageSource.getEntity()`'s (the causing
+        // entity `blast_by` names), read once for the walk as the
+        // DamageSource was made.
+        let damage_owner = self.blast_damage_owner(blast_by);
         let mut destroyed_contents = Vec::new();
         let provenance = self.lan.as_ref().is_some_and(|lan| lan.hub.provenance_on());
         let mut gone = Vec::new();
@@ -1139,7 +1249,8 @@ impl Game<'_> {
             }
             // An entity the blast's list does not name is neither hurt nor
             // pushed; without a listener the storages are the walk.
-            let hit = if with_entity!(self, handle, e => self.combat.visits(e.id())) {
+            let visited = with_entity!(self, handle, e => self.combat.visits(e.id()));
+            let hit = if visited {
                 let seen = hurts || knockback != 0.0;
                 with_entity!(self, handle, e => self.blast_hit(e, center, diameter, &blast, seen))
             } else {
@@ -1194,6 +1305,12 @@ impl Game<'_> {
                                 }),
                             from: Some(center),
                             attacker_species: cause,
+                            // `DamageSources.explosion(direct, causing)`: the
+                            // exploding entity is the direct entity even when
+                            // nothing caused it (an ownerless primed TNT,
+                            // cart or crystal); a bed's blast has neither.
+                            direct: self.combat.explosion_direct.is_some()
+                                || self.combat.explosion_source.is_some(),
                         };
                         // `DamageSource.isDirect`: a blast's direct entity is the
                         // one that exploded, so only a mob's own blast (a creeper's,
@@ -1371,6 +1488,15 @@ impl Game<'_> {
                     }
                     other => with_entity_mut!(self, other, e => e.push_from_explosion(push)),
                 }
+                // After the push, as vanilla: a redirectable projectile
+                // becomes the blast's causing entity's.
+                if let EntityHandle::Projectile(i) = handle {
+                    self.blast_set_projectile_owner(i, &damage_owner);
+                }
+            } else if visited {
+                // No push reached it (a wind charge's motion stays), but a
+                // redirectable projectile in reach still changes hands.
+                self.blast_redirect_projectile(handle, center, diameter, &blast, &damage_owner);
             }
         }
         // The original target walk is finished: released contents cannot be

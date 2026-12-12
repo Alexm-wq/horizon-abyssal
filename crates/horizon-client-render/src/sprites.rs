@@ -217,6 +217,12 @@ impl SpriteAnimation {
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
+    /// Whether any texel across all frames has alpha > 252 (`> 0.99`, OIT's
+    /// `OIT_FULLY_OPAQUE_ALPHA` threshold).
+    pub fn has_opaque_alpha(&self) -> bool {
+        (0..self.frame_count())
+            .any(|f| self.pixels(f).as_chunks::<4>().0.iter().any(|p| p[3] > 252))
+    }
     /// Compress CPU frame buffers with LZ4 once the GPU holds the animation frames.
     /// Subsequent [`Self::pixels`] calls transparently decompress on demand.
     pub fn pack(&mut self) {
@@ -308,11 +314,20 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = 256 << 20;
 /// The budget in bytes the next resource load keeps to (`set_texture_budget`).
 static TEXTURE_BUDGET: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(DEFAULT_TEXTURE_BUDGET);
+/// Scales the default texture budget on low-RAM machines when the user leaves
+/// `textureBudgetMiB` at 0 (Auto).
+pub fn default_texture_budget_for_ram(ram_bytes: Option<u64>) -> u64 {
+    match ram_bytes {
+        Some(b) if b <= (4u64 << 30) => 64 << 20,
+        Some(b) if b <= (8u64 << 30) => 128 << 20,
+        _ => DEFAULT_TEXTURE_BUDGET,
+    }
+}
 /// The block textures' budget from the `textureBudgetMiB` setting (0 for the default), for
 /// resources loaded from now on.
 pub fn set_texture_budget(mib: u32) {
     let bytes = match mib {
-        0 => DEFAULT_TEXTURE_BUDGET,
+        0 => default_texture_budget_for_ram(horizon_system::ram_bytes()),
         mib => u64::from(mib) << 20,
     };
     TEXTURE_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -384,10 +399,20 @@ pub const NO_SPECULAR: [u8; 4] = [0, 0, 0, 0];
 /// The largest power-of-two side from `start` down (at least `SPRITE_SIZE`, at most a full
 /// atlas side, whatever the budget) at which `layers` square RGBA layers take at most `bytes`.
 fn side_within(start: u32, layers: u64, bytes: u64) -> u32 {
+    side_within_scaled(start, layers, bytes, false)
+}
+/// Same as [`side_within`], but accounts for the ~33% extra memory of a full mipmap chain.
+fn side_within_mipped(start: u32, layers: u64, bytes: u64) -> u32 {
+    side_within_scaled(start, layers, bytes, true)
+}
+fn side_within_scaled(start: u32, layers: u64, bytes: u64, mipped: bool) -> u32 {
     let mut size = start
         .clamp(SPRITE_SIZE, crate::hud::MAX_ATLAS_SIZE)
         .next_power_of_two();
-    let take = |size: u32| u128::from(layers) * u128::from(size).pow(2) * 4;
+    let take = |size: u32| {
+        let mip0 = u128::from(layers) * u128::from(size).pow(2) * 4;
+        if mipped { mip0 * 4 / 3 } else { mip0 }
+    };
     while size > SPRITE_SIZE && take(size) > u128::from(bytes) {
         size /= 2;
     }
@@ -644,7 +669,7 @@ impl Sprites {
         let largest = self.native.iter().map(|n| n.0).max().unwrap_or(SPRITE_SIZE);
         self.minimum_size = self.native.iter().map(|n| n.0).min().unwrap_or(SPRITE_SIZE);
         let budget = TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
-        let size = side_within(largest, layers, budget);
+        let size = side_within_mipped(largest, layers, budget);
         if pixels {
             log::info!(
                 "Horizon: block sprites: {layers} layers at {size} px (largest {largest} px, budget {} MiB)",
@@ -839,6 +864,19 @@ impl Sprites {
     /// in reverse name order, until the rest fit; the missing texture stands in for them.
     /// Vanilla's textures are never given up. A pack that fits is left as it is.
     pub fn plan_within_capacity<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        let names: Vec<&str> = names.into_iter().collect();
+        // Only textures this would newly insert count against the arrays known so far: a
+        // name repeated by several models, or already planned, takes no new layer.
+        let new: std::collections::BTreeSet<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| !self.layers.contains_key(*n) && !self.dropped.contains(*n))
+            .collect();
+        // Past the arrays known so far, the boot renderer opening beside this load may report
+        // an adapter that binds more (#21509): wait for it rather than give textures up.
+        if self.native.len() + new.len() > max_layers().saturating_sub(LATE_LAYERS) {
+            crate::gfx::await_adapter();
+        }
         self.plan_within(names, max_layers().saturating_sub(LATE_LAYERS));
     }
     fn plan_within<'a>(&mut self, names: impl IntoIterator<Item = &'a str>, capacity: usize) {
@@ -1694,6 +1732,18 @@ mod tests {
         assert_eq!(side_within(64, 1300, 1536 << 20), 64);
         // Never under vanilla's size, whatever the budget.
         assert_eq!(side_within(512, 1300, 1), SPRITE_SIZE);
+    }
+    #[test]
+    fn mipmap_aware_and_ram_scaled_texture_budget() {
+        assert_eq!(default_texture_budget_for_ram(Some(4 << 30)), 64 << 20);
+        assert_eq!(default_texture_budget_for_ram(Some(8 << 30)), 128 << 20);
+        assert_eq!(
+            default_texture_budget_for_ram(Some(16 << 30)),
+            DEFAULT_TEXTURE_BUDGET
+        );
+        // 1300 layers of 512 px mip0 = ~1.36 GB; with mipmap chain (~1.82 GB) it exceeds 1.5 GiB so drops to 256.
+        assert_eq!(side_within(512, 1300, 1536 << 20), 512);
+        assert_eq!(side_within_mipped(512, 1300, 1536 << 20), 256);
     }
     #[test]
     fn labpbr_maps_follow_the_texture_budget() {

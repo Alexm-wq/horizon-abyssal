@@ -274,6 +274,9 @@ impl Game<'_> {
         // hurtWithoutBreaking (Unbreaking applies), then consumeAndReturn(1, player).
         self.hurt_held_without_breaking(1);
         let mut thrown = self.held().cloned().unwrap_or(stack);
+        if thrown.count > 1 {
+            thrown.stack_id = horizon_core::provenance::StackId::NONE;
+        }
         thrown.count = 1;
         if !self.creative {
             let held = self.held_mut();
@@ -506,10 +509,28 @@ impl Game<'_> {
             }
             let mut observation = None;
             let rest = match by.guest {
-                None => self.add_stack_to_inventory(t.stack.clone()),
+                None => {
+                    let inventory = self.inventory.clone();
+                    let offhand = self.offhand.clone();
+                    let rest = self.add_stack_to_inventory(t.stack.clone());
+                    if rest.is_some() && !by.creative {
+                        self.inventory = inventory;
+                        self.offhand = offhand;
+                    }
+                    rest
+                }
                 Some(conn) => {
                     observation = self.provenance_trident_pickup_before(conn, t.id, &t.stack);
-                    let rest = self.as_guest(conn, |g| g.add_stack_to_inventory(t.stack.clone()));
+                    let rest = self.as_guest(conn, |g| {
+                        let inventory = g.inventory.clone();
+                        let offhand = g.offhand.clone();
+                        let rest = g.add_stack_to_inventory(t.stack.clone());
+                        if rest.is_some() && !by.creative {
+                            g.inventory = inventory;
+                            g.offhand = offhand;
+                        }
+                        rest
+                    });
                     let Some(rest) = rest else {
                         return false;
                     };
@@ -1441,6 +1462,7 @@ mod tests {
         assert_eq!(game.tridents.len(), 1);
         assert_eq!(game.tridents[0].stack.damage, 250);
         assert_eq!(game.tridents[0].stack.count, 1);
+        assert!(!game.tridents[0].stack.stack_id.is_tracked());
         assert_eq!(game.held().unwrap().count, 1);
         assert_eq!(game.tridents[0].pickup, super::Pickup::Allowed);
         assert_eq!(game.tridents[0].owner_uuid, game.level.player_uuid);
@@ -1498,6 +1520,50 @@ mod tests {
                 .filter(|p| matches!(p, C::PlayerPosition(_)))
                 .count();
             assert_eq!(teleports, 0, "the lift was sent back as a teleport");
+        });
+    }
+
+    /// Survival pickup rolls back a partial insertion, so a stacked projectile cannot duplicate
+    /// the remainder by staying in the world after part of it entered the inventory.
+    #[test]
+    #[ignore = "daily"]
+    fn a_partial_survival_pickup_does_not_duplicate_a_stacked_trident() {
+        use crate::game::native_projectiles::impact_probe::{with_probe, Action};
+        use horizon_core::geometry::Vec3;
+        use horizon_core::nbt::Tag;
+
+        with_probe(Action::Allow, true, |game, _| {
+            let mut slot = super::ItemStack::new("minecraft:trident", 63);
+            slot.data_mut()
+                .set_other("minecraft:max_stack_size", Some(Tag::Int(64)));
+            game.inventory = vec![Some(slot)];
+            game.inventory.resize(36, None);
+            game.offhand = None;
+
+            let mut trident_stack = super::ItemStack::new("minecraft:trident", 2);
+            trident_stack
+                .data_mut()
+                .set_other("minecraft:max_stack_size", Some(Tag::Int(64)));
+            let mut trident = super::ThrownTrident::remote(
+                17,
+                Vec3::new(0.5, 65.0, 0.5),
+                0.0,
+                0.0,
+            );
+            trident.stack = trident_stack;
+            trident.pickup = super::Pickup::Allowed;
+            let catcher = super::Catcher {
+                guest: None,
+                id: 0,
+                feet: Vec3::new(0.5, 64.0, 0.5),
+                eye: Vec3::new(0.5, 65.62, 0.5),
+                touches: true,
+                creative: false,
+                uuid: game.level.player_uuid,
+            };
+            let before = game.inventory.clone();
+            assert!(!game.trident_taken(&trident, &catcher));
+            assert_eq!(game.inventory, before);
         });
     }
 

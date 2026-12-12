@@ -189,14 +189,18 @@ impl Game<'_> {
         self.save_level_pass(wait, wait, false)?;
         self.save_parked_levels(wait, false)?;
         self.save_game_metadata()?;
-        let pending = std::mem::take(&mut self.pending_provenance_saves);
-        self.publish_provenance_census(
-            horizon_core::provenance::Pass::Save,
-            &pending,
-        );
-        let _ = self.finish_player_autosaves(wait);
+        let players_finished = self.finish_player_autosaves(wait)?;
+        if players_finished {
+            let pending = std::mem::take(&mut self.pending_provenance_saves);
+            self.publish_provenance_census(
+                horizon_core::provenance::Pass::Save,
+                &pending,
+            );
+        }
         self.native_world_saved(wait);
-        if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
+        if players_finished
+            && let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance())
+        {
             sink.flush(horizon_core::provenance::Flush::Save);
         }
         if dedicated {

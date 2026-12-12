@@ -3382,6 +3382,11 @@ impl Hub {
                                 &protos,
                                 true,
                             ) else {
+                                // The shared budget for bodies with live tags filled after
+                                // selection. Retry the nearest deferred column next pass.
+                                self.guests.update(i, |g| {
+                                    g.far_retry = Some(g.far_retry.map_or(idx, |old| old.min(idx)));
+                                });
                                 continue;
                             };
                             body
@@ -3627,6 +3632,16 @@ impl Hub {
             include_far: self.far.is_some(),
         };
         let mut terrain = self.terrain.as_mut();
+        let mut terrain_ready = |c: &Chunk| {
+            rules.as_ref().is_none_or(|rules| {
+                terrain
+                    .as_deref_mut()
+                    .unwrap()
+                    .resident
+                    .get(&encode, rules, (c.x, c.z))
+                    .is_some()
+            })
+        };
         let near: Vec<_> = g
             .chunk_queue
             .iter()
@@ -3638,16 +3653,7 @@ impl Hub {
             } else {
                 usize::MAX
             })
-            .filter(|(_, c)| {
-                rules.as_ref().is_none_or(|rules| {
-                    terrain
-                        .as_deref_mut()
-                        .unwrap()
-                        .resident
-                        .get(&encode, rules, (c.x, c.z))
-                        .is_some()
-                })
-            })
+            .filter(|(_, c)| terrain_ready(c))
             .take(near_take)
             .collect();
         let mut far = Vec::new();
@@ -3680,8 +3686,15 @@ impl Hub {
                 let column = match world.chunks.get(&(x, z)) {
                     // Far columns carry all their own saved light layers. They need no
                     // neighbour views, including at the edge of the level's loading buffer.
-                    Some(c) if c.lit => Column::Level(c),
-                    Some(_) if rules.is_some() => continue,
+                    Some(c) if c.lit && terrain_ready(c) => Column::Level(c),
+                    // A protected resident column may still need light or a worker's
+                    // filtered body. Keep its place just like a pending disk read.
+                    Some(_) if rules.is_some() => {
+                        if len > super::far::LOOKS {
+                            retry.get_or_insert(idx);
+                        }
+                        continue;
+                    }
                     _ => match if let Some(rules) = &rules {
                         ring.saved_for_view(x, z, rules, world)
                     } else {

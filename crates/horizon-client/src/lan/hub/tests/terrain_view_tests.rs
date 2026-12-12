@@ -317,6 +317,43 @@ fn terrain_views_filter_shared_batches_deltas_metadata_and_corrections() {
 }
 
 #[test]
+fn stationary_guest_receives_protected_resident_terrain_beyond_the_near_view() {
+    let (mut hub, rx, mut world) = setup();
+    hub.config.view_distance = 6;
+    hub.far = Some(crate::lan::far::Far::reading(64, Arc::new(|_, _, _| None)));
+    for i in 1..hub.guests.len() {
+        hub.guests.update(i, |g| g.placed = false);
+    }
+    // The protected chest at (0, 0) is in the loaded square just outside the near view.
+    hub.guests.update(0, |g| {
+        g.position[0] = -127.5;
+        g.view_distance = 6;
+        g.info.view_distance = 64;
+    });
+    send_chunks(&mut hub, &mut world);
+
+    // Let the protection worker finish without moving the guest or sweeping the far ring.
+    let rules = hub.terrain_rules(1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        hub.prepare_terrain_pass();
+        if hub
+            .protected_ready(&rules, &world, &|_, _| None, (0, 0))
+            .is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    send_chunks(&mut hub, &mut world);
+    let packets = drain(&rx[0]);
+    let chunk = initial(&packets).expect("the stationary guest should receive the far column");
+    assert_eq!(section_state(chunk, CHEST), 1);
+    assert!(chunk.chunk.block_entities.is_empty());
+}
+
+#[test]
 fn saved_far_view_uses_resident_faces_and_preserves_the_save() {
     use crate::{
         biome::Biomes,

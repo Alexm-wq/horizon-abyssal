@@ -1548,7 +1548,7 @@ fn a_flight_started_after_each_excuse_source_is_judged() {
         let max_gross = steps.iter().map(|step| step.over.gross).max().unwrap_or(0);
         let max_ticks = steps.iter().map(|step| step.over.ticks).max().unwrap_or(0);
         assert!(
-            first.is_some_and(|tick| tick >= 10 && tick < 70),
+            first.is_some_and(|tick| (10..70).contains(&tick)),
             "{source:?} kept the flight excused: first counted tick {first:?}, max offset {max_offset}, max gross {max_gross}, max ticks {max_ticks}"
         );
     }

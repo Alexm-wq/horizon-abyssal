@@ -18,6 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod unheld;
+
 /// Window over which repeated anticheat kicks escalate a player's reconnect cooldown.
 const KICK_COOLDOWN_WINDOW: Duration = Duration::from_secs(30 * 60);
 /// A server tick this long is a stall: the timer judges nothing through it, and for
@@ -579,6 +581,9 @@ impl Hub {
         // teleport). Hovering is vanilla's floating kick. A claim without a new position while the
         // server has the player falling would end that fall: it is judged like any other.
         let still = self.guests[i].position == to;
+        if let Some(verdict) = self.unheld_claim(i, to, stands, still, ctx, events) {
+            return verdict;
+        }
         if still && !self.falling(i) {
             return None;
         }

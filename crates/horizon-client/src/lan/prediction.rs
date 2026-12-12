@@ -26,6 +26,7 @@ pub mod launch;
 pub mod movement;
 pub mod record;
 pub mod turn;
+pub mod vertical;
 pub mod window;
 
 use horizon_core::geometry::Vec3;
@@ -419,6 +420,8 @@ pub struct Replay {
     /// Whether this replay has already used its one bounded unseen-change excuse chain.
     unseen_excused: bool,
     movement: movement::Movement,
+    /// The blatant check's other vertical runs ([`vertical`]).
+    vertical: vertical::Vertical,
     /// What is left of the backlog ticks it may excuse, in [`LAG_COST`]s.
     pub(crate) lag_credit: u32,
     /// The excuse in force (`drift`) is a backlog's: the ticks it covers are paid from the credit.
@@ -482,6 +485,7 @@ impl Replay {
             air_hover_ticks: 0,
             unseen_excused: false,
             movement: Default::default(),
+            vertical: vertical::Vertical::default(),
             lag_credit: LAG_CREDIT,
             lag_drift: false,
             launch: None,
@@ -563,9 +567,10 @@ impl Replay {
         };
         (self.played, self.applied, self.fresh) = (restart.ended, restart.changed, true);
         self.steady = STEADY;
-        self.gross_from = None;
+        self.air_hover_ticks =
+            self.vertical
+                .restart(at, self.gross_from.take(), self.air_hover_ticks);
         self.gross_quiet = 0;
-        self.air_hover_ticks = 0;
         self.unseen_excused = false;
     }
 
@@ -696,11 +701,17 @@ impl Replay {
             // Only a move says whether the client claims the ground: a tick without one leaves
             // the run as it was (it can't be gross anyway, having no position).
             let said_air = tick.flags.map(|f| f & 1 == 0);
-            let hover_candidate =
-                said_air.is_some_and(|air| is_air_hover_candidate(&played, air, hover_exempt));
+            let hover_candidate = said_air.is_some_and(|air| {
+                is_air_hover_candidate(&played, air, hover_exempt)
+                    || vertical::low_hover(&played, air, &self.body)
+            });
             if said_air.is_some() {
                 self.air_hover_ticks = air_hover_streak(self.air_hover_ticks, hover_candidate);
             }
+            let silent = self
+                .vertical
+                .silence(said_air, tick.position.is_some(), hover_candidate);
+            self.air_hover_ticks = self.air_hover_ticks.saturating_add(silent);
             // A tick the client ended a second or more of pings behind the server: a lag spike's
             // backlog, heard and played at once. What the server sent meanwhile reached the client
             // late and all together, so the tick says nothing of a cheat: it is excused, and the
@@ -805,6 +816,7 @@ impl Replay {
             if exempted {
                 self.air_hover_ticks = 0;
             }
+            let glide_fly = self.vertical.glide(&played, said_air, &self.body, exempted);
             // The run says the client has been flying; only a tick that is itself a candidate is
             // gross, so the ticks after a run (a landing, a move that agrees) don't inherit it.
             let hover_fly = hover_candidate && self.air_hover_ticks >= AIR_HOVER_TICKS;
@@ -818,7 +830,7 @@ impl Replay {
                 && !is_slide(&played, &mut self.slid);
             let gross_air = !gross_ground
                 && blatant_speed.is_finite()
-                && (is_gross_air_fly(&played, blatant_speed) || hover_fly);
+                && (is_gross_air_fly(&played, blatant_speed) || hover_fly || glide_fly);
             if !exempted
                 && self.drift == 0
                 && tick.position.is_some()
@@ -834,6 +846,9 @@ impl Replay {
                 over.gross += 1;
                 over.gross_weight += gross_severity(&played, blatant_speed);
                 over.gross_air |= gross_air || beyond;
+                over.gross += self
+                    .vertical
+                    .counted(&played, gross_air, hover_fly || glide_fly);
                 over.moved = true;
                 over.gross_from = Some([from.x, from.y, from.z]);
                 if over.gross_worst.is_none_or(|worst| offset > worst.offset) {
@@ -1473,6 +1488,7 @@ mod tests {
     mod movement_rules;
     mod rejoin;
     mod stealth;
+    mod vertical;
     mod windows;
 
     /// Keys for each tick: 20 walking, 12 sprint-jumping, 12 strafing while turning, 6 still.

@@ -1115,6 +1115,7 @@ pub fn put_replay(w: &mut W, replay: &Replay) {
         gross_quiet,
         air_hover_ticks,
         unseen_excused,
+        vertical,
         lag_credit,
         lag_drift,
         launch,
@@ -1146,6 +1147,7 @@ pub fn put_replay(w: &mut W, replay: &Replay) {
     w.u8(*gross_quiet);
     w.u8(*air_hover_ticks);
     w.bool(*unseen_excused);
+    vertical.put(w);
     w.u32(*lag_credit);
     w.bool(*lag_drift);
     w.opt(*launch, |w, l| {
@@ -1190,6 +1192,7 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
     let gross_quiet = r.u8()?;
     let air_hover_ticks = r.u8()?;
     let unseen_excused = r.bool()?;
+    let vertical = super::super::vertical::Vertical::get(r)?;
     let lag_credit = r.u32()?;
     let lag_drift = r.bool()?;
     let launch = r.opt(|r| {
@@ -1231,6 +1234,7 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
         gross_quiet,
         air_hover_ticks,
         unseen_excused,
+        vertical,
         lag_credit,
         lag_drift,
         launch,

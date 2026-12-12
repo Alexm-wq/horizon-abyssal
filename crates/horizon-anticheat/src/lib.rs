@@ -391,6 +391,9 @@ pub struct Player {
     pub ground: Option<(u64, f64)>,
     /// Where `ground` last dropped a claim of the ground.
     pub ground_refused: Option<[f64; 3]>,
+    /// The server ticks of the first and the last of the claims of the ground in a row that
+    /// nothing held (`Hub::unheld_claim`).
+    pub unheld: Option<(u64, u64)>,
     /// The attacks of the client tick being heard.
     pub attacks: combat::Attacks,
     /// Blatant's shadow score.

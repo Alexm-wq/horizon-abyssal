@@ -493,6 +493,20 @@ pub(super) enum Cheat {
     BackSprint,
     /// Steps up this high without a jump (its own `step_height`), walking.
     StepUp(f64),
+    /// Holds keys `.0` and tells the tick `.1` makes of each one: where it ends, and its ground flag.
+    Told(u8, fn(Tick) -> Option<(Vec3, Option<bool>)>),
+}
+
+/// A client tick, as [`Cheat::Told`] lies about it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Tick {
+    /// The client tick's number in the flight.
+    pub(super) i: usize,
+    pub(super) before: Vec3,
+    pub(super) honest: Vec3,
+    /// On the ground after the tick, as played honestly.
+    pub(super) landed: bool,
+    pub(super) heading: f64,
 }
 
 /// The lines of a failed flight's trail.
@@ -674,6 +688,8 @@ pub(super) struct Flight {
     pub(super) told: Option<u8>,
     /// The blatant check's `kick` and `decay`, where they aren't [`live`]'s.
     pub(super) kick: Option<(f32, f32)>,
+    /// A cheat's keys on each tick, where they aren't its [`Cheat::Told`] ones throughout.
+    pub(super) script: Option<fn(usize) -> u8>,
     /// What the player has on it, on the client and on the server alike.
     kit: Kit,
 }
@@ -690,6 +706,7 @@ impl Flight {
             cheat,
             told: None,
             kick: None,
+            script: None,
             kit: Kit::default(),
         }
     }
@@ -706,6 +723,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         cheat,
         told,
         kick,
+        script,
         kit,
     } = *flight;
     let fixture = sim.f;
@@ -784,6 +802,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             Cheat::Boost(_, false) | Cheat::Sprint(false) | Cheat::NoSlow | Cheat::BackSprint => {
                 FORWARD | SPRINT
             }
+            Cheat::Told(keys, _) => keys,
         };
         pilot.left = u32::MAX;
     }
@@ -792,6 +811,12 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
     let mut noise = Player::default();
     // The last server tick the client has handled, and how many ticks behind its answers are.
     let (mut seen, mut lag) = (None::<u64>, rng.below(4));
+    // A told flight's packets as a vanilla client sends them (LocalPlayer.sendPosition), and any
+    // flight's with `ANTICHEAT_FUZZ_SPARSE`: the last position, look and ground flag it sent, and
+    // the ticks since that position. None: a teleport to accept, which the next move says.
+    let sparse = matches!(cheat, Some(Cheat::Told(..)))
+        || std::env::var_os("ANTICHEAT_FUZZ_SPARSE").is_some();
+    let (mut last_move, mut reminder) = (None::<(Vec3, (f32, f32), u8)>, 0u32);
     // What the server sent that the client hasn't handled yet.
     let mut sent: VecDeque<(u64, Change)> = VecDeque::new();
     // A teleport on its way to the client: the server tick that sent it, and where to.
@@ -1025,6 +1050,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             (client.position, client.velocity) = (to, Vec3::ZERO);
             server.body.ticks_frozen = client.ticks_frozen;
             server.record.teleported([to.x, to.y, to.z], false);
+            last_move = None;
             let restart = server.record.take_restart().unwrap();
             let Server {
                 record,
@@ -1072,6 +1098,9 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                 heading = 1.0;
             }
             pilot.yaw = if heading > 0.0 { 0.0 } else { 180.0 };
+            if let Some(script) = script {
+                pilot.keys = script(i);
+            }
         }
         let (input, yaw, pitch) = pilot.next(rng, i);
         (client.yaw, client.pitch) = (yaw, pitch);
@@ -1132,6 +1161,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         glide_started |= !glided && client.fall_flying;
         let honest = client.position;
         dump(i, honest, 0.0);
+        let (mut told_ground, mut lie_ground) = (None, None);
         if i >= 20 && teleport.is_none() {
             let lie = match cheat {
                 Some(Cheat::Speed(speed)) if grounded && client.ground.on_ground => {
@@ -1154,6 +1184,17 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                     let height = if grounded { before.y + 0.5 } else { before.y };
                     Some(Vec3::new(before.x, height, before.z + heading * speed))
                 }
+                Some(Cheat::Told(_, lie)) => lie(Tick {
+                    i,
+                    before,
+                    honest,
+                    landed: client.ground.on_ground,
+                    heading,
+                })
+                .map(|(at, ground)| {
+                    lie_ground = ground;
+                    at
+                }),
                 _ => None,
             };
             // A lie that would leave the scene is not told.
@@ -1163,6 +1204,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                 && lie.y < f64::from(ROOF - 3)
             {
                 client.position = lie;
+                told_ground = lie_ground;
             }
         }
         // ServerboundPlayerAbilitiesPacket, heard before the tick's end.
@@ -1170,10 +1212,31 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         // The server freezes its copy of the player in powder snow as the client freezes itself.
         server.body.ticks_frozen = client.ticks_frozen;
         let p = client.position;
-        let ground = u8::from(client.ground.on_ground);
-        server
-            .record
-            .moved(Some([p.x, p.y, p.z]), Some((yaw, pitch)), ground);
+        let ground = u8::from(told_ground.unwrap_or(client.ground.on_ground));
+        reminder += 1;
+        match last_move.filter(|_| sparse) {
+            Some((at, look, flag)) => {
+                let d = Vec3::new(p.x - at.x, p.y - at.y, p.z - at.z);
+                let moved = d.length_squared() > 4.0e-8 || reminder >= 20;
+                let turned = look != (yaw, pitch);
+                if moved || turned || flag != ground {
+                    let position = moved.then_some([p.x, p.y, p.z]);
+                    server
+                        .record
+                        .moved(position, turned.then_some((yaw, pitch)), ground);
+                }
+                if moved {
+                    (last_move, reminder) = (Some((p, (yaw, pitch), ground)), 0);
+                }
+                last_move = last_move.map(|(at, _, _)| (at, (yaw, pitch), ground));
+            }
+            None => {
+                server
+                    .record
+                    .moved(Some([p.x, p.y, p.z]), Some((yaw, pitch)), ground);
+                (last_move, reminder) = (Some((p, (yaw, pitch), ground)), 0);
+            }
+        }
         // The cheats that hop or sprint do it without a word to the server.
         let unsaid = matches!(cheat, Some(Cheat::Hop | Cheat::Sprint(_)));
         let sprinting = client.sprinting && !unsaid;
@@ -1462,6 +1525,7 @@ fn an_honest_client_is_never_flagged_wherever_it_goes() {
                     cheat: None,
                     told: None,
                     kick: None,
+                    script: None,
                     kit,
                 };
                 let flown = fly(&mut sim, &mut rng, &flight);
@@ -1685,6 +1749,7 @@ fn a_no_slow_client_is_counted_on_grounded_terrain() {
                 cheat: Some(Cheat::NoSlow),
                 told: None,
                 kick: None,
+                script: None,
                 kit: Kit::default(),
             },
         );
@@ -1758,6 +1823,7 @@ fn a_lying_client_is_sent_back_then_kicked() {
                     cheat: Some(cheat),
                     told: None,
                     kick: None,
+                    script: None,
                     kit: Kit::default(),
                 };
                 let flown = fly(scene, &mut rng, &flight);

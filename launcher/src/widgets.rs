@@ -328,11 +328,33 @@ pub(crate) fn button(
     keyboard(track_hover(base, id), &t).active(|s| s.opacity(theme::PRESSED).top(px(1.)))
 }
 
+/// Bytes of a copied single line shown whole in a confirmation toast; a longer line is cut
+/// to a preview of at most this many bytes.
+const COPY_PREVIEW_BYTES: usize = 80;
+
+/// What copying `text` says in the toast: short single-line text whole, as before; a long
+/// single line as a short preview cut on a char boundary; multi-line text by its line count.
+/// Only the wording is shortened — the caller still copies the full text.
+pub(crate) fn copied_message(text: &str) -> String {
+    let lines = text.lines().count();
+    if lines > 1 {
+        return trf("Copied {count} lines", &[("count", &lines.to_string())]);
+    }
+    if text.len() <= COPY_PREVIEW_BYTES {
+        return trf("Copied {text}", &[("text", text)]);
+    }
+    let mut cut = COPY_PREVIEW_BYTES;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    trf("Copied {text}…", &[("text", &text[..cut])])
+}
+
 /// Copies to the clipboard, or into `HORIZON_LAUNCHER_CLIPBOARD` when a test run sets it
 /// (`horizon_launcher::desktop_seams`).
 pub(crate) fn copy_to_clipboard(cx: &mut App, item: gpui::ClipboardItem) {
     match item.text() {
-        Some(text) => glass_toast::say(trf("Copied {text}", &[("text", &text)])),
+        Some(text) => glass_toast::say(copied_message(&text)),
         None => glass_toast::say(tr("Copied the picture")),
     }
     if let Some(file) = horizon_launcher::desktop_seams::clipboard_file() {
@@ -690,6 +712,28 @@ pub(crate) fn row_menu_after_press(
     Some((id.to_owned(), false))
 }
 
+/// The row menu a press on row `id` leaves open when that same press may first have closed
+/// a menu from outside it: `closed_at` is where the press went down and whose menu it
+/// closed, `press_at` where this row's press went down. A press on the row whose menu just
+/// closed leaves it closed; a press on another row moves the menu there; any other press
+/// (a new one, at another position, or a keyboard click) toggles as
+/// [`row_menu_after_press`] does.
+pub(crate) fn row_menu_after_press_closed(
+    open: Option<(String, bool)>,
+    closed_at: Option<(Point<Pixels>, String)>,
+    press_at: Option<Point<Pixels>>,
+    id: &str,
+) -> Option<(String, bool)> {
+    let closed_owner = closed_at
+        .filter(|(at, _)| press_at.as_ref() == Some(at))
+        .map(|(_, owner)| owner);
+    match closed_owner.as_deref() {
+        Some(owner) if owner == id => None,
+        Some(_) => Some((id.to_owned(), false)),
+        None => row_menu_after_press(open, id),
+    }
+}
+
 pub(crate) fn disabled(b: Stateful<Div>) -> Stateful<Div> {
     b.opacity(theme::DISABLED).cursor_default().tab_stop(false)
 }
@@ -971,5 +1015,41 @@ pub(crate) fn progress_bar(fraction: Option<(f32, f32)>, t: &Theme) -> Div {
                 |d, p| d.left(relative(-0.3 + 1.3 * p)),
             ),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_copied_text_is_shown_whole() {
+        assert_eq!(copied_message("hello"), "Copied hello");
+    }
+
+    #[test]
+    fn long_copied_line_is_previewed_on_a_char_boundary() {
+        let long = "a".repeat(200);
+        assert_eq!(copied_message(&long), format!("Copied {}…", "a".repeat(80)));
+
+        // `é` is 2 bytes (79..81), so an 80-byte cut lands inside it and backs off to 79.
+        let accented = format!("{}é{}", "a".repeat(79), "b".repeat(50));
+        assert_eq!(
+            copied_message(&accented),
+            format!("Copied {}…", "a".repeat(79))
+        );
+
+        // `🦀` is 4 bytes (78..82), so the cut backs off to 78.
+        let emoji = format!("{}🦀{}", "a".repeat(78), "b".repeat(50));
+        assert_eq!(
+            copied_message(&emoji),
+            format!("Copied {}…", "a".repeat(78))
+        );
+    }
+
+    #[test]
+    fn multiline_copied_text_is_reported_by_line_count() {
+        assert_eq!(copied_message("one\ntwo\nthree"), "Copied 3 lines");
+        assert_eq!(copied_message("one\r\ntwo"), "Copied 2 lines");
     }
 }

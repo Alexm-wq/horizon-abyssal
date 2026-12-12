@@ -552,7 +552,10 @@ mod tests {
         abilities.update_for_mode(1);
         game.acting_abilities = Some(abilities);
         let _ = game.tick();
-        assert!(game.screen == Screen::Creative, "instabuild keeps the screen");
+        assert!(
+            game.screen == Screen::Creative,
+            "instabuild keeps the screen"
+        );
         game.acting_abilities.as_mut().unwrap().instabuild = false;
         let _ = game.tick();
         assert!(game.screen == Screen::Inventory);

@@ -253,6 +253,50 @@ fn stack_then_weapon_in_component_order() {
     });
 }
 
+/// A firework rocket is spawned through `Projectile.spawnProjectile` too
+/// (`FireworkRocketItem.useOn`/`use`, the dispenser's and crossbow's angled
+/// shots): the rocket stack's `projectile_spawned` effects run on it — ignite
+/// sets its fire ticks, an impulse along its shot rotation adds to its motion,
+/// a sound plays — where an unenchanted stack's rocket stays plain.
+#[test]
+#[ignore = "daily"]
+fn a_launched_rocket_takes_its_stacks_spawned_effects() {
+    let defs = [(
+        "hot",
+        json!([{"effect": {"type": "minecraft:all_of", "effects": [
+            ignite(3.0),
+            {"type": "minecraft:apply_impulse", "direction": [0, 1, 0],
+             "coordinate_scale": [1, 1, 1], "magnitude": 2},
+            sound("minecraft:entity.firework_rocket.launch"),
+        ]}}]),
+    )];
+    with_enchantments(&defs, |game| {
+        let stack = enchanted("minecraft:firework_rocket", 1, &[("spawn_test:hot", 1)]);
+        game.audio.capture = Some(Vec::new());
+        // Shot due north: yaw and pitch 0, so the up impulse stands.
+        game.launch_angled_rocket(Vec3::new(0.5, 70.0, 0.5), &stack, None, |_| {
+            Vec3::new(0.0, 0.0, 2.0)
+        });
+        let heard = played(game);
+        let rocket = game.rockets.iter().next().unwrap();
+        assert_eq!(rocket.fire_ticks, 60, "ignite(3.0) is 60 ticks");
+        assert_eq!(rocket.velocity, Vec3::new(0.0, 2.0, 2.0));
+        assert_eq!(
+            heard.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+            ["minecraft:entity.firework_rocket.launch"],
+            "the effect's sound plays once"
+        );
+        // An unenchanted rocket: no fire, no impulse.
+        let plain = ItemStack::new("minecraft:firework_rocket", 1);
+        game.launch_angled_rocket(Vec3::new(0.5, 70.0, 0.5), &plain, None, |_| {
+            Vec3::new(0.0, 0.0, 2.0)
+        });
+        let plain_rocket = &game.rockets[1];
+        assert_eq!(plain_rocket.fire_ticks, 0);
+        assert_eq!(plain_rocket.velocity, Vec3::new(0.0, 0.0, 2.0));
+    });
+}
+
 /// The mod host's owner launch applies the supplied stack's effects once,
 /// whatever its count, leaves the stack alone, and refuses a stack with an
 /// effect the engine does not apply yet before drawing anything.

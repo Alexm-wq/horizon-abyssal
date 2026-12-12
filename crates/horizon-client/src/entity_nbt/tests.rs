@@ -966,6 +966,7 @@ fn rocket_and_trident_round_trip() {
             left_owner: false,
             on_ground: true,
             has_been_shot: false,
+            fire_ticks: 0,
             fall_distance: 2.5,
         },
         [1, 2, 3, 4],

@@ -129,6 +129,63 @@ fn a_placed_cushion_keeps_its_stacks_custom_name() {
     assert_eq!(game.cushions[0].custom_name, None);
 }
 
+/// `CushionItem.useOn`'s `createDefaultStackConfig`: besides `CUSTOM_NAME`, the
+/// stack's `minecraft:entity_data` is merged over the placed cushion
+/// (`TypedEntityData.loadInto`), so a command cushion's data — a `CustomName`
+/// over the component's, a `color`, `Tags` — is on the entity it places. Data
+/// naming another entity type merges nothing.
+#[test]
+#[ignore = "daily"]
+fn a_placed_cushion_keeps_its_stacks_entity_data() {
+    let mut game = game();
+    game.creative = true;
+    let mut stack = named_stack();
+    stack.data_mut().set_other(
+        "minecraft:entity_data",
+        Some(Tag::compound([
+            ("id", Tag::String("minecraft:cushion".into())),
+            ("CustomName", Tag::String("DataSeat".into())),
+            ("color", Tag::String("red".into())),
+            ("Tags", Tag::List(vec![Tag::String("spawned".into())])),
+        ])),
+    );
+    assert!(game.place_cushion(&top_hit(), &stack));
+    let cushion = &game.cushions[0];
+    assert_eq!(
+        cushion.custom_name,
+        Some(Tag::String("DataSeat".into())),
+        "the entity_data CustomName wins over the custom_name component"
+    );
+    assert_eq!(cushion.color_name(), "red", "and its color applies");
+    let raw = game
+        .persist
+        .raw
+        .get(&cushion.id)
+        .expect("the placed cushion keeps its loaded tag");
+    assert_eq!(
+        raw.get("Tags"),
+        Some(&Tag::List(vec![Tag::String("spawned".into())])),
+        "its Tags stay on the entity"
+    );
+
+    // Data naming another type merges nothing: the component name stands.
+    let mut stack = named_stack();
+    stack.data_mut().set_other(
+        "minecraft:entity_data",
+        Some(Tag::compound([
+            ("id", Tag::String("minecraft:pig".into())),
+            ("CustomName", Tag::String("Wrong".into())),
+        ])),
+    );
+    game.cushions.clear();
+    assert!(game.place_cushion(&top_hit(), &stack));
+    assert_eq!(
+        game.cushions[0].custom_name,
+        Some(Tag::String("Seat".into())),
+        "a pig's entity_data does not land on a cushion"
+    );
+}
+
 /// `Cushion.dropItem` drops nothing when the cause is a player with infinite
 /// materials (`hasInfiniteMaterials`, the TNT's owner for a blast), and the
 /// item otherwise. `BlockAttachedEntity.hurtServer` passes the damage source's

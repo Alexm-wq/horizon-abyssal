@@ -85,9 +85,9 @@ pub struct Over {
 pub(crate) const SLIDE: f64 = 6.0;
 pub(crate) const SLIDE_BACK: f64 = 0.05;
 
-/// Airborne ticks with almost no vertical movement and a replay that is already well below the
-/// client indicate a flight client hovering at normal speed. A short run avoids treating a jump
-/// apex or one knockback tick as flight.
+/// Airborne ticks with small vertical movement and a replay that is already well below the client
+/// indicate a flight client hovering at normal speed. A short run avoids treating a jump apex or
+/// one knockback tick as flight.
 const AIR_HOVER_TICKS: u8 = 10;
 
 /// Ticks within the tolerance in a row after which a replay that lands off takes the client's
@@ -410,7 +410,7 @@ pub struct Replay {
     boundaries: ReplayBoundaries,
     /// Ticks since the last gross ground-speed tick (clears `gross_from` at 20).
     gross_quiet: u8,
-    /// Consecutive airborne hover candidates, for the blatant flight check.
+    /// Airborne hover candidates, with a one-tick decay, for the blatant flight check.
     air_hover_ticks: u8,
     /// Whether this replay has already used its one bounded unseen-change excuse chain.
     unseen_excused: bool,
@@ -791,7 +791,7 @@ impl Replay {
             if exempted {
                 self.air_hover_ticks = 0;
             }
-            let hover_fly = self.air_hover_ticks >= AIR_HOVER_TICKS;
+            let hover_fly = hover_fly(hover_candidate, self.air_hover_ticks);
             if !behind && offset <= AGREED {
                 self.lag_credit = (self.lag_credit + 1).min(LAG_CREDIT);
             }
@@ -1350,8 +1350,8 @@ fn is_air_hover_candidate(played: &Played, exempt: bool) -> bool {
         // `Played::ground` records agreement between the client flag and the replay state, so
         // compare it with the replay's ground bit to recover the client's claimed flag.
         && played.ground != (played.state & Played::GROUND != 0)
-        && played.client[1] >= -0.02
-        && played.client[1] <= 0.10
+        && played.client[1] >= -0.50
+        && played.client[1] < 0.65
         && played.off[1] >= 0.55
 }
 
@@ -1361,6 +1361,10 @@ fn air_hover_streak(previous: u8, candidate: bool) -> u8 {
     } else {
         previous.saturating_sub(1)
     }
+}
+
+fn hover_fly(candidate: bool, streak: u8) -> bool {
+    candidate && streak >= AIR_HOVER_TICKS
 }
 
 /// How many times its limit a gross tick went over by, from 1 to 5: what blatant's shadow score
@@ -2918,6 +2922,9 @@ mod tests {
         }
         hover_ticks = air_hover_streak(hover_ticks, false);
         assert_eq!(hover_ticks, AIR_HOVER_TICKS + 6);
+        assert!(hover_fly(true, AIR_HOVER_TICKS));
+        assert!(!hover_fly(false, AIR_HOVER_TICKS));
+        assert!(!hover_fly(true, AIR_HOVER_TICKS - 1));
     }
 
     #[test]
@@ -2946,6 +2953,35 @@ mod tests {
                 .iter()
                 .any(|step| step.over.gross_air)
         );
+    }
+
+    #[test]
+    fn hover_streak_does_not_mark_a_later_non_candidate_tick() {
+        let Some(steps) = steps_in(
+            Run {
+                script: vec![(16, 0.0); 45],
+                ..Run::walk()
+            },
+            |i, _, honest| {
+                if i >= 10 {
+                    Vec3::new(honest.x, 8.0, honest.z)
+                } else {
+                    honest
+                }
+            },
+            None,
+        ) else {
+            return;
+        };
+        let first = steps.iter().position(|step| step.over.gross > 0);
+        assert!(first.is_some_and(|tick| tick >= 10));
+        let after = steps
+            .iter()
+            .skip(first.unwrap_or(0) + 1)
+            .find(|step| step.played.client[1] < -0.50);
+        if let Some(step) = after {
+            assert_eq!(step.over.gross, 0, "{step:?}");
+        }
     }
 
     #[test]

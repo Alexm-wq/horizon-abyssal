@@ -1,0 +1,3 @@
+# Creative and survival inventory swaps when `abilities.instabuild` changes without a mode change.
+horizon-client game::game_mode::tests::losing_instabuild_without_a_mode_change_swaps_the_creative_screen_out lib daily resources
+horizon-client game::game_mode::tests::gaining_instabuild_without_a_mode_change_swaps_the_survival_inventory_to_creative lib daily resources

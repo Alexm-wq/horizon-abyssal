@@ -80,21 +80,26 @@ impl Game<'_> {
     fn mode_changed_under_inventory(&mut self) {
         let from = self.screen;
         match inventory_after_mode(from, self.creative) {
-            Screen::Creative => {
-                if let Some(c) = self.carried.take() {
-                    let _ = self.add_stack_to_inventory(c);
-                }
-                self.screen = Screen::Creative;
-                self.refresh_creative_tabs();
-                self.creative_screen.reopen();
-                self.refresh_saved_hotbars();
-            }
+            Screen::Creative => self.enter_creative_screen(),
             // `ItemPickerMenu` and the new `InventoryScreen` share
             // `player.inventoryMenu`, and `removed` does nothing on a client
             // player: the carried stack stays on the cursor.
             next if next != from => self.set_screen(next),
             _ => {}
         }
+    }
+
+    /// `InventoryScreen.containerTick`'s swap and the mode change's: the
+    /// survival inventory left behind becomes the creative one, its carried
+    /// stack put away first, as the creative screen's constructor ran.
+    pub(super) fn enter_creative_screen(&mut self) {
+        if let Some(c) = self.carried.take() {
+            let _ = self.add_stack_to_inventory(c);
+        }
+        self.screen = Screen::Creative;
+        self.refresh_creative_tabs();
+        self.creative_screen.reopen();
+        self.refresh_saved_hotbars();
     }
 
     pub(in crate::game) fn spectator(&self) -> bool {
@@ -528,6 +533,50 @@ mod tests {
         let _ = game.tick();
         assert!(game.screen == Screen::Inventory);
         assert_eq!(game.carried.as_ref().map(|c| c.count), Some(3));
+    }
+
+    /// `CreativeModeInventoryScreen.containerTick` keys on
+    /// `Player.hasInfiniteMaterials` (`abilities.instabuild`), not the mode:
+    /// losing it with the mode still creative swaps the screen out on the
+    /// next tick, and keeping it keeps the creative screen.
+    #[test]
+    #[ignore = "daily"]
+    fn losing_instabuild_without_a_mode_change_swaps_the_creative_screen_out() {
+        use horizon_client::lan::abilities::PlayerAbilities;
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
+        game.screen = Screen::Creative;
+        game.creative = true;
+        let mut abilities = PlayerAbilities::default();
+        abilities.update_for_mode(1);
+        game.acting_abilities = Some(abilities);
+        let _ = game.tick();
+        assert!(game.screen == Screen::Creative, "instabuild keeps the screen");
+        game.acting_abilities.as_mut().unwrap().instabuild = false;
+        let _ = game.tick();
+        assert!(game.screen == Screen::Inventory);
+    }
+
+    /// `InventoryScreen.containerTick`: gaining infinite materials with the
+    /// mode still survival swaps the open survival inventory to the creative
+    /// one on the next tick.
+    #[test]
+    #[ignore = "daily"]
+    fn gaining_instabuild_without_a_mode_change_swaps_the_survival_inventory_to_creative() {
+        use horizon_client::lan::abilities::PlayerAbilities;
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
+        game.screen = Screen::Inventory;
+        game.creative = false;
+        let _ = game.tick();
+        assert!(game.screen == Screen::Inventory, "no instabuild, no swap");
+        let mut abilities = PlayerAbilities::default();
+        abilities.update_for_mode(1);
+        game.acting_abilities = Some(abilities);
+        let _ = game.tick();
+        assert!(game.screen == Screen::Creative);
     }
 
     #[test]

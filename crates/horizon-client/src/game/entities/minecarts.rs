@@ -916,6 +916,8 @@ impl Game<'_> {
         }
 
         c.tick_count += 1;
+        // The tick-end lava pass reads this after the tick clears the flag.
+        c.first_tick_now = c.first_tick;
         c.previous = c.position;
         c.previous_yaw = c.yaw;
         c.previous_pitch = c.pitch;
@@ -1717,19 +1719,11 @@ impl Game<'_> {
             ..Default::default()
         };
         let mut hint = 0;
-        // The carts on their first tick: `Entity.isInLava` is false while
-        // `firstTick` stands, so `AbstractMinecart.tick`'s own lava hurt (and
-        // its fall halving) waits for the next tick. Read on the stored cart
-        // before its tick clears the flag.
-        let mut first_tick_ids: Vec<u32> = Vec::new();
         for &id in &ids {
             let Some(i) = cart_at(&self.carts, id, hint) else {
                 continue;
             };
             hint = i + 1;
-            if self.carts[i].first_tick {
-                first_tick_ids.push(id);
-            }
             let p = self.carts[i].position;
             if Some(id) == self.riding
                 || ridden.contains(&id)
@@ -1772,7 +1766,12 @@ impl Game<'_> {
                 if ticking(p.x.floor() as i32, p.z.floor() as i32) {
                     self.cart_fire_tick(id, i);
                     self.cart_cactus_tick(id, i);
-                    self.cart_lava_tick(id, i, first_tick_ids.contains(&id));
+                    // `Entity.isInLava` is false while `firstTick` stands.
+                    // The tick recorded whether it was the cart's first
+                    // (`first_tick_now`), on the server and rider paths
+                    // alike, before clearing the flag itself.
+                    let first_tick = self.carts[i].first_tick_now;
+                    self.cart_lava_tick(id, i, first_tick);
                 }
             }
         }
@@ -2275,7 +2274,9 @@ impl Game<'_> {
     }
     /// An arrow hit cart `i` (`MinecartTNT.hurtServer`, then
     /// `VehicleEntity.hurtServer`): a burning arrow sets off a TNT minecart.
-    /// `owner` is `AbstractArrow.getOwner`, the hit's `DamageSource.getEntity`;
+    /// `owner` is `AbstractArrow.getOwner`; with none, the hit's
+    /// `DamageSource.getEntity` is the arrow itself (`arrow_id`), as
+    /// `AbstractArrow.onHitEntity` falls back to `this`.
     pub(super) fn arrow_hits_cart(
         &mut self,
         i: usize,
@@ -2285,6 +2286,7 @@ impl Game<'_> {
         creative: bool,
         owner: Option<Who>,
         guest: Option<u32>,
+        arrow_id: u32,
     ) {
         if i >= self.carts.len() {
             return;
@@ -2292,14 +2294,17 @@ impl Game<'_> {
         if burning && self.carts[i].kind == CartKind::Tnt {
             let mut c = self.carts[i].clone();
             // `MinecartTNT.hurtServer`: a burning arrow sets the cart off with
-            // a fresh `explosion(this, arrow.getOwner())`, not its recorded
+            // a fresh `explosion(this, source.getEntity())`, not its recorded
             // ignition.
-            let igniter = owner.and_then(|who| self.cart_ignition_who(who, guest));
+            let igniter = match owner {
+                Some(who) => self.cart_ignition_who(who, guest),
+                None => self.cart_ignition(crate::game::commands::Target::Projectile(arrow_id)),
+            };
             if self.explode_cart(&mut c, arrow_velocity.length_squared(), igniter) {
                 return;
             }
         }
-        let hit = CartHit::projectile(owner, guest);
+        let hit = CartHit::arrow(owner, guest, arrow_id);
         self.hurt_cart(i, damage, creative, false, hit);
     }
     /// `Containers.dropContents(level, entity, container)` at a vehicle's

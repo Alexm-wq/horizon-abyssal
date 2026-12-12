@@ -210,6 +210,10 @@ pub struct Minecart {
     pub loot: Option<horizon_client::save::PendingContainerLoot>,
     /// `Entity.firstTick`: not ticked yet (saved as `HasTicked`).
     pub first_tick: bool,
+    /// `first_tick` as it stood when the cart last ticked, kept for the
+    /// tick-end lava pass that runs after the tick cleared the flag itself.
+    /// Set at every tick's entry, on the server and rider paths alike.
+    pub first_tick_now: bool,
     /// Where the cart stood right after the move of this tick (the old
     /// behavior's `AbstractMinecart.move` runs `applyEffectsFromBlocks` there);
     /// taken by the fire pass.
@@ -627,6 +631,7 @@ impl Minecart {
             enabled: true,
             loot: None,
             first_tick: true,
+            first_tick_now: false,
             fire_move_at: None,
             in_water: false,
             command: horizon_client::command_block::CommandBlock::default(),

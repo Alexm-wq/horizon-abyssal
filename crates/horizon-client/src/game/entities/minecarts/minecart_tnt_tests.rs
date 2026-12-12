@@ -105,8 +105,10 @@ fn last_blow(game: &mut Game<'_>) -> (String, u32) {
 /// `MinecartTNT.primeFuse` records `explosion(this, source.getEntity())` as
 /// the cart's ignition when a hit lights it, and the blast that cart later
 /// makes (fuse out here) lands as that player's `player_explosion`. A cart
-/// an activator rail primes carries none and blasts ownerless, and a burning
-/// arrow sets its cart off with the shooter's explosion at once.
+/// an activator rail primes carries none and blasts ownerless, a burning
+/// arrow sets its cart off with the shooter's explosion at once, and an
+/// ownerless arrow is its own causing entity, at the hit and at a
+/// destroying prime alike.
 #[test]
 fn a_tnt_cart_blasts_as_whoever_lit_it() {
     use horizon_client::mobs::Who;
@@ -185,12 +187,67 @@ fn a_tnt_cart_blasts_as_whoever_lit_it() {
         false,
         Some(Who::Mob(skeleton)),
         None,
+        451,
     );
     assert!(game.carts.is_empty(), "the burning arrow set the cart off");
     assert_eq!(
         last_blow(&mut game),
         ("minecraft:player_explosion".to_owned(), skeleton),
         "the blast lands as the shooter's"
+    );
+    // An ownerless (dispenser) burning arrow: `AbstractArrow.onHitEntity`
+    // falls back to the arrow itself as the causing entity.
+    victim(&mut game);
+    game.carts.clear();
+    game.carts
+        .push(Minecart::new(45, CartKind::Tnt, Vec3::new(9.5, 64.0, 8.5)));
+    game.arrow_hits_cart(
+        0,
+        0.0,
+        Vec3::new(0.0, 0.0, 1.0),
+        true,
+        false,
+        None,
+        None,
+        555,
+    );
+    assert!(game.carts.is_empty(), "the burning arrow set the cart off");
+    assert_eq!(
+        last_blow(&mut game),
+        ("minecraft:player_explosion".to_owned(), 555),
+        "an ownerless arrow's blast is credited to the arrow itself"
+    );
+    // The same fallback primes a fast cart the hit destroys: the recorded
+    // ignition is the arrow, and its fuse-out blast credits the arrow.
+    victim(&mut game);
+    game.carts.clear();
+    game.carts
+        .push(Minecart::new(46, CartKind::Tnt, Vec3::new(9.5, 64.0, 8.5)));
+    game.carts
+        .update(0, |c| c.velocity = Vec3::new(0.5, 0.0, 0.0));
+    game.arrow_hits_cart(
+        0,
+        100.0,
+        Vec3::new(0.0, 0.0, 1.0),
+        false,
+        false,
+        None,
+        None,
+        556,
+    );
+    assert!(game.carts[0].fuse >= 0, "the destroying hit primed the cart");
+    assert_eq!(
+        game.carts[0].ignition.as_ref().map(|i| i.entity),
+        Some(556),
+        "the ownerless arrow is the cart's ignition"
+    );
+    let mut primed = game.carts[0].clone();
+    let ignition = primed.ignition.clone();
+    assert!(game.explode_cart(&mut primed, 0.0, ignition));
+    assert_eq!(
+        last_blow(&mut game),
+        ("minecraft:player_explosion".to_owned(), 556),
+        "the primed cart's blast lands as the arrow's"
     );
 }
 

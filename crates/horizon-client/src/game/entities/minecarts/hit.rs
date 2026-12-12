@@ -27,6 +27,18 @@ impl CartHit {
             by_player: false,
         }
     }
+    /// An `AbstractArrow`'s hit (`AbstractArrow.onHitEntity`):
+    /// `DamageSources.arrow(this, owner == null ? this : owner)`, so an
+    /// ownerless arrow (a dispenser's) is its own causing entity.
+    pub(in crate::game) fn arrow(owner: Option<Who>, guest: Option<u32>, arrow_id: u32) -> Self {
+        match owner {
+            Some(_) => Self::projectile(owner, guest),
+            None => Self {
+                by: Some(Target::Projectile(arrow_id)),
+                by_player: false,
+            },
+        }
+    }
     /// The acting player's own hit (`Player.attack`'s `playerAttack`): its
     /// direct entity is the player in place (the host, or the guest whose turn
     /// it is), whose state `anger_piglins` reads.
@@ -67,6 +79,16 @@ impl Game<'_> {
             Target::Player => self.cart_ignition_who(Who::Player, self.lan_acting),
             Target::Guest(conn) => self.cart_ignition_who(Who::Player, Some(conn)),
             Target::Mob(id) => self.cart_ignition_who(Who::Mob(id), None),
+            // An ownerless arrow is its own causing entity. `Who` has no
+            // projectile variant, so the mob arm carries its id with no
+            // species; the blast reads it back as a non-player cause.
+            Target::Projectile(id) => Some(CartIgnition {
+                who: Who::Mob(id),
+                guest: None,
+                entity: id,
+                name: self.explosion_entity_name(id, "minecraft:arrow"),
+                species: None,
+            }),
             _ => None,
         }
     }

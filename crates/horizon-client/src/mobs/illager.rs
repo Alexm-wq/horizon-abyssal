@@ -451,7 +451,7 @@ enum Crossbow {
 }
 /// `RangedCrossbowAttackGoal`.
 #[derive(Clone, Debug)]
-pub struct CrossbowAttack {
+pub(crate) struct CrossbowAttack {
     speed: f64,
     radius_sqr: f64,
     /// Brain (`CrossbowAttack` behaviour) users only: the walk stops at
@@ -488,7 +488,7 @@ impl CrossbowAttack {
 /// walk going until the target is within that range less its margin of 1:
 /// so the piglin walks and charges between the two, and stops at the
 /// inner one.
-pub fn crossbow_goal(speed: f64, radius: f64) -> CrossbowAttack {
+pub(crate) fn crossbow_goal(speed: f64, radius: f64) -> CrossbowAttack {
     CrossbowAttack {
         walk_stop_sqr: Some((radius - 1.0) * (radius - 1.0)),
         ..CrossbowAttack::new(speed, radius)

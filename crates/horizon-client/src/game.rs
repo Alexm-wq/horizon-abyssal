@@ -10012,8 +10012,13 @@ impl Game<'_> {
         // active button before that dispatch, so a taken press still drags.
         // This sits above the loading and pending-save gates below for the
         // same reason the keyboard globals sit above them: vanilla calls
-        // `handleGlobalKeyPress` from `onButton` whatever screen or
-        // overlay is up, so a mouse-bound global key fires there too.
+        // `handleGlobalKeyPress` from `onButton` whatever screen is up, so
+        // a mouse-bound global key fires there too. The one exception is an
+        // overlay: `onButton` only calls it when `overlay() == null`, so
+        // while the pack reload's `LoadingOverlay` is up a mouse-bound
+        // global key waits (the keyboard's still fire — `KeyboardHandler`
+        // has no such guard); the press is still tracked above, as vanilla
+        // sets its active button before that check.
         if let WindowEvent::MouseInput {
             state: ElementState::Pressed,
             button,
@@ -10022,7 +10027,7 @@ impl Game<'_> {
             && !self.pad_synthetic_input()
         {
             self.track_drag_button(*button, true);
-            if self.global_mouse_press(*button) {
+            if self.pack_reload.is_none() && self.global_mouse_press(*button) {
                 return;
             }
         }

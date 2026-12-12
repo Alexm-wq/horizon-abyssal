@@ -441,6 +441,17 @@ impl Game<'_> {
             }
         }
     }
+    /// A pack reload still up, for a test: its worker is done at once and
+    /// nothing applies it, so the `LoadingOverlay` simply stays up.
+    #[cfg(test)]
+    pub(in crate::game) fn test_pack_reload(&mut self) {
+        self.pack_reload = Some(
+            PackReload::spawn_holding(ReloadKind::Selection, Duration::ZERO, |_| {
+                Err("staged".into())
+            })
+            .unwrap(),
+        );
+    }
     /// The render-thread half: the renderer on the new pack's textures, then
     /// the swap (`ReloadInstance`'s application listeners).
     pub(super) fn apply_staged_pack(&mut self, staged: StagedPack) -> horizon_client::Result<()> {

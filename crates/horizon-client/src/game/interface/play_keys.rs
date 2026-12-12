@@ -715,4 +715,43 @@ mod global_mouse_tests {
             );
         });
     }
+
+    /// Vanilla's `MouseHandler.onButton` calls `handleGlobalKeyPress` only
+    /// when `overlay() == null` (`KeyboardHandler` has no such guard, so
+    /// the keyboard's globals still fire): while the pack reload's
+    /// `LoadingOverlay` is up, a mouse-bound global key does not fire, but
+    /// the press is still the drag button, as vanilla sets its active
+    /// button before that check.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mouse_bound_global_press_waits_out_a_pack_reload() {
+        with_scratch_game(|game, _dir| {
+            game.settings.keys.set("key.fullscreen", "key.mouse.7");
+            game.test_pack_reload();
+            let was = game.settings.fullscreen;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_eq!(
+                game.settings.fullscreen, was,
+                "no fullscreen while the overlay is up"
+            );
+            assert_eq!(
+                game.drag_button,
+                Some(MouseButton::Other(6)),
+                "the press is still tracked as the drag button"
+            );
+
+            game.pack_reload = None;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_ne!(
+                game.settings.fullscreen, was,
+                "once the overlay is gone the press fires again"
+            );
+        });
+    }
 }

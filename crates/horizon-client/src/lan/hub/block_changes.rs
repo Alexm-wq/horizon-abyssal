@@ -223,6 +223,7 @@ impl Hub {
         changes.sort_unstable();
         changes.dedup();
         self.geometry_changed(&changes, &[]);
+        self.anticheat_blocks_changed(&changes);
         // The prediction's replay excuses a client that hadn't seen a change near it.
         let recording = self.recording();
         // Each changed block can change the exposure of its six neighbours, including across a

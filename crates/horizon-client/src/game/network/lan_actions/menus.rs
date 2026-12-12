@@ -614,8 +614,21 @@ impl Game<'_> {
     /// then every menu the guest has open closes through `guest_close_all` (the lid,
     /// stand-ins, the cursor stack back to the inventory, `PlayerContainerEvent.Close`), once.
     pub(in crate::game) fn guest_close_menus_and_tell(&mut self, conn: u32) {
+        let windows = self.guest_open_windows(conn);
+        if let Some(host) = self.lan.as_mut() {
+            for container in windows {
+                host.hub
+                    .send_to(conn, &C::ContainerClose(play::ContainerClose { container }));
+            }
+        }
+        self.guest_close_all(conn);
+    }
+
+    /// The ids of the windows guest `conn` has open: its `containerMenu`, when it isn't the
+    /// inventory's (0).
+    pub(in crate::game) fn guest_open_windows(&self, conn: u32) -> Vec<i32> {
         let Some(host) = self.lan.as_ref() else {
-            return;
+            return Vec::new();
         };
         let mut windows: Vec<i32> = host
             .hub
@@ -631,13 +644,7 @@ impl Game<'_> {
             windows.extend(p.merchant.as_ref().map(|m| m.window));
             windows.extend(p.mount_window.as_ref().map(|m| m.window));
         }
-        if let Some(host) = self.lan.as_mut() {
-            for container in windows {
-                host.hub
-                    .send_to(conn, &C::ContainerClose(play::ContainerClose { container }));
-            }
-        }
-        self.guest_close_all(conn);
+        windows
     }
 
     /// `ContainerEntity.isChestVehicleStillValid`: the chest minecart or chest

@@ -30,8 +30,12 @@ const KICK_COOLDOWN_WINDOW: Duration = Duration::from_secs(30 * 60);
 const STALL: Duration = Duration::from_millis(250);
 const AFTER_STALL: u64 = 40;
 
+mod world;
+
 pub struct Anticheat {
     pub config: Config,
+    /// Blocks the server changed lately, for `dig` and `place`.
+    world: world::Recent,
     /// The thread writing `log`, started at the first flag: the tick only hands it the lines.
     log: Option<LogWriter>,
     /// The players' kicks by check, read from `strikes` at the first kick.
@@ -68,6 +72,7 @@ impl Anticheat {
         Self {
             recorder,
             config,
+            world: world::Recent::default(),
             log: None,
             strikes: None,
             kick_cooldowns: HashMap::new(),
@@ -389,6 +394,7 @@ impl Hub {
 
     /// ServerboundClientTickEndPacket: one client tick spent.
     pub(super) fn anticheat_tick_end(&mut self, i: usize, events: &mut Vec<HostEvent>) {
+        self.anticheat_world_tick_end(i, events);
         let Some(ac) = self.anticheat.as_deref() else {
             return;
         };
@@ -929,6 +935,8 @@ impl Hub {
             ", attacks dropped"
         } else if v.setback && check == Check::Ground {
             ", claim dropped"
+        } else if v.setback && world::acts_in_place(check) {
+            ", dropped"
         } else if v.setback {
             ", sent back"
         } else {
@@ -979,6 +987,7 @@ impl Hub {
                 check,
                 Check::Combat | Check::Ground | Check::Reach | Check::Wall | Check::Aim
             )
+            && !world::acts_in_place(check)
             && self.guests[i].awaiting_teleport.is_none()
         {
             if check == Check::Blatant

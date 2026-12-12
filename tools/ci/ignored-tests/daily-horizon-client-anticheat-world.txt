@@ -1,0 +1,11 @@
+# Vanilla's refusals of a guest's block use while a teleport waits for its accept, and of an inventory
+# click while another window is open (anticheat world lane): each boots a server with prepared resources.
+horizon-client game::lan_actions::interaction::world_parity_tests::a_use_on_a_block_waits_for_the_teleports_accept lib daily resources
+horizon-client game::lan_actions::interaction::world_parity_tests::an_inventory_click_with_a_chest_open_does_nothing lib daily resources
+# A guest's digs at the game's mining speeds against the anticheat's dig timing (haste II, Efficiency V,
+# shears on leaves): each boots a server with prepared resources.
+horizon-client game::lan_actions::interaction::honest_dig_tests::digs_at_the_clients_pace_with_haste_and_efficiency_are_never_flagged lib daily resources
+horizon-client game::lan_actions::interaction::honest_dig_tests::leaves_taken_by_shears_in_one_hit_are_not_flagged lib daily resources
+horizon-client game::lan_actions::interaction::honest_dig_tests::digs_at_each_haste_and_efficiency_level_are_never_flagged lib daily resources
+horizon-client game::lan_actions::interaction::honest_dig_tests::digs_at_the_old_speed_right_after_a_tool_switch_are_never_flagged lib daily resources
+horizon-client game::lan_actions::interaction::honest_dig_tests::digs_at_the_old_speed_through_a_stall_after_a_tool_switch_are_never_flagged lib daily resources

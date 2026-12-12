@@ -24,10 +24,12 @@ use serde::{Deserialize, Serialize};
 
 pub mod combat;
 pub mod combat_geometry;
+pub mod inventory;
 pub mod movement;
 pub mod recorder;
 pub mod shadow;
 pub mod timer;
+pub mod world;
 
 pub use recorder::RecorderConfig;
 
@@ -262,6 +264,45 @@ checks! {
         /// and `decay`, and writes "would be kicked" lines only ([`movement::State::shadow`]).
         speed_acts: bool = false,
     }
+
+    /// Dig: digging vanilla's client can't do (`world`): a STOP before the block could be broken
+    /// (`fast_break`), or `fast_break_streak` STOPs in a row each before `fast_break_log` of it,
+    /// a second block in one client tick (a nuker), a block out of reach, behind two solid blocks,
+    /// or off the tick's look. Each flags 1, and the action is dropped from `setback` on; a vanilla
+    /// client never trips it, so it kicks by default. Near misses (one `fast_break_log` STOP, half a
+    /// block past reach, one block in the way) only log.
+    dig: Dig => DigConfig [1.0, 3.0, 10.0, 0.5, 0] {
+        /// The share of the block a STOP may have dug, at the best speed the player had, below
+        /// which it flags (a vanilla client's is 1 or more).
+        fast_break: f32 = 0.5,
+        /// The share below which it is logged.
+        fast_break_log: f32 = 0.9,
+        /// Timed STOPs in a row below `fast_break_log` that flag, each one from there on (a
+        /// vanilla client's lone early STOP is an effect the server ended a moment before the
+        /// client heard); 0: never.
+        fast_break_streak: u32 = 4,
+    }
+
+    /// Place: uses on blocks vanilla's client can't send (`world`): a second block in one client
+    /// tick, a block out of reach, behind two solid blocks, a face the eyes are behind, or a point
+    /// off the tick's look (a scaffold). As `dig`, it kicks by default; near misses only log.
+    place: Place => PlaceConfig [1.0, 3.0, 10.0, 0.5, 0] {}
+
+    /// Fast use: an item used in every client tick for `streak` ticks in a row (vanilla's held use
+    /// waits 4 ticks between uses; clicks leave gaps). Eating, drinking and drawing a bow are timed
+    /// by the server's own ticks, as vanilla's are. It only logs.
+    fast_use: FastUse => FastUseConfig [0.0, 0.0, 0.0, 0.5, 0] {
+        streak: u32 = 60,
+    }
+
+    /// Inventory: clicks vanilla's client can't send with no screen open (`inventory`): clicking
+    /// on while still moving by its input. It only logs, as do bursts of more than `burst` clicks in
+    /// one client tick (0: never) and a totem clicked into the offhand within `totem_ticks` client
+    /// ticks of one being used up (an auto-totem; 0: never).
+    inventory: Inventory => InventoryConfig [0.0, 0.0, 0.0, 0.5, 0] {
+        burst: u32 = 100,
+        totem_ticks: u32 = 4,
+    }
 }
 
 /// How many checks there are.
@@ -333,6 +374,10 @@ impl Config {
             return Err(
                 "anticheat.blatant: shadow_kick and shadow_decay are numbers from 0 up".into(),
             );
+        }
+        let (fast, log) = (self.dig.fast_break, self.dig.fast_break_log);
+        if [fast, log].iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err("anticheat.dig: fast_break and fast_break_log are shares from 0 up".into());
         }
         self.recorder.check()
     }
@@ -406,6 +451,10 @@ pub struct Player {
     pub shadow: shadow::Shadow,
     /// Reach, wall and aim.
     pub geometry: combat_geometry::State,
+    /// The digs and uses on blocks of the client tick being heard, for `dig` and `place`.
+    pub world: world::Actions,
+    pub clicks: inventory::Clicks,
+    pub totem: inventory::Totem,
 }
 
 /// What [`Player::vl`] and [`Player::flag`] count a server tick as, in milliseconds: a tick at
@@ -502,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn on_by_default_but_only_combat_timer_ground_movement_and_attack_geometry_act() {
+    fn on_by_default_but_only_the_checks_a_vanilla_client_cant_trip_act() {
         let c = Config::from_server_toml("[server]\nport = 25565\n").unwrap();
         assert_eq!(c, Config::default());
         for &check in Check::ALL {
@@ -520,6 +569,8 @@ mod tests {
                         | Check::Wall
                         | Check::Aim
                         | Check::Movement
+                        | Check::Dig
+                        | Check::Place
                 ),
                 "{}",
                 check.name()

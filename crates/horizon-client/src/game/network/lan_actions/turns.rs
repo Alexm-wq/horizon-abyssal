@@ -1120,6 +1120,7 @@ impl Game<'_> {
         if let Some(body) = totem {
             let id = host.hub.guests[i].entity_id;
             host.hub.entity_event(id, crate::game::totem::TOTEM_EVENT);
+            host.hub.anticheat_totem_popped(i);
             if self.player.is_some() {
                 self.totem_event(horizon_client::particles::TrackingTarget::Entity(id), body);
             }

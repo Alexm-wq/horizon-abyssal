@@ -30,10 +30,20 @@ impl Hub {
 
     /// ServerboundPongPacket: the client has handled every packet of the server tick `id` (the ping
     /// [`Hub::anticheat_ping`] sent at its end).
-    pub(super) fn anticheat_pong(&mut self, i: usize, id: i32) {
+    pub fn anticheat_pong(&mut self, i: usize, id: i32) {
         let ticks = self.ticks;
         if self.recording() {
+            // The tick the id stands for: the latest one up to now with those 32 bits.
+            let low = u64::from(id as u32);
+            let tick = (ticks & !0xFFFF_FFFF) | low;
+            let tick = if tick > ticks {
+                tick.checked_sub(1 << 32)
+            } else {
+                Some(tick)
+            };
             self.guests.update(i, |g| {
+                let answered = &mut g.anticheat.world.answered;
+                *answered = (*answered).max(tick);
                 // Ids are server ticks, cut to 32 bits.
                 g.record
                     .get_or_insert_default()

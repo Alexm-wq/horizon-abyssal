@@ -232,7 +232,9 @@ impl Game<'_> {
                         Restricted,
                         Air,
                         Accepted,
+                        Refused,
                     }
+                    let mut flagged = Vec::new();
                     let start = self.as_guest(conn, |g| {
                         if g.creative {
                             let _ = g.break_block(pos);
@@ -250,6 +252,18 @@ impl Game<'_> {
                             });
                             return StartDig::Air;
                         }
+                        // The anticheat's `dig` sight, by this level's blocks with the actions
+                        // heard before this START applied: a refused one sends the block back.
+                        if let Some(host) = g.lan.as_mut() {
+                            let (events, refused) =
+                                host.hub
+                                    .anticheat_dig_sight(conn, pos, &g.world, Some(g.collision));
+                            flagged = events;
+                            if refused {
+                                host.hub.send_block_correction(conn, &g.world, pos);
+                                return StartDig::Refused;
+                            }
+                        }
                         let _ = g.attack_block(pos);
                         g.mining = Some(Mining {
                             pos,
@@ -259,6 +273,9 @@ impl Game<'_> {
                         });
                         StartDig::Accepted
                     });
+                    for event in flagged {
+                        self.lan_log_event(event);
+                    }
                     if matches!(start, Some(StartDig::Accepted | StartDig::Air)) {
                         let Some(host) = self.lan.as_mut() else {
                             return;
@@ -294,6 +311,16 @@ impl Game<'_> {
                         }
                         if !one_hit {
                             self.guest_dig_feedback(conn);
+                            // The anticheat's `fast_break` times the dig from here.
+                            let recent = self
+                                .lan
+                                .as_ref()
+                                .and_then(|host| host.hub.anticheat_speed_floor(conn));
+                            let best =
+                                self.as_guest(conn, |g| g.best_destroy_progress(pos, recent));
+                            if let (Some(best), Some(host)) = (best, self.lan.as_mut()) {
+                                host.hub.anticheat_dig_started(conn, pos, best);
+                            }
                         }
                     }
                 }
@@ -825,6 +852,15 @@ impl Game<'_> {
                 }
             }
             S::ContainerClick(p) => {
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.anticheat_game_click(conn);
+                }
+                // handleContainerClick: a click on a window other than the player's
+                // `containerMenu` does nothing, so one on the inventory (0) while another
+                // window is open is dropped.
+                if p.container == 0 && !self.guest_open_windows(conn).is_empty() {
+                    return;
+                }
                 // The mods' veto precedes every implementation of the click.
                 if self.lan_container_click_vetoed(conn, &p) {
                     return;

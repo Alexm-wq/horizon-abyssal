@@ -5110,6 +5110,9 @@ impl Hub {
                 // Lunge's impulse, and the server took two moves in the next tick
                 // (lunge_motion, every jump phase).
                 S::PlayerAction(p) => {
+                    if self.anticheat_dig_action(i, &p, ctx, events) {
+                        continue;
+                    }
                     let stab = p.action == 8;
                     // RELEASE_USE_ITEM, for the prediction's record: in the tick being heard.
                     // SWAP_ITEM_WITH_OFFHAND gives the hand in use the other's item, and the client
@@ -5146,6 +5149,7 @@ impl Hub {
                 // handleUseItem uses the player's position and known movement now:
                 // a later move must not overtake a throw before the game runs it.
                 S::UseItem(p) => {
+                    self.anticheat_use(i);
                     let (off_hand, sequence) = (p.hand == 1, p.sequence);
                     events.push(HostEvent::Packet(conn, Box::new(S::UseItem(p))));
                     self.guests.update(i, |g| {
@@ -5184,6 +5188,9 @@ impl Hub {
                 // refused: the block went down without the place sound that only the
                 // placer's client plays (BlockItem.place's playSound(player, ...)).
                 S::UseItemOn(p) => {
+                    if self.anticheat_use_on(i, &p, ctx, events) {
+                        continue;
+                    }
                     self.block_used(i, p.pos, p.face);
                     events.push(HostEvent::Packet(conn, Box::new(S::UseItemOn(p))));
                     *held = self.move_queued(i);
@@ -5196,7 +5203,12 @@ impl Hub {
                 }
                 // ContainerInput's codec (ByIdMap, OutOfBoundsStrategy.ZERO) reads an
                 // unknown click type as PICKUP.
+                S::ContainerClose(p) => {
+                    self.anticheat_close(i, events);
+                    events.push(HostEvent::Packet(conn, Box::new(S::ContainerClose(p))));
+                }
                 S::ContainerClick(mut p) => {
+                    self.anticheat_click(i, events);
                     if !(0..=6).contains(&p.input) {
                         p.input = 0;
                     }
@@ -5223,12 +5235,25 @@ impl Hub {
         let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
             return;
         };
+        let server_tick = self.ticks;
         self.guests.update(i, |g| {
+            g.anticheat.world.game_ticks += 1;
+            // The mining speed inputs as the server has them now, for `fast_break`'s best speed.
+            let attribute =
+                |g: &Guest, name: &str| g.motion.as_ref().and_then(|m| m.attribute(name).ok());
+            let speeds = horizon_anticheat::world::Speeds {
+                efficiency: attribute(g, "minecraft:mining_efficiency").unwrap_or(0.0),
+                break_speed: attribute(g, "minecraft:block_break_speed").unwrap_or(1.0),
+                haste: g.effects.haste_mining_factor(),
+            };
+            let tick = g.anticheat.world.game_ticks;
+            g.anticheat.world.speeds.note(tick, server_tick, speeds);
             if !g.movement_this_tick {
                 g.known_movement = [0.0; 3];
             }
             g.movement_this_tick = false;
         });
+        self.anticheat_totem_tick(i);
     }
 
     /// ServerGamePacketListenerImpl.handleMovePlayer.

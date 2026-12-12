@@ -558,6 +558,31 @@ impl Game<'_> {
     /// end asks the mods' `native_player_break_speed`. Every dig's progress comes from
     /// here: single player's, a host's for each guest, a remote client's own.
     pub(super) fn destroy_progress(&mut self, pos: [i32; 3]) -> f32 {
+        self.destroy_progress_as(pos, None)
+    }
+    /// The anticheat's `fast_break` measure: [`Self::destroy_progress`] at the best the player
+    /// could have had on its client a moment ago, on the ground, out of water and without mining
+    /// fatigue (the server can't play which of those its client had on each tick), with the
+    /// largest efficiency, break speed and haste of `recent`: the server changes those (a tool
+    /// swapped, an effect ended) and the client mines at the old ones until it hears.
+    pub(in crate::game) fn best_destroy_progress(
+        &mut self,
+        pos: [i32; 3],
+        recent: Option<horizon_anticheat::world::Speeds>,
+    ) -> f32 {
+        let recent = recent.unwrap_or(horizon_anticheat::world::Speeds {
+            efficiency: 0.0,
+            break_speed: 0.0,
+            haste: 1.0,
+        });
+        self.destroy_progress_as(pos, Some(recent))
+    }
+    /// `best`: the anticheat's best speed, with the speed inputs it had lately.
+    fn destroy_progress_as(
+        &mut self,
+        pos: [i32; 3],
+        best: Option<horizon_anticheat::world::Speeds>,
+    ) -> f32 {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let facts = self.res.facts().get(state);
         if facts.hardness == -1.0 {
@@ -567,23 +592,41 @@ impl Game<'_> {
             !facts.requires_tool || self.items().correct_for_drops(self.held(), &facts.name);
         let hardness = facts.hardness;
         self.mod_harvest_check(pos, state, &mut harvest);
-        let block_break_speed = self.block_break_speed();
+        let mut block_break_speed = self.block_break_speed();
         let facts = self.res.facts().get(state);
         let tool_speed = self.items().mining_speed(self.held(), &facts.name);
+        let mut haste = self.potions.effects.haste_mining_factor();
+        // Vanilla reads the attribute (recomputing a dirty one) only then.
+        let mut mining_efficiency = if tool_speed > 1.0 {
+            self.mining_efficiency()
+        } else {
+            0.0
+        };
+        if let Some(recent) = best {
+            block_break_speed = block_break_speed.max(recent.break_speed as f32);
+            haste = haste.max(recent.haste);
+            if tool_speed > 1.0 {
+                mining_efficiency = mining_efficiency.max(recent.efficiency as f32);
+            }
+        }
+        let best = best.is_some();
         let player = horizon_items::mining::DestroySpeedModifiers {
-            // Vanilla reads the attribute (recomputing a dirty one) only then.
-            mining_efficiency: if tool_speed > 1.0 {
-                self.mining_efficiency()
+            mining_efficiency,
+            haste,
+            mining_fatigue: if best {
+                1.0
             } else {
-                0.0
+                self.potions.effects.mining_fatigue_scale()
             },
-            haste: self.potions.effects.haste_mining_factor(),
-            mining_fatigue: self.potions.effects.mining_fatigue_scale(),
             block_break_speed,
-            submerged_mining_speed: self
-                .mining_eyes_in_water()
-                .then(|| self.submerged_mining_speed()),
-            on_ground: self.player.as_ref().is_none_or(|p| p.ground.on_ground),
+            submerged_mining_speed: if best {
+                // Only a speed above 1 under water helps.
+                Some(self.submerged_mining_speed()).filter(|&s| s > 1.0)
+            } else {
+                self.mining_eyes_in_water()
+                    .then(|| self.submerged_mining_speed())
+            },
+            on_ground: best || self.player.as_ref().is_none_or(|p| p.ground.on_ground),
         };
         let mut speed = horizon_items::mining::destroy_speed(tool_speed, &player);
         let mut canceled = false;

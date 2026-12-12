@@ -53,6 +53,48 @@ fn pushed(prefilter: bool) -> Vec<(u32, [u64; 3])> {
     velocities
 }
 
+/// `AbstractMinecart.push`'s guard is `hasPassenger` on the cart pushed:
+/// a guest riding one cart pushes the neighbouring cart its box reaches,
+/// and never its own.
+#[test]
+#[ignore = "daily"]
+fn a_rider_pushes_the_neighbouring_cart_but_not_its_own() {
+    let guests: Vec<(u32, &str, f64)> = vec![(2, "Rider", 10.55)];
+    let mut resources = None;
+    let (mut game, _received) = game_of(&mut resources, &guests);
+    for _ in 0..3 {
+        game.tick_lan_packets();
+        game.tick_guests();
+    }
+    // Two carts side by side under the rider: its own (7001) and the next.
+    for (id, at) in [(7_001, [10.2, 100.0, 8.4]), (7_002, [10.9, 100.0, 8.4])] {
+        game.carts.push(Minecart::new(
+            id,
+            CartKind::Rideable,
+            Vec3::new(at[0], at[1], at[2]),
+        ));
+    }
+    rec(&mut game, 2, |g| {
+        g.vehicle = Some(7_001);
+        g.position = [10.55, 100.0, 8.4];
+    });
+    game.push_carts();
+    let pushed = game
+        .carts
+        .iter()
+        .map(|c| (c.id, c.velocity.x, c.velocity.z))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pushed[0].1.abs() + pushed[0].2.abs(),
+        0.0,
+        "the rider's own cart is not pushed: {pushed:?}"
+    );
+    assert!(
+        pushed[1].1.abs() + pushed[1].2.abs() > 0.0,
+        "the neighbouring cart is pushed: {pushed:?}"
+    );
+}
+
 #[test]
 #[ignore = "daily"]
 fn the_prefiltered_push_of_the_carts_is_the_walk_over_every_player() {

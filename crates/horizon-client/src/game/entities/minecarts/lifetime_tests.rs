@@ -92,7 +92,7 @@ fn exploding_a_cart_removes_only_its_owner_and_keeps_a_bound_survivor() {
         let key = ("test".into(), "cart_lifetime".into());
         let retained = index.lock().unwrap().snapshot(&key);
         assert_eq!(retained.len(), 1);
-        game.explode_cart(&mut doomed, 0.0);
+        game.explode_cart(&mut doomed, 0.0, None);
         assert_eq!(
             game.carts.iter().map(|cart| cart.id).collect::<Vec<_>>(),
             [71]

@@ -3,7 +3,7 @@
 //! `primeFuse` plays `entity.tnt.primed` on the blocks source only when the
 //! cart is not silent.
 use super::super::*;
-use super::{CartKind, Minecart};
+use super::{CartHit, CartKind, Minecart};
 use crate::game::game_tests::tests::server_game;
 use horizon_client::items::ItemStack;
 
@@ -84,4 +84,159 @@ fn a_silent_tnt_cart_primes_without_its_sound() {
     assert_eq!(sound.volume, 1.0);
     assert_eq!(sound.pitch, 1.0);
     assert_eq!(sound.source, 4, "SoundSource.BLOCKS");
+}
+
+/// A fresh victim player at (8.5, 64, 8.5) for a blast case, and the blow it
+/// took from its last explosion.
+fn victim(game: &mut Game<'_>) {
+    game.combat = Default::default();
+    game.player = Some(
+        horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 8.5)).unwrap(),
+    );
+}
+
+fn last_blow(game: &mut Game<'_>) -> (String, u32) {
+    let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
+    game.record_combat(&events);
+    let (kind, id) = game.combat.last_blow().expect("the blast hit the player");
+    (kind.to_owned(), id)
+}
+
+/// `MinecartTNT.primeFuse` records `explosion(this, source.getEntity())` as
+/// the cart's ignition when a hit lights it, and the blast that cart later
+/// makes (fuse out here) lands as that player's `player_explosion`. A cart
+/// an activator rail primes carries none and blasts ownerless, and a burning
+/// arrow sets its cart off with the shooter's explosion at once.
+#[test]
+fn a_tnt_cart_blasts_as_whoever_lit_it() {
+    use horizon_client::mobs::Who;
+    let mut resources = None;
+    let Some(mut game) = server(&mut resources) else {
+        return;
+    };
+    game.world.chunks.insert(
+        (0, 0),
+        std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+    );
+    game.set_allow_commands(true);
+    // Lit by the player's own fire hit (`MinecartTNT.destroy` primes with the
+    // hit's source): the player is the blast's causing entity.
+    victim(&mut game);
+    let player_id = game.player.as_ref().unwrap().entity_id as u32;
+    game.carts.clear();
+    game.carts
+        .push(Minecart::new(42, CartKind::Tnt, Vec3::new(9.5, 64.0, 8.5)));
+    assert!(game.hurt_cart_result(0, 100.0, false, true, CartHit::player()));
+    assert!(game.carts[0].fuse >= 0, "the hit primed the cart");
+    assert_eq!(
+        game.carts[0].ignition.as_ref().map(|i| i.who),
+        Some(Who::Player),
+        "the player's hit is the cart's ignition"
+    );
+    let mut primed = game.carts[0].clone();
+    let ignition = primed.ignition.clone();
+    assert!(game.explode_cart(&mut primed, 0.0, ignition));
+    assert!(game.carts.is_empty(), "the cart went off");
+    assert_eq!(
+        last_blow(&mut game),
+        ("minecraft:player_explosion".to_owned(), player_id),
+        "the blast lands as the igniter player's"
+    );
+    // An activator rail primes with no source: an ownerless blast.
+    victim(&mut game);
+    game.carts.clear();
+    game.carts
+        .push(Minecart::new(43, CartKind::Tnt, Vec3::new(9.5, 64.0, 8.5)));
+    let mut primed = game.carts[0].clone();
+    game.activate_cart(&mut primed, true);
+    assert_eq!(primed.fuse, 80);
+    assert!(primed.ignition.is_none(), "the rail carries no igniter");
+    let ignition = primed.ignition.clone();
+    assert!(game.explode_cart(&mut primed, 0.0, ignition));
+    assert_eq!(
+        last_blow(&mut game),
+        ("minecraft:explosion".to_owned(), 0),
+        "an ownerless cart blast is a plain explosion"
+    );
+    // A burning arrow: `hurtServer` explodes the cart at once with the
+    // shooter's explosion, a skeleton's here.
+    victim(&mut game);
+    game.carts.clear();
+    game.carts
+        .push(Minecart::new(44, CartKind::Tnt, Vec3::new(9.5, 64.0, 8.5)));
+    let skeleton_kind = game
+        .res
+        .mob_types()
+        .get("minecraft:skeleton")
+        .unwrap()
+        .clone();
+    game.mobs.push(horizon_client::mobs::Mob::new(
+        99,
+        skeleton_kind,
+        Vec3::new(12.5, 64.0, 8.5),
+        0.0,
+    ));
+    let skeleton = 99;
+    game.arrow_hits_cart(
+        0,
+        0.0,
+        Vec3::new(0.0, 0.0, 1.0),
+        true,
+        false,
+        Some(Who::Mob(skeleton)),
+        None,
+    );
+    assert!(game.carts.is_empty(), "the burning arrow set the cart off");
+    assert_eq!(
+        last_blow(&mut game),
+        ("minecraft:player_explosion".to_owned(), skeleton),
+        "the blast lands as the shooter's"
+    );
+}
+
+/// Lava on a cart's first tick: `Entity.isInLava` is false while `firstTick`
+/// stands, so only `LavaFluid.entityInside`'s hurt lands (40 damage, priming
+/// a TNT cart) and the fall distance is not halved. The next tick takes both
+/// hurts and the halving (`AbstractMinecart.tick`'s branch).
+#[test]
+fn lava_hurts_a_cart_once_on_its_first_tick() {
+    let mut resources = None;
+    let Some(mut game) = server(&mut resources) else {
+        return;
+    };
+    game.world.chunks.insert(
+        (0, 0),
+        std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+    );
+    let lava = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:lava")
+        .unwrap();
+    game.world.set(8, 64, 8, lava).unwrap();
+    let still = |game: &Game<'_>, id: u32| {
+        game.carts
+            .iter()
+            .find(|c| c.id == id)
+            .expect("the primed cart is still there")
+            .clone()
+    };
+    game.carts.clear();
+    game.carts
+        .push(Minecart::new(42, CartKind::Tnt, Vec3::new(8.5, 64.0, 8.5)));
+    game.carts.update(0, |c| c.fall_distance = 4.0);
+    game.cart_lava_tick(42, 0, true);
+    let cart = still(&game, 42);
+    assert_eq!(cart.damage, 40.0, "one lava hurt on the first tick");
+    assert!(cart.fuse >= 0, "the hurt primed the TNT cart");
+    assert_eq!(cart.fall_distance, 4.0, "no halving on the first tick");
+    game.carts.clear();
+    game.carts
+        .push(Minecart::new(43, CartKind::Tnt, Vec3::new(8.5, 64.0, 8.5)));
+    game.carts.update(0, |c| c.fall_distance = 4.0);
+    game.cart_lava_tick(43, 0, false);
+    let cart = still(&game, 43);
+    assert_eq!(cart.damage, 80.0, "both lava hurts on a later tick");
+    assert_eq!(cart.fall_distance, 2.0, "the tick's branch halves the fall");
 }

@@ -791,7 +791,6 @@ impl Ledger {
 }
 
 impl Ledger {
-
     pub(crate) fn open(config: Config, world: &Path) -> io::Result<Self> {
         let dir = world.join("horizon-antidupe");
         // Before the open writes anything: the files as the last shutdown left them, and the

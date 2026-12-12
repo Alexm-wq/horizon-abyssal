@@ -22,6 +22,7 @@ pub mod chunk_cache;
 pub mod chunk_watch;
 pub mod chunks;
 pub mod code_of_conduct;
+pub mod combat_geometry;
 mod command_order;
 pub mod command_suggestions;
 pub mod commands;

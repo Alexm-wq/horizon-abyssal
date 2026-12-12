@@ -617,13 +617,18 @@ impl Game<'_> {
                 self.guest_use_judged(conn, p.sequence);
             }
             S::Attack(p) => {
-                let _ = self.guest_attack(conn, gi, p.id);
+                if !self.combat_geometry_drops(conn, gi, p.id) {
+                    let _ = self.guest_attack(conn, gi, p.id);
+                }
             }
             S::Interact(p) => {
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
                 let _ = self.guest_interact(conn, gi, p.id, hand, p.location);
             }
-            S::MoveVehicle(p) => self.guest_move_vehicle(conn, &p),
+            S::MoveVehicle(p) => {
+                self.guest_move_vehicle(conn, &p);
+                self.combat_geometry_drove(conn, &p);
+            }
             S::PaddleBoat(p) => self.guest_paddle_boat(conn, [p.left, p.right]),
             // handleSetCreativeModeSlot's drop: a slot below 0 is a stack thrown out of the
             // creative screen (`handleCreativeModeItemDrop`), dropped from the player's hand.

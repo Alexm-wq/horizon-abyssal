@@ -3203,6 +3203,7 @@ impl Game<'_> {
         self.lan_update_waypoints();
         self.lan_sync_scoreboard();
         self.lan_sync_border();
+        self.lan_record_hitboxes();
         if let Some(host) = self.lan.as_mut() {
             host.hub.anticheat_ping();
         }

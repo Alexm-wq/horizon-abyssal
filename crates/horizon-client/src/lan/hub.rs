@@ -4910,6 +4910,7 @@ impl Hub {
                 // hit) before the game checks their reach and state.
                 S::Attack(p) => {
                     if !self.anticheat_attack(i, p.id, events) {
+                        self.geometry_heard(i, p.id);
                         events.push(HostEvent::Packet(conn, Box::new(S::Attack(p))));
                         *held = self.move_queued(i);
                     }
@@ -4932,6 +4933,7 @@ impl Hub {
                     });
                     events.push(HostEvent::TickEnd(conn));
                     self.anticheat_tick_end(i, events);
+                    self.geometry_tick_end(i, events);
                 }
                 // ServerGamePacketListenerImpl.handleRecipeBookSeenRecipePacket:
                 // the display the player looked at stops being a new one, so

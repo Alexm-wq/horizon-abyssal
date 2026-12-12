@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub mod combat;
+pub mod combat_geometry;
 pub mod recorder;
 pub mod shadow;
 pub mod timer;
@@ -215,6 +216,28 @@ checks! {
     /// player's attacks are dropped. A vanilla client never trips it, so it kicks by default; it bans
     /// only with a `ban_after` set (0, never, by default).
     combat: Combat => CombatConfig [2.0, 5.0, 20.0, 0.5, 0] {}
+
+    /// Reach (`combat_geometry`): an attack from farther than the attack range off every box the
+    /// attacker's client could have shown its target in. `margin` blocks past it flag, by how far
+    /// (1 to 5); less than that, but over `subtle`, logs only. From `setback` on attacks are dropped.
+    reach: Reach => ReachConfig [2.0, 5.0, 12.0, 0.5, 0] {
+        margin: f64 = 0.5,
+        subtle: f64 = 0.1,
+    }
+
+    /// Wall (`combat_geometry`): an attack with every line to its target through full blocks the
+    /// attacker's client had (one changed lately doesn't count). Each flags with weight 2; from
+    /// `setback` on attacks are dropped. It kicks only when it is repeated.
+    wall: Wall => WallConfig [2.0, 4.0, 8.0, 0.2, 0] {}
+
+    /// Aim (`combat_geometry`): an attack none of its client tick's looks points at (the look the
+    /// tick ended with, the tick before's, and the new yaw with the old pitch). More than `angle`
+    /// degrees off flags with weight 2, and from `setback` on attacks are dropped; less, and a
+    /// turn of over `snap` degrees in one tick straight onto the target's middle, log only.
+    aim: Aim => AimConfig [2.0, 5.0, 12.0, 0.5, 0] {
+        angle: f64 = 30.0,
+        snap: f64 = 45.0,
+    }
 }
 
 /// How many checks there are.
@@ -348,6 +371,8 @@ pub struct Player {
     pub attacks: combat::Attacks,
     /// Blatant's shadow score.
     pub shadow: shadow::Shadow,
+    /// Reach, wall and aim.
+    pub geometry: combat_geometry::State,
 }
 
 /// What [`Player::vl`] and [`Player::flag`] count a server tick as, in milliseconds: a tick at
@@ -444,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn on_by_default_but_only_combat_and_ground_act() {
+    fn on_by_default_but_only_combat_ground_and_attack_geometry_act() {
         let c = Config::from_server_toml("[server]\nport = 25565\n").unwrap();
         assert_eq!(c, Config::default());
         for &check in Check::ALL {
@@ -453,7 +478,10 @@ mod tests {
             let acts = [a.setback, a.alert, a.kick] != [0.0; 3];
             assert_eq!(
                 acts,
-                matches!(check, Check::Combat | Check::Ground),
+                matches!(
+                    check,
+                    Check::Combat | Check::Ground | Check::Reach | Check::Wall | Check::Aim
+                ),
                 "{}",
                 check.name()
             );

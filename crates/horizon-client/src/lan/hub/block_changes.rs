@@ -128,6 +128,7 @@ impl Hub {
             keys.sort_unstable();
             keys
         };
+        self.geometry_changed(&[], &bulk);
         if !bulk.is_empty() {
             // The single-player window's far terrain draws a column it isn't sent as the window last saw it: it is
             // handed the column to summarize again (`handoff::changed`).
@@ -221,6 +222,7 @@ impl Hub {
         let mut changes = std::mem::take(log);
         changes.sort_unstable();
         changes.dedup();
+        self.geometry_changed(&changes, &[]);
         // The prediction's replay excuses a client that hadn't seen a change near it.
         let recording = self.recording();
         // Each changed block can change the exposure of its six neighbours, including across a

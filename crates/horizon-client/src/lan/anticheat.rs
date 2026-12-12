@@ -44,6 +44,8 @@ pub struct Anticheat {
     tick_rate: f32,
     /// `[anticheat.recorder]`, when it is on.
     pub recorder: Option<Box<super::recorder::Recorder>>,
+    /// Reach, wall and aim: the boxes near players and the blocks changed lately.
+    pub geometry: horizon_anticheat::combat_geometry::World,
 }
 
 impl Anticheat {
@@ -68,6 +70,7 @@ impl Anticheat {
             last_tick: None,
             stalled_until: 0,
             tick_rate: 20.0,
+            geometry: Default::default(),
         }
     }
 
@@ -793,7 +796,12 @@ impl Hub {
             &warned
         } else if v.kick {
             ", kicked"
-        } else if v.setback && check == Check::Combat {
+        } else if v.setback
+            && matches!(
+                check,
+                Check::Combat | Check::Reach | Check::Wall | Check::Aim
+            )
+        {
             ", attacks dropped"
         } else if v.setback && check == Check::Ground {
             ", claim dropped"
@@ -843,7 +851,10 @@ impl Hub {
         } else if v.kick {
             self.anticheat_kick_with_wait(self.guests[i].conn, cooldown);
         } else if v.setback
-            && !matches!(check, Check::Combat | Check::Ground)
+            && !matches!(
+                check,
+                Check::Combat | Check::Ground | Check::Reach | Check::Wall | Check::Aim
+            )
             && self.guests[i].awaiting_teleport.is_none()
         {
             if check == Check::Blatant

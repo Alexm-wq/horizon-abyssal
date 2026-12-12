@@ -285,9 +285,12 @@ impl SettingsDraft {
                 )
             },
         );
+        // `EditBox.setValue` on refill keeps at most the box's 32 UTF-16
+        // units, so a longer server name or description opens truncated
+        // and saves truncated, exactly as the fields hold it while editing.
         Self {
-            name: server.name.clone(),
-            description: server.motd.clone(),
+            name: horizon_client_render::ui::utf16_prefix(&server.name, 32),
+            description: horizon_client_render::ui::utf16_prefix(&server.motd, 32),
             preference,
             region,
             on_description: false,

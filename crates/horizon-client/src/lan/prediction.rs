@@ -2795,7 +2795,7 @@ mod tests {
         let air = Played {
             offset: 2.0,
             candidate: 0,
-            ground: false,
+            ground: true,
             off: [1.96, 0.30, 0.0],
             moved: 2.0,
             client: [2.0, 0.0, 0.0],

@@ -73,6 +73,7 @@ INTERNALS = "internals.json"
 STRICT_FILES = {"loops.json", INTERNALS}
 HOOK_CATALOG = "catalog.json"
 GUEST_WIRE = "wire_guest_generated.rs"
+PARTS_REGISTRATION = "parts_registration_modules.rs"
 NATIVE_HOOK_RECORDS = "native-hook-records.json"
 HOOK_FILES = {HOOK_CATALOG, "hook-notes.md", GUEST_WIRE}
 # The guest's `hook` function and its arms, one per export a mod is called through, in the generator's method order.
@@ -90,12 +91,22 @@ HOOK_NAME = re.compile(r'crate::HookId::\w+ => "(\w+)",')
 WIRE_RECORD = re.compile(r"\b__wire_record_(\d+)\b")
 # A guest forwarder's host call: the import's name (with its signature hash) and the generator's position number for it.
 HOST_IMPORT = re.compile(r'host_import!\("([^"]+)", \d+u32')
+PARTS_MODULE = re.compile(
+    r'^\+\#\[path = "<repository>/crates/horizon-mod-api/src/parts/([A-Za-z0-9_]+)\.rs"\] mod \1;$')
+PARTS_REEXPORT = re.compile(
+    r'^\+\#\[allow\(unused_imports\)\] pub(?:\(crate\))? use ([A-Za-z0-9_]+)::\*;$')
 # A guest stub for a host call that has no wasm import (e.g. native-only methods guarded by cfg(not(wasm32))).
 GUEST_UNSUPPORTED = re.compile(r'^fn [a-zA-Z0-9_]+.*\{ crate::wire::guest::unsupported\("([^"]+)"\) \}\r?\n\Z')
 NATIVE_ONLY_CFG = '#[cfg(not(target_arch = "wasm32"))]'
 
 # The guest implementation of an area trait begins on its own line and each forwarder occupies one line.
 GUEST_HOST_IMPL = re.compile(r"^impl (?:\w+\s*::\s*)*\w+ for Guest \{\n", re.MULTILINE)
+# A handler trait's two generated places: the line that turns the guest's `Arc<dyn Trait>` into a handler, and one
+# dispatch arm per method, beside the hooks' arms.
+GUEST_HANDLER_VIEW = re.compile(r"^if value\.is::<std::sync::Arc<dyn crate :: (\w+)>>\(\) \{.*\n", re.MULTILINE)
+GUEST_HANDLER_ARM = re.compile(r"\d+ => \{ let receiver = crate::wire::guest::handler::<dyn crate :: (\w+)>\(")
+# A handler a host call takes, in its forwarder's parameters.
+GUEST_HANDLER_PARAM = re.compile(r"std\s*::\s*sync\s*::\s*Arc\s*<\s*dyn\s+crate\s*::\s*(\w+)\s*>")
 
 
 def read_text(path, root_marks):
@@ -377,6 +388,32 @@ def guest_wire_without_calls(guest, base):
     return blank("".join(kept)), blank(base), added
 
 
+def handlers_taken_by_calls(guest, calls):
+    """The handler traits (`Arc<dyn Trait>`) the forwarders of `calls` take as parameters."""
+    return {handler for line in guest.splitlines() if calls.intersection(HOST_IMPORT.findall(line))
+            for handler in GUEST_HANDLER_PARAM.findall(line.partition("host_import!")[0])}
+
+
+def guest_wire_without_handlers(guest, base, taken):
+    """The head's guest wire with the handler traits it adds removed, and the names of those traits.
+
+    A handler is a mod's object the game calls back (`Arc<dyn Trait>`, `handler!` in the vocab); a mod hands one over
+    through a host call, so a trait the base has no handler line for is removed only when it is in `taken`, the traits
+    the added calls take. Any other added trait stays and fails the comparison. Its view line and its methods' dispatch arms go; an existing trait's lines stay and have to match the base,
+    so a method added to or changed in an existing handler still fails. Each method's arm id is a hash of its name and
+    signature, not a position, so no other arm moves; the records an arm names go with it, and the caller compares the
+    retained records by rank, as for an added call."""
+    added = (set(GUEST_HANDLER_VIEW.findall(guest)) - set(GUEST_HANDLER_VIEW.findall(base))) & taken
+    if not added:
+        return guest, added
+    guest = GUEST_HANDLER_VIEW.sub(lambda line: "" if line[1] in added else line[0], guest)
+    arms = [arm for arm in GUEST_ARM.finditer(guest, max(guest.find(GUEST_DISPATCH), 0))
+            if (handler := GUEST_HANDLER_ARM.match(arm[0])) and handler[1] in added]
+    for arm in reversed(arms):
+        guest = guest[:arm.start()] + guest[arm.end():]
+    return guest, added
+
+
 def records_in_order(guest):
     """The guest wire with each record number replaced by its rank among the file's record numbers.
 
@@ -395,13 +432,49 @@ def first_difference(head, base):
     return head.splitlines()[len(base.splitlines())] if len(head.splitlines()) > len(base.splitlines()) else "(end)"
 
 
-def explained_additions(base_dir, head_dir, diffs, base_root, head_root):
-    """The catalog hooks and the host calls the head adds, when they explain every generated difference; two empty
-    sets when they don't."""
-    nothing = set(), set()
+def added_parts_modules(base_root, head_root, diff, base_revision=None):
+    """The new parts modules whose registration lines are the only changes in the generated file."""
+    if base_root is None or head_root is None:
+        return set()
+    changes = [line for line in diff if line.startswith(("+", "-", " "))
+               and not line.startswith(("+++", "---"))]
+    additions = [line for line in changes if line.startswith("+")]
+    if not additions or any(line.startswith("-") for line in changes):
+        return set()
+    modules = {match.group(1) for line in additions if (match := PARTS_MODULE.fullmatch(line))}
+    reexports = {match.group(1) for line in additions if (match := PARTS_REEXPORT.fullmatch(line))}
+    if not modules or modules != reexports or len(additions) != 2 * len(modules):
+        return set()
+    source = Path("crates/horizon-mod-api/src/parts")
+    for name in modules:
+        module_path = source / f"{name}.rs"
+        if base_revision:
+            try:
+                git("cat-file", "-e", f"{base_revision}:{module_path.as_posix()}")
+            except RuntimeError:
+                pass
+            else:
+                return set()
+        elif (Path(base_root) / module_path).exists():
+            return set()
+        if not (Path(head_root) / module_path).is_file():
+            return set()
+    return modules
+
+
+def explained_additions(base_dir, head_dir, diffs, base_root, head_root, base_revision=None):
+    """The catalog hooks, host calls, handler traits and parts modules the head adds, when they explain every
+    generated difference; four empty sets when they don't."""
+    nothing = set(), set(), set(), set()
     changed = {name for name, _ in diffs}
-    if not changed or changed - HOOK_FILES:
+    if not changed or changed - HOOK_FILES - {PARTS_REGISTRATION}:
         return nothing
+    parts = set()
+    if PARTS_REGISTRATION in changed:
+        parts_diff = next(lines for name, lines in diffs if name == PARTS_REGISTRATION)
+        parts = added_parts_modules(base_root, head_root, parts_diff, base_revision)
+        if not parts:
+            return nothing
     hooks = added_catalog_hooks(base_dir, head_dir) if HOOK_CATALOG in changed else set()
     if HOOK_CATALOG in changed and not hooks:
         return nothing
@@ -412,13 +485,15 @@ def explained_additions(base_dir, head_dir, diffs, base_root, head_root):
                 read_text(head_dir / "hook-notes.md", [head_root] if head_root else []),
                 allow_new=bool(hooks), revisions=revisions):
             return nothing
-    calls = set()
+    calls, handlers = set(), set()
     if GUEST_WIRE in changed:
         base = read_text(base_dir / GUEST_WIRE, [base_root] if base_root else [])
         head = read_text(head_dir / GUEST_WIRE, [head_root] if head_root else [])
+        full = head
         head, base, calls = guest_wire_without_calls(head, base)
         if head is None:
             return nothing
+        head, handlers = guest_wire_without_handlers(head, base, handlers_taken_by_calls(full, calls))
         if hooks:
             try:
                 native_records = native_hook_records(head_dir / NATIVE_HOOK_RECORDS)
@@ -439,7 +514,7 @@ def explained_additions(base_dir, head_dir, diffs, base_root, head_root):
                 print(f"{GUEST_WIRE} differs after the added hooks and host calls, first at: "
                       + first_difference(explained, base)[:300])
             return nothing
-    return hooks, calls
+    return hooks, calls, handlers, parts
 
 
 def internal_entries(text):
@@ -627,7 +702,8 @@ def head_internal_keys(head_dir, head_root):
     return {(entry["path"], entry["kind"], entry.get("cfg") or "") for entry in entries if not entry.get("shape_only")}
 
 
-def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=None, listed=None):
+def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=None, listed=None,
+            base_revision=None):
     """Compare two snapshot folders, print the report and return the exit status. `listed` is the removal file's
     entries (default: tools/mod_api_removed_internals.txt)."""
     base_dir, head_dir = Path(base_dir), Path(head_dir)
@@ -660,12 +736,17 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
     explained = False
     # A new named hook or host call changes its generated files; nothing else may.
     if allow_added and not files_added and not files_removed:
-        hook_additions, call_additions = explained_additions(base_dir, head_dir, diffs, base_root, head_root)
+        hook_additions, call_additions, handler_additions, parts_additions = explained_additions(
+            base_dir, head_dir, diffs, base_root, head_root, base_revision)
         if hook_additions:
             print("Catalog hooks added (accepted): " + ", ".join(sorted(hook_additions)))
         if call_additions:
             print("Host calls added (accepted): " + ", ".join(sorted(call_additions)))
-        explained = bool(hook_additions or call_additions)
+        if handler_additions:
+            print("Handler traits added with them (accepted): " + ", ".join(sorted(handler_additions)))
+        if parts_additions:
+            print("Parts modules added (accepted): " + ", ".join(sorted(parts_additions)))
+        explained = bool(hook_additions or call_additions or parts_additions)
     status = verdict(files_added, files_removed, diffs, explained, allow_added, internals, failing + ambiguous, stale)
     lines = summary(files_added, files_removed, diffs, internals=internals, accepted=accepted, stale=stale,
                     ambiguous=ambiguous)
@@ -974,7 +1055,7 @@ def main(argv=None):
         head_compile, head_run = snapshot(ROOT, scratch / "head-out", target, "working tree")
         print(f"Mod API base snapshot: {route}; base {base_time}, working tree {head_compile + head_run:.0f} s "
               f"(compile {head_compile:.0f} s, generator {head_run:.0f} s).", flush=True)
-        return compare(base_dir, scratch / "head-out", args.allow_added, base_root, ROOT)
+        return compare(base_dir, scratch / "head-out", args.allow_added, base_root, ROOT, base_revision=base)
     except (RuntimeError, OSError, ValueError, KeyError) as error:
         print(f"Mod API check failed: {error}")
         return 2

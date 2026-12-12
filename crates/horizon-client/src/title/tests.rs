@@ -31,6 +31,7 @@ impl Fixture {
                     "Data",
                     Tag::compound([
                         ("LevelName", Tag::String(name.into())),
+                        ("version", Tag::Int(19133)),
                         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
                         ("GameType", Tag::Int(1)),
                         ("allowCommands", Tag::Byte(1)),
@@ -782,6 +783,82 @@ fn a_world_folder_holding_a_link_is_not_opened() {
         world_management::symlinks(&f.title.saves, "Clean").unwrap(),
         Vec::<std::path::PathBuf>::new()
     );
+}
+
+/// The folder itself is a link to a save elsewhere: the list shows it (its
+/// `level.dat` reads through the link), but Play must refuse it as it refuses
+/// a link inside a folder, and must not write through it - `SessionLock`
+/// would create `session.lock` in the folder the link names, outside `saves`.
+#[cfg(unix)]
+#[test]
+fn a_world_folder_that_is_itself_a_link_is_not_opened_and_nothing_is_written_through_it() {
+    let mut f = Fixture::new();
+    f.world("Linked", "Linked");
+    let kept = fs::read(f.title.saves.join("Linked/level.dat")).unwrap();
+    fs::remove_dir_all(f.title.saves.join("Linked")).unwrap();
+    let outside = f.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("level.dat"), &kept).unwrap();
+    std::os::unix::fs::symlink(&outside, f.title.saves.join("Linked")).unwrap();
+    assert_eq!(
+        world_management::symlinks(&f.title.saves, "Linked").unwrap(),
+        vec![f.title.saves.join("Linked")]
+    );
+    f.select();
+    assert_eq!(
+        f.click("Play Selected World"),
+        Action::None,
+        "the world opened"
+    );
+    assert!(
+        matches!(
+            &f.title.mode,
+            Mode::Error {
+                alert: Some(Alert::Symlink),
+                ..
+            }
+        ),
+        "{:?} is not the symlink warning",
+        f.title.mode
+    );
+    assert!(
+        !outside.join("session.lock").exists(),
+        "session.lock was written through the link"
+    );
+    assert_eq!(fs::read(outside.join("level.dat")).unwrap(), kept);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+/// A folder that vanishes (or cannot be read) between listing and Play cannot
+/// be checked for links: still refused, but with the access-failure toast
+/// vanilla gives an io failure, not the symlink warning.
+#[test]
+fn a_world_whose_folder_cannot_be_checked_is_an_access_failure_not_a_symlink_warning() {
+    let mut f = Fixture::new();
+    f.world("Gone", "Gone");
+    f.select();
+    fs::remove_dir_all(f.title.saves.join("Gone")).unwrap();
+    assert_eq!(
+        f.click("Play Selected World"),
+        Action::None,
+        "the world opened"
+    );
+    assert!(
+        matches!(&f.title.pending_toast, Some(WorldToast::AccessFailure(folder)) if folder == "Gone"),
+        "the access-failure toast was not shown"
+    );
+    assert!(
+        !matches!(
+            &f.title.mode,
+            Mode::Error {
+                alert: Some(Alert::Symlink),
+                ..
+            }
+        ),
+        "{:?} is the symlink warning",
+        f.title.mode
+    );
+    assert!(!f.title.saves.join("Gone").exists());
 }
 
 #[cfg(unix)]
@@ -1791,6 +1868,7 @@ fn world_list_names_every_game_mode_and_hardcore_in_red() {
                 "Data",
                 Tag::compound([
                     ("LevelName", Tag::String(folder.into())),
+                    ("version", Tag::Int(19133)),
                     ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
                     ("GameType", Tag::Int(game_type)),
                     (
@@ -1839,6 +1917,7 @@ fn a_world_from_before_difficulty_settings_still_shows_hardcore() {
             "Data",
             Tag::compound([
                 ("LevelName", Tag::String("Legacy".into())),
+                ("version", Tag::Int(19133)),
                 ("DataVersion", Tag::Int(3955)),
                 ("GameType", Tag::Int(0)),
                 ("Difficulty", Tag::Byte(3)),

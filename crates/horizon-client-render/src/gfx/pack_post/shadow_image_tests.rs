@@ -244,7 +244,7 @@ fn shadow_geometry_images_use_independent_buffers_and_reject_attachment_aliases(
             );
         } else {
             assert!(post.shadow_terrain.is_some(), "{:?}", post.notes);
-            let got = gpu.render_with_terrain(&mut post, [4, 4], &mut |pass, list, _, _| {
+            let got = gpu.render_with_terrain(&mut post, [4, 4], &mut |pass, list, _, _, _| {
                 if list == TerrainList::ShadowSolid {
                     pass.draw(0..3, 0..1);
                 }
@@ -357,7 +357,7 @@ fn early_shadow_image_writes_survive_clear_order_and_cache_hits() {
             if step == 2 {
                 frame.shadow_scene_revision.0 += 1;
             }
-            let got = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {})[0];
+            let got = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {})[0];
             assert!(
                 got[0].abs_diff(expected[0]) <= 2 && got[1].abs_diff(expected[1]) <= 2,
                 "clear={clear}, step={step}: {got:?}, expected {expected:?}; {:?}",

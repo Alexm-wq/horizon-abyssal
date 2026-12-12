@@ -18,8 +18,8 @@ use std::{
     sync::{Arc, Weak},
 };
 
-/// What the kept tiles may weigh, replies' bytes: about 4,000 tiles of a
-/// mean 8 KiB (`docs/hosting.md`).
+/// What the kept tiles may weigh, replies' bytes: about 2,500 tiles of a
+/// mean 13 KiB (`docs/hosting.md`).
 pub const MAX_BYTES: usize = 32 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Key {

@@ -71,6 +71,7 @@ impl PartRegistrar {
             arm_poses,
             structure_types,
             dimensions,
+            preset_spawn_centers,
             chunk_generators,
             level_generators,
             biome_sources,
@@ -128,11 +129,19 @@ mod tests {
                 .transform(|data: &crate::Compound, _: crate::StructureTransform| Ok(data.clone()))
                 .build();
             r.block_entity_part(&kind, Callback).unwrap();
+            r.register_preset_spawn_center("islands", Center);
             cx.refuse("bootstrap failed: café\nmissing bridge");
             cx.refuse("ignored");
             r.declare_fluid("foreign:after");
         }
     }
+    struct Center;
+    impl crate::PresetSpawnCenter for Center {
+        fn center(&self, _: i64, _: &crate::Compound) -> Option<[i32; 2]> {
+            Some([0, 0])
+        }
+    }
+
     struct Healthy;
     impl Hooks for Healthy {
         fn subscribed(&self) -> &'static [Option<crate::HookId>] {
@@ -140,6 +149,7 @@ mod tests {
         }
         fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
             r.declare_fluid("soup");
+            r.register_preset_spawn_center("islands", Center);
             r.declare_biome_region("kept", region()).unwrap();
         }
     }
@@ -256,6 +266,14 @@ mod tests {
                 .map(|d| (d.mod_id.as_str(), d.id.as_str(), d.region.weight))
                 .collect::<Vec<_>>(),
             [("healthy", "healthy:kept", 5), ("later", "later:kept", 5)]
+        );
+        assert_eq!(
+            registrar
+                .preset_spawn_centers
+                .iter()
+                .map(|(id, _)| id.as_ref())
+                .collect::<Vec<_>>(),
+            ["healthy:islands", "later:islands"]
         );
         assert!(registrar.block_entity_types.is_empty());
         assert!(registrar.block_entity_transforms.is_empty());

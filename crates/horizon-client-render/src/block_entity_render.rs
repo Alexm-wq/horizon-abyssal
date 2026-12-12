@@ -4053,6 +4053,8 @@ impl BlockEntityRenderer {
         if crumbling {
             return;
         }
+        // The base colour and the patterns: `RenderTypes.bannerPattern`, which blends.
+        let patterns = out.len();
         if let Some(paint) = paint("entity/banner/base", *color) {
             let quads = flag_quads
                 .get_or_insert_with(|| collect_flag_quads(flag, transform, &wave, lights, baked));
@@ -4071,6 +4073,9 @@ impl BlockEntityRenderer {
                 emit_flag_layer(quads, paint, baked, out);
             }
         });
+        for v in &mut out[patterns..] {
+            v.layer |= crate::gfx::BANNER_PATTERN;
+        }
     }
 }
 

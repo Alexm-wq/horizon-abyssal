@@ -10,7 +10,7 @@
 //! random of its own, seeded with the brain's `shuffle_seed` when it is
 //! built.
 use super::{
-    Mob, MobEvent, MobWorld, Species, Who,
+    Mob, MobEvent, MobWorld, Species, Who, allay,
     brain::{Timed, living_near},
     path::{Path, PathNode},
     sniffer,
@@ -1405,23 +1405,25 @@ impl B {
                 if !mem(m).path.present() {
                     return false;
                 }
-                let Some(path) = m.ai.nav.path.clone() else {
-                    return false;
-                };
-                if path.next == 0 || path.is_done() {
-                    return false;
-                }
-                let next = path.next_node();
-                if *last_node == Some(next) {
-                    *cooldown = 20;
-                } else {
-                    *cooldown -= 1;
-                    if *cooldown > 0 {
+                let (from, next) = {
+                    let Some(path) = m.ai.nav.path.as_ref() else {
+                        return false;
+                    };
+                    if path.next == 0 || path.is_done() {
                         return false;
                     }
-                }
-                *last_node = Some(next);
-                let from = path.nodes[path.next - 1];
+                    let next = path.next_node();
+                    if *last_node == Some(next) {
+                        *cooldown = 20;
+                    } else {
+                        *cooldown -= 1;
+                        if *cooldown > 0 {
+                            return false;
+                        }
+                    }
+                    *last_node = Some(next);
+                    (path.nodes[path.next - 1], next)
+                };
                 interact_with_doors(m, cx, from, next);
                 true
             }
@@ -1581,12 +1583,13 @@ impl B {
                     self.do_stop(m, cx);
                     return;
                 }
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                let has_nav_path = m.ai.nav.path.is_some();
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
+                if has_nav_path
                     && let Some(last) = *last_target
                     && let Some(walk) = mem(m).walk_target.value()
                     && let Some(now_target) = walk.target.block(cx.w)
@@ -1630,8 +1633,7 @@ impl B {
                     && can_mate_with(m, cx.w, partner)
                     && visible_contains(m, cx.w, partner)
                     && now <= *spawn_at
-                    && !is_panicking(m)
-                    && !partner_panicking(cx.w, partner);
+                    && !is_panicking(m);
                 if !ok {
                     self.do_stop(m, cx);
                     return;
@@ -1679,8 +1681,13 @@ impl B {
                             cx.events.push(MobEvent::Experience { at, amount });
                         }
                         let pitch = (m.random.next_float() - m.random.next_float()) * 0.2 + 0.5;
-                        cx.events
-                            .extend(m.play_sound("block.sniffer_egg.plop", 1.0, pitch));
+                        // `Sniffer.spawnChildFromBreeding` plays it through
+                        // `Entity.playSound`, on the sniffer's own sound
+                        // source (neutral), whatever the sound's name says.
+                        if !m.silent {
+                            cx.events
+                                .push(m.played_sound("block.sniffer_egg.plop", 1.0, pitch));
+                        }
                     }
                     mem(m).breed_target.clear();
                 }
@@ -1867,10 +1874,17 @@ impl B {
                 let finished = t.timed_out(now);
                 transition(m, cx, sniffer::IDLING);
                 if finished {
-                    // onDiggingComplete: storeExploredPosition(getOnPos()).
+                    // onDiggingComplete: storeExploredPosition(
+                    // GlobalPos.of(level.dimension(), getOnPos())).
                     let p = sniffer::on_pos(m);
-                    m.extra.positions.truncate(EXPLORED_MAX);
-                    m.extra.positions.insert(0, p);
+                    m.extra.explored_positions.truncate(EXPLORED_MAX);
+                    m.extra.explored_positions.insert(
+                        0,
+                        allay::GlobalPos {
+                            dimension: allay::dimension(cx.w),
+                            pos: p,
+                        },
+                    );
                 }
                 let mm = mem(m);
                 mm.sniffer_digging.clear();
@@ -2045,11 +2059,11 @@ fn can_mate_with(m: &Mob, w: &MobWorld, partner: Who) -> bool {
     s.species == m.species()
         && s.in_love
         && m.extra.in_love > 0
+        // `AnimalMakeLove.findValidBreedPartner` and `canStillUse`:
+        // `!partner.isPanicking()`.
+        && !s.panicking
         && (m.species() != Species::Sniffer
             || sniffer::can_mate_state(sniffer::state(m)) && sniffer::can_mate_state(s.variant))
-}
-fn partner_panicking(_w: &MobWorld, _partner: Who) -> bool {
-    false
 }
 /// `AnimalMakeLove.findValidBreedPartner`.
 fn breed_partner(m: &mut Mob, w: &MobWorld) -> Option<Who> {
@@ -2098,7 +2112,7 @@ fn can_dig_at(m: &mut Mob, w: &MobWorld, p: [i32; 3]) -> bool {
     w.has_tag(
         "minecraft:sniffer_diggable_block",
         w.block_name(p[0], p[1], p[2]),
-    ) && !m.extra.positions.contains(&p)
+    ) && !sniffer::is_explored(m, allay::dimension(w), p)
         && m.create_path_to(w, p, 1).is_some_and(|path| path.reached)
 }
 /// `Sniffer.canDig()`.
@@ -3072,10 +3086,10 @@ pub fn describe(m: &Mob) -> Option<(String, String)> {
         mm.unreachable_transport_block_positions,
         |l: &Vec<[i32; 3]>| format!("n{}", l.len())
     );
-    if b.kind == Kind::Sniffer && !m.extra.positions.is_empty() {
+    if b.kind == Kind::Sniffer && !m.extra.explored_positions.is_empty() {
         put(
             "sniffer_explored_positions",
-            format!("n{}", m.extra.positions.len()),
+            format!("n{}", m.extra.explored_positions.len()),
             NEVER,
         );
     }
@@ -3152,6 +3166,39 @@ mod breeding_duration_tests {
             })
             .unwrap();
         assert_eq!((timed.min, timed.max), (110, 110));
+    }
+    /// `AnimalMakeLove.findValidBreedPartner` (and `canStillUse`, which
+    /// retests the remembered partner the same way) refuses a panicking
+    /// partner: `!partner.isPanicking()`.
+    #[test]
+    #[ignore = "daily"]
+    fn a_panicking_partner_cannot_mate() {
+        use std::sync::Arc;
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let k = Arc::make_mut(&mut kind);
+        k.id = "minecraft:cow".into();
+        k.species = Species::Cow;
+        let mut partner = Mob::new(2, kind.clone(), Vec3::new(2.5, 64.0, 0.5), 0.0);
+        partner.extra.in_love = 600;
+        let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        m.extra.in_love = 600;
+        let calm = [partner.seen(None, &crate::items::Items::empty())];
+        let ran = crate::mobs::world::with_test_world(&calm, |w, _| {
+            assert!(
+                can_mate_with(&m, w, Who::Mob(2)),
+                "a calm in-love partner can mate"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+        partner.ai.panicking = true;
+        let panicking = [partner.seen(None, &crate::items::Items::empty())];
+        let ran = crate::mobs::world::with_test_world(&panicking, |w, _| {
+            assert!(
+                !can_mate_with(&m, w, Who::Mob(2)),
+                "a panicking partner cannot mate"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
     }
 }
 

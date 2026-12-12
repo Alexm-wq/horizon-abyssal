@@ -137,6 +137,8 @@ pub struct Quirks {
     pub shoulder_parrots_as_nbt: bool,
     /// Before 1.21.6, attribute modifiers had no display and equippables no shearing fields.
     pub components_before_1_21_6: bool,
+    /// BlocksAttacks.bypassedBy is a bare damage type tag, not a HolderSet (1.21.5 to 1.21.11).
+    pub blocks_attacks_bypass_is_tag: bool,
     /// The 1.21.4 component patch has per-component tooltip flags and older nested codecs.
     pub components_before_1_21_5: bool,
     /// These releases use count-first ItemStack.STREAM_CODEC where the pinned version uses templates.
@@ -172,6 +174,7 @@ impl Quirks {
         stacks_in_components: false,
         shoulder_parrots_as_nbt: false,
         components_before_1_21_6: false,
+        blocks_attacks_bypass_is_tag: false,
         components_before_1_21_5: false,
         count_first_templates: false,
         optional_profile_fields: false,
@@ -552,6 +555,27 @@ mod tests {
             Slot::write(&Some(stack), &mut w);
         }
         assert_eq!(w.data, [1, 0xd0, 0x08, 2, 1, 3, 5, 18, 0, 1, 42, 49]);
+    }
+
+    #[test]
+    fn attack_animation_is_written_to_26_2_as_its_swing_animation() {
+        use crate::buf::{Codec, Writer};
+        use crate::item::{Component, Slot, Stack};
+        let ids = crate::adapter::ServerVersion::V26_2.ids().unwrap();
+        // A stone with a custom attack_animation (40, a SwingAnimation: type 1, duration 6) and a custom
+        // interact_animation (41), which 26.2 lacks. 26.2 reads one swing_animation (40) and no more.
+        let mut stack = Stack::new(1, 1);
+        stack.added = vec![
+            (40, Component::Raw(vec![1, 6])),
+            (41, Component::Raw(vec![0, 6])),
+        ];
+        let mut w = Writer::new();
+        {
+            let _down = renumbering(ids, Way::Down);
+            Slot::write(&Some(stack), &mut w);
+        }
+        // Count, item, one added component, none removed, swing_animation (40) with its value.
+        assert_eq!(w.data, [1, 1, 1, 0, 40, 1, 6]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Downloads that reach the game folder only when their checksum matches the source's.
 use super::{plain_name, FileRef};
+use crate::i18n::trf;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::fs;
@@ -45,7 +46,14 @@ const MAX: u64 = 1 << 30;
 /// be a handshake per file, and a modpack brings hundreds.
 pub(super) fn agent(url: &str) -> ureq::Agent {
     let spec = crate::proxy::spec_for(url);
-    horizon_port_pack::net::keep("browser", spec.as_deref(), |proxy| {
+    // Kept agents are reused by slot and proxy, so loopback http gets its own slot: an agent
+    // built without `https_only` for a loopback fixture must never serve a remote address.
+    let slot = if crate::proxy::loopback(url) {
+        "browser-loopback"
+    } else {
+        "browser"
+    };
+    horizon_port_pack::net::keep(slot, spec.as_deref(), |proxy| {
         let builder = ureq::AgentBuilder::new()
             .user_agent(&format!(
                 "{} horizon-launcher/{} (github.com/{})",
@@ -53,6 +61,11 @@ pub(super) fn agent(url: &str) -> ureq::Agent {
                 crate::backend::VERSION,
                 crate::backend::REPO
             ))
+            .https_only(!crate::proxy::loopback(url))
+            // As in `backend::agent`: a loopback agent does not follow redirects itself, so
+            // an allowed loopback http initial cannot `302` on to a plain-http remote address
+            // unchecked; `fetch_from` follows those hop by hop instead.
+            .redirects(if crate::proxy::loopback(url) { 0 } else { 5 })
             .timeout_connect(std::time::Duration::from_secs(15))
             .timeout_read(std::time::Duration::from_secs(60));
         match proxy {
@@ -212,12 +225,55 @@ pub(super) fn fetch_from(
     if let Some(why) = refuse_from(file, listed) {
         return Err(why);
     }
-    let response = agent(&file.url)
-        .get(&file.url)
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("{} answered {code}.", file.url),
+    // Followed hop by hop, each hop judged by `secure_url` before it is asked for (see
+    // `agent`): a loopback http initial may redirect only to loopback http or https.
+    let mut current = file.url.clone();
+    let mut response = None;
+    for _ in 0..=5 {
+        if !crate::proxy::secure_url(&current) {
+            return Err(trf("{url} must use HTTPS", &[("url", current.as_str())]));
+        }
+        let answer = agent(&current).get(&current).call().map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("{current} answered {code}."),
             ureq::Error::Transport(t) => format!("No connection: {t}"),
         })?;
+        if (300..400).contains(&answer.status()) {
+            let Some(location) = answer.header("Location").map(str::to_owned) else {
+                return Err(format!("{current} answered {}.", answer.status()));
+            };
+            let Some(target) = crate::proxy::redirect_target(&current, &location) else {
+                return Err(format!("{current} answered {}.", answer.status()));
+            };
+            current = target;
+            continue;
+        }
+        response = Some(answer);
+        break;
+    }
+    let Some(response) = response else {
+        return Err(format!("{} redirected too many times.", file.url));
+    };
     save_from_anywhere(file, response.into_reader(), folder, progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Even where a signed list allows an address, a plain-http one off the loopback is refused
+    /// before any request: the checksum it is checked against travels the same clear channel.
+    #[test]
+    fn a_listed_plain_http_address_is_still_refused() {
+        let file = FileRef {
+            url: "http://cdn.example/mod.jar".into(),
+            name: "mod.jar".into(),
+            size: 3,
+            sha512: None,
+            sha256: None,
+            sha1: Some("a94a8fe5ccb19ba61c4c0873d391e987982fbbd3".into()),
+            primary: true,
+        };
+        let error = fetch_from(&file, Path::new("unused"), &|_| true, &|_| {}).unwrap_err();
+        assert!(error.contains("HTTPS"), "{error}");
+    }
 }

@@ -89,3 +89,71 @@ fn start_attacking_brain_honors_cancel_and_redirect() {
         "prepared entity resources are required"
     );
 }
+
+/// `Sensor.isEntityAttackable` (`TargetingConditions.forCombat`) asks
+/// `canAttack`, whose target side is `canBeSeenAsEnemy`: an invulnerable
+/// player (the abilities flag or the entity flag/window, both carried on
+/// `PlayerView::invulnerable`) is never acquired, and neither is an
+/// invulnerable-flagged mob or a ghast (`Mob.asValidTarget`).
+#[test]
+#[ignore = "daily"]
+fn brain_attackable_refuses_invulnerable_and_ghast_targets() {
+    let mut seen_pair = None;
+    assert!(
+        with_test_world(&[], |_, types| {
+            let seen = |id, name, at| {
+                Mob::new(
+                    id,
+                    Arc::new(types.types[name].clone()),
+                    Vec3::new(at, 64.0, 0.5),
+                    0.0,
+                )
+                .seen(None, &crate::items::Items::empty())
+            };
+            seen_pair = Some((
+                seen(8, "minecraft:ghast", 4.5),
+                seen(9, "minecraft:zombie", 6.5),
+            ));
+        }),
+        "prepared entity resources are required"
+    );
+    let (ghast, zombie) = seen_pair.unwrap();
+    let mut flagged = zombie.clone();
+    flagged.invulnerable = true;
+    // Each seen row under test in its own world, so the row the world
+    // snapshot carries is the one being asked about.
+    let rows = [
+        (ghast, 8, false, "a ghast is never a brain target"),
+        (
+            flagged,
+            9,
+            false,
+            "an invulnerable-flagged mob is never acquired",
+        ),
+        (zombie, 9, true, "an ordinary mob still is"),
+    ];
+    for (target, id, expected, why) in rows {
+        assert!(
+            with_test_world(&[target], |world, types| {
+                let breeze = Arc::new(types.types["minecraft:breeze"].clone());
+                let b = Mob::new(7, breeze, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let zombie_kind = Arc::new(types.types["minecraft:zombie"].clone());
+                let z = Mob::new(10, zombie_kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                assert_eq!(can_attack(&z, world, Who::Mob(id)), expected, "{why}");
+                // The player arm, on the breeze whose `canAttack` names players.
+                for invulnerable in [false, true] {
+                    let mut w = world.clone();
+                    let mut player = test_player(Vec3::new(1.5, 64.0, 0.5));
+                    player.invulnerable = invulnerable;
+                    w.player = Some(player);
+                    assert_eq!(
+                        can_attack(&b, &w, Who::Player),
+                        !invulnerable,
+                        "a breeze acquires the player only while he can be seen as an enemy"
+                    );
+                }
+            }),
+            "prepared entity resources are required"
+        );
+    }
+}

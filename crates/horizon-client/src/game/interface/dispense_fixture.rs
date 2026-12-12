@@ -920,7 +920,12 @@ impl Game<'_> {
                     .position(|m| m.id == id)
                     .ok_or("the target is gone")?;
                 let kind = self.mobs[index].kind.id.clone();
-                let bonus = self.smash_damage_bonus(&kind);
+                let origin = Some([
+                    self.mobs[index].position.x,
+                    self.mobs[index].position.y,
+                    self.mobs[index].position.z,
+                ]);
+                let bonus = self.smash_damage_bonus(&kind, origin);
                 let hurt = self.hurt_by_player(index, base + bonus, source);
                 // The hurt sound the mob raised, where it stands.
                 for event in std::mem::take(&mut self.mobs[index].outbox) {
@@ -940,7 +945,12 @@ impl Game<'_> {
                     .iter()
                     .position(|s| s.id == id)
                     .ok_or("the target is gone")?;
-                let bonus = self.smash_damage_bonus("minecraft:armor_stand");
+                let origin = Some([
+                    self.armor_stands[index].position.x,
+                    self.armor_stands[index].position.y,
+                    self.armor_stands[index].position.z,
+                ]);
+                let bonus = self.smash_damage_bonus("minecraft:armor_stand", origin);
                 (bonus, self.hit_armor_stand(index, |_, _, _| {}))
             }
             _ => return Err("an attack case has a living target or armor stand".into()),
@@ -1503,7 +1513,18 @@ impl Game<'_> {
         };
         for m in self.mobs.iter().filter(|m| !old_mobs.contains(&m.id)) {
             let (p, v) = (m.position, m.velocity);
-            out.push(line(&m.kind.id, [p.x, p.y, p.z], [v.x, v.y, v.z], ""));
+            // VillagerDataHolder: the villager type a spawn egg's
+            // `minecraft:villager/variant` sets.
+            let extra = if matches!(m.species(), Species::Villager | Species::ZombieVillager) {
+                let types = &horizon_client::mobs::render::VILLAGER_TYPES;
+                format!(
+                    "type=minecraft:{}",
+                    types[m.extra.variant as usize % types.len()]
+                )
+            } else {
+                String::new()
+            };
+            out.push(line(&m.kind.id, [p.x, p.y, p.z], [v.x, v.y, v.z], &extra));
         }
         if let Some(d) = self.dragon.as_ref() {
             let p = d.position;

@@ -34,6 +34,11 @@ impl Game<'_> {
             } else {
                 self.mobs[i].extra.scratch[1] = 0;
             }
+            // `Breeze.emitGroundParticles` returns at once for a passenger;
+            // the jump trail (`emitJumpTrailParticles`) has no such gate.
+            if !jump_trail && self.mobs[i].extra.passenger {
+                continue;
+            }
             let (block, state) = self.breeze_ground(&self.mobs[i]);
             // `emitGroundParticles` skips an invisible block; the jump trail
             // (`emitJumpTrailParticles`) does not ask.
@@ -218,6 +223,39 @@ mod tests {
             "the crumb's constructor draws belong to the particle, not the level"
         );
         assert_eq!(game.particles.made().get("block").copied().unwrap_or(0), 1);
+    }
+
+    /// `Breeze.emitGroundParticles` returns at once for a passenger, so a
+    /// riding breeze crumbles nothing; `emitJumpTrailParticles` has no such
+    /// gate, so its trail still draws.
+    #[test]
+    #[ignore = "daily"]
+    fn a_passenger_breeze_crumbles_nothing_but_its_jump_trail_still_draws() {
+        let mut game = game_with_breeze(Vec3::new(8.5, 64.0, 8.5));
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        game.world.set(8, 63, 8, stone).unwrap();
+        game.mobs[0].on_ground = true;
+        game.mobs[0].extra.passenger = true;
+
+        game.tick_breeze_effects();
+        assert_eq!(
+            game.particles.made().get("block").copied().unwrap_or(0),
+            0,
+            "a passenger emits no ground particles"
+        );
+
+        game.mobs[0].extra.variant3 = breeze::LONG_JUMPING;
+        game.tick_breeze_effects();
+        assert_eq!(
+            game.particles.made().get("block").copied().unwrap_or(0),
+            3,
+            "the long-jump trail draws its three crumbs even for a passenger"
+        );
     }
 
     /// `Entity.getOnPos(1.0E-5F)` keeps a fence's, a wall's or a fence gate's

@@ -142,7 +142,8 @@ impl Game<'_> {
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
         let mut removed = vec![false; items.len()];
-        let mut cells = horizon_client::entities::ItemCells::new(&items);
+        let mut cells = std::mem::take(&mut self.item_cells_scratch);
+        cells.reset(&items);
         // A LAN or server guest only shows the host's items.
         let merging = self.remote.is_none();
         // `Entity.checkBelowWorld`: below `Level.getMinY() - 64`.
@@ -485,6 +486,7 @@ impl Game<'_> {
             }
             finish_each_item!();
         }
+        self.item_cells_scratch = cells;
         for pos in bubble_tops {
             self.bubble_column_particles(pos);
         }

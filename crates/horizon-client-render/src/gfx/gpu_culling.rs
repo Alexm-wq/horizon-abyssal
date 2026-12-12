@@ -753,7 +753,7 @@ impl Records {
         self.records.clear();
         self.free.clear();
         self.first_free = 0;
-        self.dirty = Vec::new();
+        self.dirty.clear();
         self.all_dirty = false;
         self.page_sections.clear();
         self.fading = 0;
@@ -794,7 +794,7 @@ impl Records {
         }
         if self.dirty.len() >= DIRTY_LIMIT {
             self.all_dirty = true;
-            self.dirty = Vec::new();
+            self.dirty.clear();
         } else {
             self.dirty.push(id);
         }
@@ -1058,17 +1058,32 @@ impl BoxTest {
     /// Its bind group: the parameters, then the test list (`counts`), the
     /// origins, the stamps (`runs`) and the records.
     fn bind(&self, device: &wgpu::Device, buffers: [&wgpu::Buffer; 5]) -> wgpu::BindGroup {
-        let entries = [0, 9, 10, 11, 12]
-            .into_iter()
-            .zip(buffers)
-            .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding,
-                resource: buffer.as_entire_binding(),
-            });
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffers[0].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: buffers[1].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: buffers[2].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: buffers[3].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: buffers[4].as_entire_binding(),
+            },
+        ];
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("GPU culling occlusion test"),
             layout: &self.layout,
-            entries: &entries.collect::<Vec<_>>(),
+            entries: &entries,
         })
     }
 }
@@ -1893,7 +1908,7 @@ mod tests {
     fn through(m: Mat4) -> (Frustum, Vec3) {
         let eye = super::super::view::projection_center(m).expect("a perspective");
         let planes = super::super::frustum(m);
-        (Frustum { planes }, eye)
+        (Frustum { planes, warp: None }, eye)
     }
 
     /// A view as `draw_frame` builds one, looking `yaw` and `pitch` out to
@@ -3098,6 +3113,7 @@ mod tests {
                 let plane = plane / plane.truncate().length();
                 let frustum = Frustum {
                     planes: [plane, Vec4::W, Vec4::W, Vec4::W, Vec4::W, Vec4::W],
+                    warp: None,
                 };
                 let walk_keeps = |t: f64| {
                     let camera = base + normal * t;
@@ -3936,6 +3952,7 @@ struct Quad {
         // those of their quads that can face its eye.
         let all = Frustum {
             planes: [Vec4::W; 6],
+            warp: None,
         };
         let lens = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
         let (ahead, eye) = through(lens * crate::camera::view_matrix(0.0, 0.0));

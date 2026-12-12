@@ -7,6 +7,7 @@ use super::Game;
 use super::native_entity_refs::block_face_direction;
 use super::native_server::PlayerRead;
 use horizon_client::items::ItemStack;
+use horizon_core::position::BlockPos;
 use mod_api::{BlockFace, GameMode, PlayerRef};
 
 impl Game<'_> {
@@ -75,6 +76,19 @@ impl Game<'_> {
         let may_build = self.player_may_build(player)?;
         Some(self.may_use_item_at(may_build, pos, block_face_direction(face), stack))
     }
+    /// Apply the same level interaction check used for player-owned
+    /// projectiles, after resolving the player in the current level.
+    pub(super) fn player_may_interact(&self, player: PlayerRef, pos: [i32; 3]) -> Option<bool> {
+        let pos = BlockPos::new(pos[0], pos[1], pos[2]);
+        match self.player_handle_read(player)? {
+            PlayerRead::Acting { .. } => Some(self.may_interact_at(pos)),
+            PlayerRead::Guest(guest) if guest.dimension == self.dim.id() => {
+                Some(self.shooter_may_interact_at(Some(guest.conn), pos))
+            }
+            PlayerRead::Guest(_) => None,
+        }
+    }
+
     /// `ServerPlayer.canHarmPlayer(other)`: the `pvp` rule and the two
     /// players' teams, as an attack, an arrow or a trident asks them
     /// (`player_may_harm`). None when either handle is stale or unavailable.
@@ -163,6 +177,47 @@ mod tests {
             set_mode(game, 13, 3);
             assert_eq!(up(adventurer, game, &plain), Some(false));
             assert_eq!(up(adventurer, game, &on_stone), Some(true));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn interaction_query_applies_spawn_protection_and_the_border() {
+        use super::super::execution_role::ExecutionRole;
+        with_guests(|game| {
+            game.options.execution_role = ExecutionRole::DedicatedServer;
+            game.level.world_spawn = Some([0, 64, 0]);
+            game.border.set_center([0.0, 0.0]);
+            game.border.set_size(64.0);
+
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.ops.insert(12, 4);
+            hub.spawn_protection = 8;
+
+            let op = game.player(12).unwrap();
+            let guest = game.player(13).unwrap();
+            for (pos, op_expected, guest_expected) in [
+                ([8, 64, 8], true, false),
+                ([9, 64, 8], true, true),
+                ([40, 64, 0], false, false),
+            ] {
+                assert_eq!(op.may_interact(&*game, pos), Some(op_expected));
+                assert_eq!(guest.may_interact(&*game, pos), Some(guest_expected));
+                assert_eq!(
+                    game.as_guest(13, |game| guest.may_interact(&*game, pos)),
+                    Some(Some(guest_expected))
+                );
+            }
+
+            let unknown = mod_api::__private::game::player_ref(guest.entity(), 99);
+            assert_eq!(unknown.may_interact(&*game, [0, 64, 0]), None);
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |guest| guest.dimension = "minecraft:the_nether".into())
+                .unwrap();
+            assert_eq!(guest.may_interact(&*game, [0, 64, 0]), None);
         });
     }
 

@@ -2,20 +2,16 @@
 //! (1.20.6 to 1.21). Clientbound: explode's sound holder passes as it is
 //! when inline (both releases write the holder: 0, then the sound event), a registry holder becomes the inline generic
 //! explosion sound, projectile_power sends a zero vector (1.21 sends only the power), and
-//! merchant_offers' trade items become 1.20.6 stacks, an empty stack for a missing second cost. Serverbound, a 1.20.6
+//! merchant_offers pass as they are (1.20.5 and 1.20.6 read a trade like 1.21: an ItemCost, the result ItemStack, an
+//! optional ItemCost, checked in the 1.20.6 client jar; turning the costs into stacks kicked the client). Serverbound, a 1.20.6
 //! client's use_item gets the head's yaw and pitch, which 1.21 reads and 1.20.6 does not send.
 //!
-//! The pinned ids are renumbered down before this step, so the stacks are in the client's numbering; their components
-//! are measured with the stack codec under `ids` renumbered up, as [`translate::client_layout_v1_20_6::slot`] does.
+//! The pinned ids are renumbered down before this step.
 use crate::{
     Result, State,
-    adapter::{
-        ids::{self, Ids, Way},
-        translate::client_layout_v1_20_6::slot,
-    },
-    buf::{Codec, Reader, Writer},
+    adapter::ids::Ids,
+    buf::{Reader, Writer},
     ids as packet_ids,
-    item::Slot,
 };
 
 /// The clientbound packet `id` (`payload` in 1.21's layout) in 1.20.6's layout; `None` when laid out alike.
@@ -24,7 +20,7 @@ pub(super) fn clientbound(
     state: State,
     id: i32,
     payload: &[u8],
-    ids: &'static Ids,
+    _ids: &'static Ids,
 ) -> Result<Option<Vec<u8>>> {
     use packet_ids::play::clientbound as cb;
     if state != State::Play {
@@ -33,7 +29,6 @@ pub(super) fn clientbound(
     Ok(match id {
         cb::EXPLODE => Some(explode(payload)?),
         cb::PROJECTILE_POWER => Some(projectile_power(payload)?),
-        cb::MERCHANT_OFFERS => Some(merchant_offers(payload, ids)?),
         cb::UPDATE_ATTRIBUTES => Some(update_attributes(payload)?),
         _ => None,
     })
@@ -125,61 +120,6 @@ fn projectile_power(payload: &[u8]) -> Result<Vec<u8>> {
     w.f64(0.0);
     w.f64(0.0);
     Ok(w.data)
-}
-
-/// merchant_offers: each 1.21 trade item is a stack (an empty one for a missing cost), the optional second cost
-/// becomes an empty stack when absent, and the output stack, the rest of each offer and the list's end pass.
-fn merchant_offers(payload: &[u8], ids: &'static Ids) -> Result<Vec<u8>> {
-    let mut r = Reader::new(payload);
-    let mut w = Writer::new();
-    w.varint(r.varint()?);
-    let size = r.varint()?;
-    w.varint(size);
-    for _ in 0..size.max(0) {
-        w.bytes(&trade_item(payload, &mut r, ids)?);
-        w.bytes(slot(payload, &mut r, ids)?);
-        if r.bool()? {
-            w.bytes(&trade_item(payload, &mut r, ids)?);
-        } else {
-            w.varint(0);
-        }
-        w.bytes(r.bytes(1 + 4 * 4 + 4 + 4)?);
-    }
-    w.bytes(r.rest());
-    Ok(w.data)
-}
-
-/// A 1.21 trade item (item id, count, components it adds) as a 1.20.6 stack, which takes no removed components.
-/// The components are measured with the stack codec, read under `ids` renumbered up, and kept as they are.
-fn trade_item(payload: &[u8], r: &mut Reader, ids: &'static Ids) -> Result<Vec<u8>> {
-    let item = r.varint()?;
-    let count = r.varint()?;
-    let added = r.varint()?;
-    if count <= 0 {
-        if added != 0 {
-            return Err(crate::Error::new("an empty trade item with components"));
-        }
-        return Ok(vec![0]);
-    }
-    let mut head = Writer::new();
-    head.varint(count);
-    head.varint(item);
-    head.varint(added);
-    head.varint(0);
-    let head_len = head.data.len();
-    let mut stack = head.data;
-    stack.extend_from_slice(&payload[r.position()..]);
-    let len = if added == 0 {
-        head_len
-    } else {
-        let _up = ids::renumbering(ids, Way::Up);
-        let mut m = Reader::new(&stack);
-        Slot::read(&mut m)?;
-        m.position()
-    };
-    r.bytes(len - head_len)?;
-    stack.truncate(len);
-    Ok(stack)
 }
 
 #[cfg(test)]
@@ -378,49 +318,40 @@ mod tests {
         assert_eq!(r.f64().unwrap(), 5.0);
     }
 
+    /// 1.20.5 and 1.20.6 read merchant_offers like 1.21 (MerchantOffer.STREAM_CODEC in the 1.20.6 client jar: ItemCost,
+    /// ItemStack, optional ItemCost, then the same fields), so the packet passes this step unchanged. A 1.20.5 client
+    /// was disconnected with "Empty ItemStack not allowed" when the costs were rewritten as stacks.
     #[test]
-    fn a_merchant_offer_round_trips_with_and_without_a_second_cost() {
-        let session = Session::new(ServerVersion::V1_20_6);
+    fn a_merchant_offer_passes_unchanged_to_1_20_6() {
         let ids = ServerVersion::V1_20_6.ids().unwrap();
         let id = packet_ids::play::clientbound::MERCHANT_OFFERS;
-        for second in [true, false] {
-            let mut w = Writer::new();
-            w.varint(7); // the window
-            w.varint(1); // one offer
-            w.varint(42); // the first cost's item
-            w.varint(2); // its count
-            w.varint(0); // no components
-            w.varint(1); // the output: a count of 1
-            w.varint(9);
-            w.varint(0);
-            w.varint(0);
-            w.bool(second);
-            if second {
-                w.varint(5);
-                w.varint(1);
-                w.varint(0);
-            }
-            w.bool(false); // not disabled
-            w.i32(0);
-            w.i32(12);
-            w.i32(1);
-            w.i32(0);
-            w.f32(0.05);
-            w.i32(0);
-            w.varint(2); // level
-            w.varint(0); // experience
-            w.bool(true);
-            w.bool(true);
-            let original = w.data;
-            let down = clientbound(State::Play, id, &original, ids)
+        let mut w = Writer::new();
+        w.varint(7); // the window
+        w.varint(1); // one offer
+        w.varint(42); // the first cost: item, count, no component predicates
+        w.varint(2);
+        w.varint(0);
+        w.varint(1); // the output: count 1, item 9, no components added or removed
+        w.varint(9);
+        w.varint(0);
+        w.varint(0);
+        w.bool(false); // no second cost
+        w.bool(false); // not disabled
+        w.i32(0);
+        w.i32(12);
+        w.i32(1);
+        w.i32(0);
+        w.f32(0.05);
+        w.i32(0);
+        w.varint(2); // level
+        w.varint(0); // experience
+        w.bool(true);
+        w.bool(true);
+        assert!(
+            clientbound(State::Play, id, &w.data, ids)
                 .unwrap()
-                .unwrap();
-            let up =
-                translate::client_layout_v1_20_6::clientbound(&session, State::Play, id, &down)
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(up, original);
-        }
+                .is_none()
+        );
     }
 
     #[test]

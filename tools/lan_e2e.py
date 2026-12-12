@@ -645,6 +645,8 @@ def check_menu_transfer(host, guest, out):
         wait_dimension(guest, OVERWORLD, 400)
         guest.wait(20)
         open_chest()
+        # Player.dropEquipment drops everything on death unless keep_inventory is on.
+        host('command', command='gamerule keep_inventory true')
         guest('command', command='kill @s')
         guest.wait(20)
         guest.raw('respawn')
@@ -652,6 +654,7 @@ def check_menu_transfer(host, guest, out):
         guest.wait(40)
         settled('respawn')
     finally:
+        host('command', command='gamerule keep_inventory false')
         back_to_game(guest)
         # A failure after the trip must not leave the guest in the Nether for the checks that follow.
         if guest('state').get('dimension') != OVERWORLD:
@@ -1835,19 +1838,9 @@ def check_deaths(host, guest, out):
             f'a raw template in the {case} chat: {lines}'
     return said
 
-def dead_players(game, want, ticks=60):
-    """The other players `game`'s client draws dead, once that is `want` (empty or not) or after `ticks`."""
-    for _ in range(ticks // 5):
-        dead = remote(game)['dead_players']
-        if bool(dead) == want:
-            return dead
-        game.wait(5)
-    return dead
-
-
 def check_respawn(host, guest, out):
-    # ServerLevel.removePlayerImmediately and addRespawnedPlayer: a respawned player is removed
-    # from the other players and paired again as a new entity, so their clients drop the body.
+    # LivingEntity.tickDeath removes the body at tick 20, before the death screen's
+    # Respawn button is ready. Observe the death first, then the replacement player.
     # The host window only has a client's view of the guest on the server thread.
     for g in (host, guest):
         back_to_game(g)
@@ -1855,22 +1848,28 @@ def check_respawn(host, guest, out):
     sides = [('host', host, guest), ('guest', guest, host)]
     for name, dying, watching in sides:
         face_each_other(host, guest)
+        entity = remote(dying)['entity_id']
         dying('command', command='kill @s')
-        dying.wait(30)
-        dead = dead_players(watching, True)
+        for _ in range(12):
+            dead = remote(watching)['dead_players']
+            if entity in dead:
+                break
+            watching.wait(5)
         watching.shot(out, f'respawn-{name}-dead')
-        dying.raw('respawn')
+        dying.wait(20)
+        respawn_when_ready(dying)
         dying.wait(40)
         back_to_game(dying)
         # Back within tracking range of the other player, wherever the respawn point is.
         x, y, z = pos_of(dying)
         watching('command', command=f'tp @s {x + 3:.2f} {y:.2f} {z:.2f}')
         watching.wait(40)
-        alive = dead_players(watching, False)
+        view = remote(watching)
         watching.shot(out, f'respawn-{name}-alive')
-        results[name] = {'dead': dead, 'after_respawn': alive}
-        assert dead, f'the {name} was not drawn dead: {results}'
-        assert not alive, f'the {name} still lies dead after respawning: {results}'
+        results[name] = {'dead': dead, 'after_respawn': view['dead_players']}
+        assert entity in dead, f'the {name} was not drawn dead: {results}'
+        assert any(p['id'] == entity for p in view['player_equipment']), f'the {name} did not reappear: {results}'
+        assert not view['dead_players'], f'the {name} still lies dead after respawning: {results}'
     return results
 
 
@@ -8375,7 +8374,8 @@ def check_fishing_item(host, guest, out):
     """Reeling an item sends its velocity to both clients immediately; they move it smoothly."""
     spots = apart(host, guest)
     x, y, z = spots['host']
-    item_x, item_z = x + 4.5, z + 0.5
+    # Aimed at the floor 4 blocks out, the bobber lands about there: a near item keeps each reeled step under a block.
+    item_x, item_y, item_z = x + 4.5, y, z + 0.5
     item_id = None
 
     def item_position(game):
@@ -8389,31 +8389,39 @@ def check_fishing_item(host, guest, out):
         host('command', command='gamemode survival')
         host('command', command='clear @s')
         host('command', command='item replace entity @s weapon.mainhand with minecraft:fishing_rod')
-        host.raw('look-at', f'{item_x:.2f}', f'{y + 1.5:.2f}', f'{item_z:.2f}')
-        host.raw('use-item')
-        for _ in range(10):
-            status = host('status')
-            bobbers = [
-                projectile for projectile in status.get('projectiles', [])
-                if projectile.get('kind') == 'minecraft:fishing_bobber'
-            ]
-            if bobbers:
-                break
-            host.wait(1)
-        else:
-            raise AssertionError(f'fishing bobber did not spawn: {status}')
 
-        # Spawn on the moving bobber so the test covers hooking/reeling and
-        # client motion sync, not the rod's ballistic aim or item fall timing.
-        hook_x, hook_y, hook_z = bobbers[0]['position']
+        def bobber_path(ticks):
+            """The host's bobber positions, one per tick while it is out."""
+            path = []
+            for _ in range(ticks):
+                status = host('status')
+                path += [projectile['position'] for projectile in status.get('projectiles', [])
+                         if projectile.get('kind') == 'minecraft:fishing_bobber'][:1]
+                host.wait(1)
+            return path
+
+        def cast():
+            host.raw('look-at', f'{item_x:.2f}', f'{item_y:.2f}', f'{item_z:.2f}')
+            host.raw('use-item')
+
+        # A dry cast first: the bobber's flight from a fixed spot and aim varies by about 1% (FishingHook's
+        # triangle spread), so an item lying where this one landed is on the next cast's path.
+        # FishingHook.checkCollision sweeps only forward along the server bobber's motion, and the client's
+        # copy lags it, so an item summoned at the bobber the client sees is already behind it.
+        # This covers hooking/reeling and client motion sync, not the rod's ballistic aim or item fall timing.
+        cast()
+        dry = bobber_path(12)
+        assert dry, 'fishing bobber did not spawn'
+        host.raw('use-item')
+        host.until(lambda: bobber_path(1), lambda path: not path, ticks=40)
+        hook_x, hook_y, hook_z = dry[-1]
+        assert hook_y < y + 0.01, f'the dry cast did not land on the floor: {dry}'
         host('command', command=f'summon minecraft:item {hook_x:.4f} {hook_y:.4f} {hook_z:.4f} '
                                 '{Item:{id:"minecraft:stone",count:1},PickupDelay:32767}')
         host.wait(1)
         guest.wait(1)
         items = host.raw('entities', 16, 'item')['entities']
-        target = next(item for item in items
-                      if item['item']['item'] == 'minecraft:stone'
-                      and math.dist(item['pos'], [hook_x, hook_y, hook_z]) < 1)
+        target = next(item for item in items if item['item']['item'] == 'minecraft:stone')
         item_id = target['id']
         for _ in range(10):
             host_items = host.raw('entities', 16, 'item')['entities']
@@ -8427,6 +8435,7 @@ def check_fishing_item(host, guest, out):
         guest_start = item_position(guest)
         assert math.dist(guest_start, start) < 0.5, \
             f'clients disagree before reeling: {start}, {guest_start}'
+        cast()
         hook_path = []
         for _ in range(80):
             status = host('status')

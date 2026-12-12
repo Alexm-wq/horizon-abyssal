@@ -1011,6 +1011,10 @@ impl Tracker {
     pub fn is_empty(&self) -> bool {
         self.seen.is_empty()
     }
+    /// Whether [`Self::take_events`] has any starts or stops to give.
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
     /// The starts and stops since the last call, in order.
     pub fn take_events(&mut self) -> Vec<TrackEvent> {
         std::mem::take(&mut self.events)
@@ -1057,6 +1061,11 @@ struct Probe {
     id: i32,
     uuid: u128,
     range: i32,
+    /// The type's tracking range is 0 chunks and no mod range replaces it:
+    /// `ChunkMap.addEntity` skips such an entity (`range != 0`), so it is
+    /// never paired however near a client stands (a marker; its own
+    /// `getAddEntityPacket` throws).
+    never: bool,
     chunk: u32,
     spectator: bool,
     watching: bool,
@@ -1289,6 +1298,7 @@ impl Entities {
                 id: e.id,
                 uuid: e.uuid,
                 range: self.range_percent.map_or(range, |p| p * range / 100),
+                never: s.range == 0 && s.range_override.is_none(),
                 chunk: 0,
                 spectator: e.spectator,
                 watching: e.watching,
@@ -1515,6 +1525,7 @@ impl Entities {
                 range: self
                     .range_percent
                     .map_or(s.range_blocks(), |p| p * s.range_blocks() / 100),
+                never: s.range == 0 && s.range_override.is_none(),
                 chunk,
                 spectator: e.spectator,
                 watching: e.watching,
@@ -2584,6 +2595,45 @@ mod tests {
         );
     }
 
+    /// `ServerEntity.handleMinecartPosRot`: the steps the server cart
+    /// recorded this tick (drained into the state by `lan_entities`) go out
+    /// as one `MoveMinecartAlongTrack` to every client tracking the cart —
+    /// the integrated host window is a tracking client like any guest, so
+    /// its rider camera plays the same curve a remote client's does.
+    #[test]
+    fn a_minecarts_recorded_steps_go_out_as_move_minecart_along_track() {
+        let mut e = state(0.0);
+        e.kind = "minecraft:minecart".into();
+        let mut s = added(&e);
+        let step = play::MinecartStep {
+            position: [1.0, 64.0, 0.0],
+            movement: [0.0; 3],
+            yaw: 0,
+            pitch: 0,
+            weight: 1.0,
+        };
+        e.needs_sync = true;
+        e.minecart_steps = Some(vec![step.clone(), step]);
+        let out = changes(&mut s, &e);
+        let sent = out.iter().find_map(|p| match p {
+            play::Clientbound::MoveMinecartAlongTrack(m) => Some(m),
+            _ => None,
+        });
+        let sent = sent.expect("the recorded steps are sent");
+        assert_eq!(sent.id, 7);
+        assert_eq!(sent.steps.len(), 2);
+        assert_eq!(sent.steps[0].position, [1.0, 64.0, 0.0]);
+        assert!(
+            !out.iter().any(|p| matches!(
+                p,
+                play::Clientbound::MoveEntityPos(_)
+                    | play::Clientbound::MoveEntityPosRot(_)
+                    | play::Clientbound::EntityPositionSync(_)
+            )),
+            "a new-behavior cart moves by its steps alone: {out:?}"
+        );
+    }
+
     #[test]
     fn a_minecart_wobble_reset_to_zero_is_sent() {
         let mut e = state(0.0);
@@ -3179,6 +3229,24 @@ mod tests {
         e.tracking_range = None;
         c.tick(&mut level, &[&me, &e]);
         assert!(c.trackers[0].is_tracking(7), "the type's range again");
+    }
+
+    /// `ChunkMap.addEntity` registers only range-bearing types: a marker
+    /// (tracking range 0) is never paired, even by a client standing exactly
+    /// on it, where a 0-range distance test would pass. Its passengers are
+    /// tracked on their own ranges, as before.
+    #[test]
+    fn a_marker_is_never_paired_even_under_the_client() {
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let mut marker = state(0.0);
+        marker.kind = "minecraft:marker".into();
+        c.tick(&mut level, &[&marker]);
+        assert!(!c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
+        assert!(c.out[0].is_empty() && c.out[1].is_empty(), "{:?}", c.out);
+        // Not paired on a later tick either.
+        c.tick(&mut level, &[&marker]);
+        assert!(!c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
     }
 
     /// The blocks a range rounds to: up, none for a range that cannot be used, capped.

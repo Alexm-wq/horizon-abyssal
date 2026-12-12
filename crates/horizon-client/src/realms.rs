@@ -3087,9 +3087,17 @@ impl Screen {
                 settings: Some(draft),
                 ..
             } => Some(if draft.on_description {
-                (REALMS_SETTINGS_DESC, &mut draft.description, SETTINGS_FIELD_MAX_UNITS)
+                (
+                    REALMS_SETTINGS_DESC,
+                    &mut draft.description,
+                    SETTINGS_FIELD_MAX_UNITS,
+                )
             } else {
-                (REALMS_SETTINGS_NAME, &mut draft.name, SETTINGS_FIELD_MAX_UNITS)
+                (
+                    REALMS_SETTINGS_NAME,
+                    &mut draft.name,
+                    SETTINGS_FIELD_MAX_UNITS,
+                )
             }),
             _ => None,
         }
@@ -9211,7 +9219,11 @@ impl Screen {
                             caret.draw(
                                 batch,
                                 atlas,
-                                (REALMS_SETTINGS_DESC, &draft.description, SETTINGS_FIELD_MAX_UNITS),
+                                (
+                                    REALMS_SETTINGS_DESC,
+                                    &draft.description,
+                                    SETTINGS_FIELD_MAX_UNITS,
+                                ),
                                 [left, widget_y(1), 212.0, 20.0],
                                 draft.on_description,
                                 focused_at,

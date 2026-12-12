@@ -92,6 +92,10 @@ impl Game<'_> {
             return;
         };
         convert_to_zombie_villager(&old, z);
+        // `Mob.convertTo`: the zombie villager keeps the villager's tags,
+        // team and mods' attachments.
+        self.transfer_conversion_identity(old.id, id);
+        self.copy_conversion_attachments(old.id, id, "minecraft:zombie_villager");
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(id);
@@ -171,6 +175,10 @@ impl Game<'_> {
             return;
         };
         let drops = convert_to_villager(&old, v, nausea, &world_stations!(self).enchantments);
+        // `Mob.convertTo`: the cured villager keeps the zombie villager's
+        // tags, team and mods' attachments.
+        self.transfer_conversion_identity(old.id, vid);
+        self.copy_conversion_attachments(old.id, vid, "minecraft:villager");
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(vid);
@@ -311,6 +319,14 @@ fn carry_over(from: &Mob, to: &mut Mob, copy_unfinalized_data: bool) {
             .set_slot_stack(slot, from.extra.slot_stack(slot).cloned());
     }
     to.extra.gear = from.extra.gear.clone();
+    // `ConversionType.convertCommon`, in its order: the absorption first,
+    // through the target's setter, which clamps to its max absorption.
+    let maximum = *to
+        .kind
+        .attributes
+        .get("minecraft:max_absorption")
+        .unwrap_or(&0.0) as f32;
+    to.absorption = from.absorption.clamp(0.0, maximum);
     to.retain_effects(|_| false);
     for effect in &from.extra.effects {
         to.load_effect(*effect);
@@ -405,6 +421,48 @@ mod tests {
         assert_eq!(cured.extra.body_id(), Some("minecraft:wolf_armor"));
         assert_eq!(cured.extra.body_damage(), 7);
         assert_eq!(cured.extra.body_stack(), source.extra.body_stack());
+    }
+
+    /// `ConversionType.convertCommon` copies the absorption through the new
+    /// mob's setter, so an infection or a cure keeps it only as far as the
+    /// new mob's max absorption allows (0 for an unmodified villager kind).
+    #[test]
+    #[ignore = "daily"]
+    fn infection_and_cure_keep_absorption_clamped_to_the_new_mobs_maximum() {
+        use std::sync::Arc;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        let types = horizon_client::mobs::MobTypes::load(&root).unwrap();
+        let mob = |id, name: &str, max_absorption: Option<f32>| {
+            let mut kind = types.types[name].clone();
+            if let Some(max) = max_absorption {
+                Arc::make_mut(&mut kind.attributes)
+                    .insert("minecraft:max_absorption".into(), f64::from(max));
+            }
+            Mob::new(id, Arc::new(kind), horizon_core::geometry::Vec3::ZERO, 0.0)
+        };
+        let mut villager = mob(1, "minecraft:villager", None);
+        villager.absorption = 2.0;
+        // An unmodified zombie villager's maximum is 0.
+        let mut plain_zombie = mob(2, "minecraft:zombie_villager", None);
+        convert_to_zombie_villager(&villager, &mut plain_zombie);
+        assert_eq!(plain_zombie.absorption, 0.0);
+        let mut raised_zombie = mob(3, "minecraft:zombie_villager", Some(3.0));
+        convert_to_zombie_villager(&villager, &mut raised_zombie);
+        assert_eq!(raised_zombie.absorption, 2.0, "the absorption crosses");
+        // And back: a cure onto a raised-maximum villager keeps it,
+        // clamped to that maximum.
+        raised_zombie.absorption = 5.0;
+        let mut raised_villager = mob(4, "minecraft:villager", Some(3.0));
+        convert_to_villager(
+            &raised_zombie,
+            &mut raised_villager,
+            false,
+            &Enchantments::default(),
+        );
+        assert_eq!(raised_villager.absorption, 3.0, "clamped to the maximum");
     }
 
     #[test]

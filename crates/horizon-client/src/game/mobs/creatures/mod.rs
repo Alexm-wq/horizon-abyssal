@@ -1734,13 +1734,25 @@ impl Game<'_> {
             let drawn = horizon_client::mobs::cube::split_count(&mut dying);
             if drawn > 0 {
                 let count = self.mob_split_count(&dying, drawn);
+                // `ConversionType.SPLIT_ON_DEATH`: every child joins the
+                // dead cube's team, and the cube leaves it.
+                let team = self.conversion_team(dying.id);
                 for i in 0..count {
                     self.next_entity += 1;
                     let mut child =
                         Mob::new(self.next_entity, dying.kind.clone(), dying.position, 0.0);
                     horizon_client::mobs::cube::split_child(&mut dying, &mut child, i);
+                    let id = child.id;
+                    if let Some(team) = &team {
+                        self.join_conversion_team(id, team);
+                    }
                     self.mobs.push(child);
                     self.native_mobs_joined(self.mobs.len() - 1, false);
+                }
+                if count > 0
+                    && let Some(team) = &team
+                {
+                    self.leave_conversion_team(dying.id, team);
                 }
             }
         }

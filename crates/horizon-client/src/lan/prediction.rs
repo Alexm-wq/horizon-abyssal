@@ -661,6 +661,7 @@ impl Replay {
             let played = self.play(tick, server, before_use, release_ahead, tolerance, &mut run)?;
             let offset = played.offset;
             let hover_exempt = self.body.status.slow_falling
+                || record.pending_slow_falling(self.applied)
                 || self.body.status.levitation.is_some()
                 || self.body.on_climbable
                 || self.body.in_powder_snow
@@ -1436,6 +1437,27 @@ mod tests {
         ticks.extend((0..12).map(|i| (1 | 4, 3.0 * i as f32)));
         ticks.extend((0..6).map(|_| (0, 36.0)));
         ticks
+    }
+
+    #[test]
+    fn replay_keyframes_keep_the_air_hover_streak() {
+        let Some(fixture) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let at = Vec3::new(20.5, 5.0, 20.5);
+        let body = PlayerMotion::new(&fixture.motion, at).unwrap();
+        let mut record = Record::default();
+        record.teleported([at.x, at.y, at.z], false);
+        let mut replay = Replay::new(&body, &record.take_restart().unwrap());
+        replay.air_hover_ticks = AIR_HOVER_TICKS - 1;
+        let mut encoded = window::codec::W::default();
+        window::codec::put_replay(&mut encoded, &replay);
+        let restored = window::codec::get_replay(
+            &mut window::codec::R::new(&encoded.0),
+            PlayerMotion::new(&fixture.motion, Vec3::ZERO).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored.air_hover_ticks, AIR_HOVER_TICKS - 1);
     }
 
     /// A velocity the client gets on a tick of the script: whether the server sent it (`heard`),

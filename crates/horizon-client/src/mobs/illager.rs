@@ -1386,7 +1386,10 @@ mod tests {
                 },
             );
             assert_eq!(goal.state, Crossbow::Charging, "still charging");
-            assert!(m.ai.nav.path.is_none(), "the walk stopped inside seven blocks");
+            assert!(
+                m.ai.nav.path.is_none(),
+                "the walk stopped inside seven blocks"
+            );
         });
         assert!(ran, "vanilla data is missing");
     }

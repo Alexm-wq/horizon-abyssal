@@ -3382,10 +3382,13 @@ impl Hub {
                                 &protos,
                                 true,
                             ) else {
-                                // The shared budget for bodies with live tags filled after
-                                // selection. Retry the nearest deferred column next pass.
+                                // The shared per-pass body budget filled after selection (it
+                                // caps every body that is not a static shared one). Defer the
+                                // nearest rejected column, but let the next scan advance past
+                                // it first so it cannot starve the columns behind it.
                                 self.guests.update(i, |g| {
                                     g.far_retry = Some(g.far_retry.map_or(idx, |old| old.min(idx)));
+                                    g.far_retry_deferred = true;
                                 });
                                 continue;
                             };
@@ -3573,6 +3576,7 @@ impl Hub {
             }
             g.far_cursor = 0;
             g.far_retry = None;
+            g.far_retry_deferred = false;
             requeue(&mut g.chunk_queue, &g.sent_chunks, (cx, cz), r);
             if reach > r {
                 requeue_ring(&mut g.far_queue, &g.sent_chunks, (cx, cz), r, reach);
@@ -3668,7 +3672,15 @@ impl Hub {
             // Offsets from the retry point keep both ranges disjoint across a wrap.
             let start = g.far_retry.unwrap_or(g.far_cursor) % len.max(1);
             let forward = (g.far_cursor + len - start) % len.max(1);
-            let revisit = forward.min(super::far::LOOKS / 2);
+            // A column turned away at encode time sits behind the cursor; scanning from the
+            // cursor this pass (and retrying it next pass) keeps one slot from selecting it
+            // ahead of every later column on every pass. The skipped offsets below keep it
+            // as the retry.
+            let revisit = if g.far_retry_deferred {
+                0
+            } else {
+                forward.min(super::far::LOOKS / 2)
+            };
             let mut next = 0;
             for offset in (0..revisit).chain(forward..len).take(super::far::LOOKS) {
                 if left == 0 {
@@ -3725,6 +3737,9 @@ impl Hub {
         self.guests.update(i, |g| {
             g.far_cursor = cursor;
             g.far_retry = retry;
+            // This scan took the deferred turn, if any; an encode rejection in
+            // `update_chunks` sets it again for the next one.
+            g.far_retry_deferred = false;
             if burst {
                 g.batch_quota = g.batch_quota.max(near.len() as f32);
             }
@@ -5957,6 +5972,7 @@ impl Hub {
             g.chunk_queue.clear();
             g.far_queue.clear();
             g.far_retry = None;
+            g.far_retry_deferred = false;
             g.viewed.forget_views();
             g.entity_id
         });
@@ -5995,6 +6011,7 @@ impl Hub {
             g.chunk_queue.clear();
             g.far_queue.clear();
             g.far_retry = None;
+            g.far_retry_deferred = false;
             g.tracker.clear();
         });
         self.resend_teleport(i, None);

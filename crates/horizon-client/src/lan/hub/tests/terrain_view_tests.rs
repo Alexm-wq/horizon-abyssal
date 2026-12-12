@@ -354,6 +354,68 @@ fn stationary_guest_receives_protected_resident_terrain_beyond_the_near_view() {
 }
 
 #[test]
+fn far_column_turned_away_at_encode_lets_later_columns_go_first() {
+    let (mut hub, rx, mut world) = setup();
+    hub.far = Some(crate::lan::far::Far::reading(64, Arc::new(|_, _, _| None)));
+    hub.guests.update(2, |g| g.placed = false);
+    // Both of the second guest's far columns are resident and protected-ready: (0, 0)
+    // carries live block-entity tags, so its body counts against the shared budget.
+    let rules = hub.terrain_rules(2).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        hub.prepare_terrain_pass();
+        if [(0, 0), (1, 0)]
+            .iter()
+            .all(|at| hub.protected_ready(&rules, &world, &|_, _| None, *at).is_some())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    // The first guest fills the pass's 32-body budget with ordinary far columns, so the
+    // second guest's live-tagged column is turned away at encode time on the first pass.
+    for x in 10..42 {
+        let mut chunk = Chunk::empty(x, 5);
+        chunk.lit = true;
+        world.chunks.insert((x, 5), Arc::new(chunk));
+    }
+    hub.guests.update(0, |g| {
+        g.position = [0.5, 64.0, 0.5];
+        g.center = Some((0, 0));
+        g.chunk_queue.clear();
+        g.far_queue = (10..42).map(|x| (x, 5)).collect();
+        g.chunks_per_tick = 64.0;
+    });
+    hub.guests.update(1, |g| {
+        g.position = [0.5, 64.0, 0.5];
+        g.center = Some((0, 0));
+        g.chunk_queue.clear();
+        // One far slot per pass: retrying (0, 0) first every pass would starve (1, 0).
+        g.far_queue = vec![(0, 0), (1, 0)];
+        g.chunks_per_tick = 1.0;
+    });
+    send_chunks(&mut hub, &mut world);
+    let received = |packets: &[C], at: (i32, i32)| {
+        packets.iter().any(|packet| {
+            matches!(packet, C::LevelChunkWithLight(chunk) if (chunk.x, chunk.z) == at)
+        })
+    };
+    let packets = drain(&rx[1]);
+    assert!(received(&packets, (1, 0)), "the later column should go first");
+    assert!(
+        !received(&packets, (0, 0)),
+        "the rejected column waits its next turn"
+    );
+
+    // With the budget free again, the deferred column is retried and arrives.
+    hub.guests.update(1, |g| g.unacknowledged = 0);
+    send_chunks(&mut hub, &mut world);
+    let packets = drain(&rx[1]);
+    assert!(received(&packets, (0, 0)));
+}
+
+#[test]
 fn saved_far_view_uses_resident_faces_and_preserves_the_save() {
     use crate::{
         biome::Biomes,

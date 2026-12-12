@@ -46,6 +46,10 @@ pub const FLUID_OVERLAY: u32 = 41;
 /// (`RenderTypes.entityTranslucent`, `entityTranslucentEmissive`, `eyes`,
 /// `breezeWind`). Only the improved transparency path reads it.
 pub const OIT_ENTITY: u32 = 1 << 24;
+/// A bit of `Vertex::layer`, above the native entity kind bits: a banner pattern layer
+/// (`RenderPipelines.BANNER_PATTERN`: translucent, no depth write). Only the shader-pack path
+/// reads it, to draw these quads blended under `gbuffers_block`.
+pub const BANNER_PATTERN: u32 = 1 << 29;
 /// `RenderPipelines.DRAGON_RAYS`: untextured colour, additive with depth writes.
 pub const DRAGON_RAYS_OVERLAY: u32 = 37;
 /// `RenderPipelines.ENTITY_CUTOUT_DISSOLVE` (the dying dragon): a pixel is dropped where the

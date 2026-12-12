@@ -72,6 +72,16 @@ pub(super) struct CombatTracker {
     entries: Vec<Entry>,
     last_damage: i64,
     in_combat: bool,
+    /// `CombatTracker.combatStartTime`: when the fight in progress began.
+    combat_start: i64,
+    /// `CombatTracker.combatEndTime`: when `recheckStatus` (or death) ended
+    /// it; `getCombatDuration` reads the span between the two.
+    combat_end: i64,
+    /// The fight was ended by death (`combat_death_message_for` clearing
+    /// `in_combat`), so its `ClientboundPlayerCombatEndPacket` is still owed
+    /// at removal, in `guest_respawn` (`PlayerList.respawn` removes the dead
+    /// player, and `LivingEntity.remove` rechecks the tracker).
+    death_leave_pending: bool,
     /// Attackers of damage dealt this tick, claimed by the matching
     /// `RecordedDamage` event.
     pending: Vec<PendingAttacker>,
@@ -209,6 +219,32 @@ pub(super) struct CombatTracker {
     fall_before: f64,
 }
 impl CombatTracker {
+    /// `CombatTracker.getCombatDuration`: ticks from the fight's start to
+    /// now while it runs, to its end once it is over.
+    pub(super) fn combat_duration(&self, now: i64) -> i32 {
+        let end = if self.in_combat { now } else { self.combat_end };
+        (end - self.combat_start) as i32
+    }
+    /// `LivingEntity.remove`'s recheck at death: a fight the death ends
+    /// leaves combat, its end packet owed at removal. Arming is every
+    /// death's, whatever route the death message takes, and idempotent:
+    /// `take_death_leave` sends it once.
+    pub(super) fn note_death_in_combat(&mut self, now: i64) {
+        if self.in_combat && !self.death_leave_pending {
+            self.combat_end = now;
+            self.death_leave_pending = true;
+        }
+    }
+    /// The end packet owed at removal for a fight death ended, taken once.
+    pub(super) fn take_death_leave(&mut self) -> Option<i32> {
+        if self.death_leave_pending {
+            self.death_leave_pending = false;
+            Some((self.combat_end - self.combat_start) as i32)
+        } else {
+            None
+        }
+    }
+
     /// Whether the blast now hurting entities visits `id`: the storages are
     /// the walk, unless a listening `explosion_detonate` left a list, and
     /// then only what that list names is.
@@ -444,6 +480,17 @@ impl Game<'_> {
             Some(_) => {}
         }
     }
+    /// `ServerPlayer.onEnterCombat` / `onLeaveCombat`: the fight's packet
+    /// goes to the fighting player's own connection. In a guest's turn that
+    /// is their queued packets; the host's own player has no connection to
+    /// send on (vanilla's integrated client handler for both packets is a
+    /// no-op), and a fake player never reads its queue.
+    fn send_combat_transition(&mut self, packet: horizon_protocol::packets::play::Clientbound) {
+        if self.lan_acting.is_some() {
+            self.guest_packets.push(packet);
+        }
+    }
+
     /// `CombatTracker.recordDamage` for the motion events of this tick.
     pub(super) fn record_combat(&mut self, events: &[MotionEvent]) {
         self.recheck_combat();
@@ -545,6 +592,15 @@ impl Game<'_> {
                 recorded = Some((name.clone(), a.0));
                 if living && !self.combat.in_combat {
                     self.combat.in_combat = true;
+                    self.combat.combat_start = now;
+                    self.combat.combat_end = now;
+                    self.combat.death_leave_pending = false;
+                    // ServerPlayer.onEnterCombat: the enter packet.
+                    self.send_combat_transition(
+                        horizon_protocol::packets::play::Clientbound::PlayerCombatEnter(
+                            horizon_protocol::packets::Empty,
+                        ),
+                    );
                 }
             }
             if let Some(tenths) = damage_taken_award(amount) {
@@ -598,10 +654,23 @@ impl Game<'_> {
     /// `CombatTracker.recheckStatus`: forget old fights.
     fn recheck_combat(&mut self) {
         let reset = if self.combat.in_combat { 300 } else { 100 };
-        if !self.combat.entries.is_empty() && self.world.game_time - self.combat.last_damage > reset
-        {
+        let now = self.world.game_time;
+        if !self.combat.entries.is_empty() && now - self.combat.last_damage > reset {
+            let was_in_combat = self.combat.in_combat;
             self.combat.entries.clear();
             self.combat.in_combat = false;
+            self.combat.combat_end = now;
+            self.combat.death_leave_pending = false;
+            if was_in_combat {
+                // ServerPlayer.onLeaveCombat: the end packet, with the
+                // duration `getCombatDuration` reads after the leave.
+                let duration = self.combat.combat_duration(now);
+                self.send_combat_transition(
+                    horizon_protocol::packets::play::Clientbound::PlayerCombatEnd(
+                        horizon_protocol::packets::play::PlayerCombatEnd { duration },
+                    ),
+                );
+            }
         }
     }
     fn damage_in_tag(&self, name: &str, tag: &str) -> bool {
@@ -678,6 +747,11 @@ impl Game<'_> {
     pub(super) fn combat_death_message_for(&mut self, me: Text) -> Text {
         self.recheck_combat();
         let entries = std::mem::take(&mut self.combat.entries);
+        // `LivingEntity.remove`'s recheck leaves combat at death; the
+        // packet waits for removal (`guest_respawn`), so only the end
+        // time and the debt are kept here. A mob's borrowed tracker is
+        // discarded by its caller, debt and all.
+        self.combat.note_death_in_combat(self.world.game_time);
         self.combat.in_combat = false;
         let Some(killing) = entries.last() else {
             return Text::translate("death.attack.generic", &[me]);
@@ -1049,12 +1123,16 @@ impl Game<'_> {
                     self.give_player_effect("minecraft:poison", poison_ticks, 0);
                 }
             }
-            Who::Mob(id) if poison_ticks > 0 => {
+            Who::Mob(id) => {
                 if let Some(t) = self.mobs.iter_mut().find(|m| m.id == id) {
-                    t.add_effect("minecraft:poison", poison_ticks, 0);
+                    // `Bee.doHurtTarget`: any hurt living victim keeps the
+                    // stinger, poisoned or not.
+                    t.extra.stuck.add_stinger();
+                    if poison_ticks > 0 {
+                        t.add_effect("minecraft:poison", poison_ticks, 0);
+                    }
                 }
             }
-            Who::Mob(_) => {}
         }
         let Some(mob) = mob else {
             return;
@@ -1286,6 +1364,7 @@ mod guest_hit_tests {
                         attacker: Some(Who::Mob(5)),
                         from: Some(from),
                         attacker_species: Some(Species::Bee),
+                        direct: false,
                     },
                 },
             ];

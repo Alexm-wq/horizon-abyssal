@@ -12,7 +12,7 @@ use super::{
 };
 use horizon_core::geometry::trig::Mth;
 use horizon_core::{
-    geometry::{Aabb, Axis, Vec3},
+    geometry::{Aabb, Vec3},
     random::RandomSource,
 };
 use std::f32::consts::PI;
@@ -590,8 +590,12 @@ impl Goal for OwnerHurt {
         m.set_ai_target(cx.w, None);
     }
 }
-/// `Wolf.wantsToAttack`: never creepers, ghasts, tame cats and parrots, or a
-/// tame wolf of the same owner.
+/// `Wolf.wantsToAttack`, in vanilla's branch order: never creepers, ghasts
+/// or armor stands; a wolf only when untame or another owner's; a player
+/// only past the PvP/team test; a tamed `AbstractHorse` of any kind (horses,
+/// donkeys, mules, llamas and trader llamas, the undead horses, camels and
+/// camel husks); and any other tamed `TamableAnimal` (cats, parrots,
+/// nautili), whoever owns it.
 fn wants_to_attack(m: &Mob, w: &MobWorld, who: Who) -> bool {
     let Who::Mob(id) = who else {
         return false;
@@ -609,8 +613,16 @@ fn wants_to_attack(m: &Mob, w: &MobWorld, who: Who) -> bool {
     match s.species {
         Species::Creeper | Species::Ghast => false,
         Species::Wolf => !s.tame || s.owner != m.extra.owner,
-        Species::Cat | Species::Parrot => !s.tame,
-        Species::Horse | Species::Donkey | Species::Mule | Species::Llama => !s.tame,
+        Species::Cat | Species::Parrot | Species::Nautilus | Species::ZombieNautilus => !s.tame,
+        Species::Horse
+        | Species::Donkey
+        | Species::Mule
+        | Species::Llama
+        | Species::TraderLlama
+        | Species::SkeletonHorse
+        | Species::ZombieHorse
+        | Species::Camel
+        | Species::CamelHusk => !s.tame,
         _ => true,
     }
 }
@@ -719,6 +731,7 @@ pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     });
     if let Some(target) = target {
         m.extra.angry_at = Some(target);
+        m.extra.angry_at_ref = None;
         // Wolf.startPersistentAngerTimer: TimeUtil.rangeOfSeconds(20, 39).
         m.extra.anger = 400 + m.random.next_int_bound(381).unwrap_or(0);
     } else if m.extra.anger > 0 {
@@ -1459,59 +1472,54 @@ impl Goal for CatRelaxOnOwner {
     }
 }
 /// `CatRelaxOnOwnerGoal.giveMorningGift`: hop to a spot within five blocks
-/// (`randomTeleport`, avoiding `#dangerous_for_teleportation`) and drop a
-/// `gameplay/cat_morning_gift` item at its feet.
+/// of the leash holder's block position while leashed, else its own
+/// (`randomTeleport`, avoiding `#cat_does_not_teleport_to`, no particles),
+/// and drop a `gameplay/cat_morning_gift` item at its feet.
 fn give_morning_gift(m: &mut Mob, cx: &mut Cx) {
     let w = cx.w;
-    let at = [
-        m.position.x.floor() as i32,
-        m.position.y.floor() as i32,
-        m.position.z.floor() as i32,
-    ];
+    // `cat.isLeashed() ? cat.getLeashHolder().blockPosition() : cat.blockPosition()`:
+    // a recorded player holder counts only as the player it was leashed to.
+    let at = m
+        .extra
+        .leash
+        .and_then(|holder| {
+            if holder == super::leash::Holder::Player
+                && !m
+                    .extra
+                    .leash_player
+                    .is_none_or(|uuid| w.selected_player().is_some_and(|p| p.uuid == uuid))
+            {
+                return None;
+            }
+            super::leash::holder_state(w, holder)
+        })
+        .map(|state| {
+            [
+                state.position.x.floor() as i32,
+                state.position.y.floor() as i32,
+                state.position.z.floor() as i32,
+            ]
+        })
+        .unwrap_or_else(|| {
+            [
+                m.position.x.floor() as i32,
+                m.position.y.floor() as i32,
+                m.position.z.floor() as i32,
+            ]
+        });
     let x = at[0] + m.random.next_int_bound(11).unwrap_or(5) - 5;
     let y = at[1] + m.random.next_int_bound(5).unwrap_or(2) - 2;
     let z = at[2] + m.random.next_int_bound(11).unwrap_or(5) - 5;
-    let tagged = |p: [i32; 3], tag| has_tag(w, p, tag);
-    let mut ground = y - 1;
-    while ground > w.world.bottom_y()
-        && !tagged([x, ground, z], "minecraft:entities_can_teleport_to")
-    {
-        ground -= 1;
-    }
-    if w.world.loaded(x, z) && ground > w.world.bottom_y() {
-        let feet = f64::from(ground + 1);
-        let half = f64::from(m.width()) / 2.0;
-        let b = Aabb::new(
-            Vec3::new(f64::from(x) - half, feet, f64::from(z) - half),
-            Vec3::new(
-                f64::from(x) + half,
-                feet + f64::from(m.height()),
-                f64::from(z) + half,
-            ),
-        );
-        let dangerous = |p| tagged(p, "minecraft:dangerous_for_teleportation");
-        let in_box = |f: &dyn Fn([i32; 3]) -> bool| {
-            (b.min(Axis::X).floor() as i32..=b.max(Axis::X).floor() as i32).any(|bx| {
-                (b.min(Axis::Y).floor() as i32..=b.max(Axis::Y).floor() as i32).any(|by| {
-                    (b.min(Axis::Z).floor() as i32..=b.max(Axis::Z).floor() as i32)
-                        .any(|bz| f([bx, by, bz]))
-                })
-            })
-        };
-        let fluids = w.fluids(b, feet);
-        if !dangerous([x, ground, z])
-            && w.no_collision(b)
-            && !(fluids.in_water || fluids.in_lava)
-            && !in_box(&dangerous)
-        {
-            super::living::teleports::snap_to_with(
-                m,
-                Vec3::new(f64::from(x), feet, f64::from(z)),
-                w.section_writer.clone(),
-            );
-            m.velocity = Vec3::ZERO;
-        }
-    }
+    // `randomTeleport` clamps the target into the world border and lands by
+    // `snapTo`, so the cat's motion stays.
+    super::living::random_teleport(
+        m,
+        w,
+        Vec3::new(f64::from(x), f64::from(y), f64::from(z)),
+        Some("minecraft:cat_does_not_teleport_to"),
+        false,
+        cx.events,
+    );
     let yaw = m.body_yaw * (PI / 180.0);
     let here = [
         m.position.x.floor() - f64::from(yaw.msin()),
@@ -1519,6 +1527,7 @@ fn give_morning_gift(m: &mut Mob, cx: &mut Cx) {
         m.position.z.floor() + f64::from(yaw.mcos()),
     ];
     cx.events.push(MobEvent::DropGift {
+        mob: m.id,
         table: "minecraft:gameplay/cat_morning_gift",
         at: here,
     });
@@ -2046,6 +2055,154 @@ mod tests {
             eprintln!("skipped: no extracted vanilla data");
         }
     }
+    /// A stone slab thick enough that the morning-gift hop's target height
+    /// (the centre's block y plus -2..=2) always has teleportable ground
+    /// below it within the loaded chunks.
+    fn morning_gift_slab(
+        world: &mut crate::world::World,
+        registry: &horizon_world::registry::BlockRegistry,
+    ) {
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        for cx in -2..2 {
+            for cz in -2..2 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+            }
+        }
+        for x in -32..32 {
+            for z in -32..32 {
+                for y in 60..=63 {
+                    world.set(x, y, z, stone).unwrap();
+                }
+            }
+        }
+    }
+    fn morning_gift_events(w: &MobWorld, cat: &mut Mob) -> Vec<MobEvent> {
+        let mut fixture = crate::health::TestLevel::new(0);
+        let mut events = Vec::new();
+        let mut cx = Cx {
+            w,
+            level: &mut fixture.level(),
+            events: &mut events,
+        };
+        give_morning_gift(cat, &mut cx);
+        events
+    }
+    /// `CatRelaxOnOwnerGoal.giveMorningGift`: the hop centres on the leash
+    /// holder's block position while leashed (`getLeashHolder().blockPosition()`),
+    /// and on the cat's own block position while free. The gift drops at the
+    /// landed spot and no portal event plays (`showParticles` is false).
+    #[test]
+    #[ignore = "daily"]
+    fn a_leashed_cats_morning_gift_hop_centres_on_the_leash_holder() {
+        let ran = crate::mobs::world::with_built_test_world(&[], morning_gift_slab, |w, types| {
+            let mut held = w.clone();
+            held.player = Some(crate::mobs::world::test_player(Vec3::new(20.5, 64.0, 0.5)));
+            let holder_uuid = held.player.as_ref().unwrap().uuid;
+            let new_cat = || {
+                Mob::new(
+                    1,
+                    Arc::new(types.types["minecraft:cat"].clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                )
+            };
+            let mut leashed = new_cat();
+            leashed.extra.leash = Some(super::super::leash::Holder::Player);
+            leashed.extra.leash_player = Some(holder_uuid);
+            let events = morning_gift_events(&held, &mut leashed);
+            assert!(
+                (15.0..=25.0).contains(&leashed.position.x)
+                    && (-5.0..=5.0).contains(&leashed.position.z),
+                "leashed hop lands within five of the holder at x=20: {:?}",
+                leashed.position
+            );
+            let gift = events.iter().find_map(|e| match e {
+                MobEvent::DropGift { mob, table, at } if *mob == 1 => Some((*table, *at)),
+                _ => None,
+            });
+            assert_eq!(
+                gift,
+                Some((
+                    "minecraft:gameplay/cat_morning_gift",
+                    [
+                        leashed.position.x.floor(),
+                        leashed.position.y.floor(),
+                        leashed.position.z.floor() + 1.0,
+                    ],
+                )),
+                "the gift drops a block ahead of the landed cat (yaw 0)"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, MobEvent::EntityEvent { event: 46, .. })),
+                "the hop shows no portal particles"
+            );
+
+            let mut free = new_cat();
+            let events = morning_gift_events(&held, &mut free);
+            assert!(
+                (-5.0..=5.0).contains(&free.position.x) && (-5.0..=5.0).contains(&free.position.z),
+                "a free cat hops within five of itself: {:?}",
+                free.position
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, MobEvent::DropGift { mob: 1, .. })),
+                "a free cat still drops its gift"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+    /// `LivingEntity.randomTeleport` clamps the target into the world border
+    /// and `Entity.teleportTo`/`snapTo` keeps the motion, so a bordered
+    /// morning-gift hop lands at the border's edge with the cat's velocity
+    /// untouched.
+    #[test]
+    #[ignore = "daily"]
+    fn a_morning_gift_hop_keeps_the_cats_motion_inside_the_border() {
+        let border =
+            horizon_core::geometry::border::BorderGeometry::new([0.0, 0.0], 10.0, 29_999_984)
+                .unwrap();
+        let ran = crate::mobs::world::with_built_test_world(&[], morning_gift_slab, |w, types| {
+            let mut bounded = MobWorld {
+                border: Some(&border),
+                ..w.clone()
+            };
+            bounded.player = Some(crate::mobs::world::test_player(Vec3::new(20.5, 64.0, 0.5)));
+            let holder_uuid = bounded.player.as_ref().unwrap().uuid;
+            let mut cat = Mob::new(
+                1,
+                Arc::new(types.types["minecraft:cat"].clone()),
+                Vec3::new(0.5, 64.0, 0.5),
+                0.0,
+            );
+            cat.extra.leash = Some(super::super::leash::Holder::Player);
+            cat.extra.leash_player = Some(holder_uuid);
+            let motion = Vec3::new(0.3, -0.2, 0.1);
+            cat.velocity = motion;
+            let events = morning_gift_events(&bounded, &mut cat);
+            assert_eq!(cat.velocity, motion, "snapTo keeps the motion");
+            // Mth.clamp to [min, max - 1.0E-5F] on x and z.
+            let edge = 5.0 - f64::from(1.0e-5_f32);
+            assert_eq!(cat.position.x, edge, "the target clamped to the border");
+            assert!(
+                (-5.0..=5.0).contains(&cat.position.z),
+                "z stays inside the border: {:?}",
+                cat.position
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, MobEvent::EntityEvent { event: 46, .. })),
+                "the hop shows no portal particles"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
     /// `SitWhenOrderedToGoal.start` only stops and sits: a wolf begging for the
     /// bone its owner holds keeps its head tilt (`BegGoal` owns it).
     #[test]
@@ -2438,6 +2595,78 @@ mod tests {
             outcomes,
             vec![true, false],
             "an alive attacker is avenged; a dead one is not"
+        );
+    }
+    /// `Wolf.wantsToAttack` refuses a tamed `AbstractHorse` of every kind
+    /// (undead horses, camels and trader llamas included) and any other
+    /// tamed `TamableAnimal` (nautili here), but not an untamed one.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pet_leaves_tamed_horses_and_tamable_animals_alone() {
+        use crate::health::TestLevel;
+        use crate::mobs::goals::Cx;
+        use crate::mobs::world::{test_player, with_test_world};
+        let cases = [
+            (Species::SkeletonHorse, true, false),
+            (Species::ZombieHorse, true, false),
+            (Species::SkeletonHorse, false, true),
+            (Species::Horse, true, false),
+            (Species::Camel, true, false),
+            (Species::CamelHusk, true, false),
+            (Species::TraderLlama, true, false),
+            (Species::Nautilus, true, false),
+            (Species::Nautilus, false, true),
+            (Species::ZombieNautilus, true, false),
+        ];
+        let mut outcomes = Vec::new();
+        if !with_test_world(&[], |w, _| {
+            for (species, tame, _) in cases {
+                let mut world = w.clone();
+                let p = test_player(Vec3::new(1.5, 64.0, 0.5));
+                world.player = Some(p.clone());
+                let mut wolf_kind = (*kind()).clone();
+                wolf_kind.species = Species::Wolf;
+                let mut wolf = Mob::new(1, Arc::new(wolf_kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                wolf.extra.tame = true;
+                wolf.extra.owner = Some(p.uuid);
+                let mut horse_kind = (*kind()).clone();
+                horse_kind.species = species;
+                let mut horse = Mob::new(2, Arc::new(horse_kind), Vec3::new(2.5, 64.0, 0.5), 0.0);
+                horse.extra.tame = tame;
+                let seen = [horse.seen(None, &crate::items::Items::empty())];
+                let world = crate::mobs::MobWorld {
+                    others: &seen,
+                    ..world
+                };
+                let mut p = p;
+                p.hurt_by = Some((Who::Mob(2), 5));
+                let world = crate::mobs::MobWorld {
+                    player: Some(p),
+                    ..world
+                };
+                wolf.ai.targets.add(1, OwnerHurtBy { timestamp: 0 });
+                let mut lr = TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut lr.level(),
+                    events: &mut events,
+                };
+                let mut goals = std::mem::take(&mut wolf.ai.targets);
+                goals.tick(&mut wolf, &mut cx);
+                outcomes.push(goals.is_running("OwnerHurtBy"));
+                wolf.ai.targets = goals;
+            }
+        }) {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            cases
+                .iter()
+                .map(|&(_, _, avenged)| avenged)
+                .collect::<Vec<_>>(),
+            "a tamed AbstractHorse or TamableAnimal is not avenged on; an untamed one is"
         );
     }
     /// `Cat.CatAvoidEntityGoal.canContinueToUse` is `!cat.isTame()

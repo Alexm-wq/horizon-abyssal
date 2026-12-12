@@ -8,7 +8,7 @@ impl Game<'_> {
     /// The cracks to draw and their stage sprites: our own mining and the other players'
     /// (`renderBlockDestroyAnimation`: within 32 blocks of the camera, the furthest progress on
     /// each block).
-    pub(super) fn cracks(&self, camera: glam::DVec3) -> Vec<([i32; 3], CrackSprite)> {
+    pub(in crate::game) fn cracks(&self, camera: glam::DVec3) -> Vec<([i32; 3], CrackSprite)> {
         if self.mining.is_none() && self.destroying.is_empty() {
             return Vec::new();
         }
@@ -27,11 +27,11 @@ impl Game<'_> {
         {
             add(m.pos, u32::from(stage));
         }
-        let now = self.world.game_time;
-        for (pos, stage, at) in self.destroying.values() {
-            if now.saturating_sub(*at) <= 400 {
-                add(*pos, u32::from(*stage));
-            }
+        // Every crack in the map is drawn: `ClientLevel.removeBlockBreakingProgress`'s
+        // every-20-ticks sweep is the only expiry, so a crack past 400 ticks
+        // stays drawn until the sweep drops it. No age filter here.
+        for (pos, stage, _at) in self.destroying.values() {
+            add(*pos, u32::from(*stage));
         }
         stages
             .into_iter()
@@ -280,7 +280,7 @@ impl Game<'_> {
                 self.pack
                     .item_renderer
                     .models
-                    .swap_animation_scale(&horizon_client::item_render::stack_view(stack))
+                    .swap_animation_scale(&horizon_client::item_render::stack_view_shared(stack))
             });
             let attack = attacks[i];
             let inverse_height =

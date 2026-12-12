@@ -7,7 +7,7 @@
 use super::{Component, Nested, Template};
 use crate::{
     Error, Result,
-    buf::{Codec, Reader},
+    buf::{Codec, Reader, Writer},
 };
 
 type Read = fn(&mut Reader) -> Result<()>;
@@ -392,6 +392,13 @@ fn equippable(r: &mut Reader) -> Result<()> {
 /// BlocksAttacks: blockDelaySeconds, disableCooldownScale, damageReductions (angle, type,
 /// base, factor), itemDamage (threshold, base, factor), bypassedBy, blockSound, disableSound.
 fn blocks_attacks(r: &mut Reader) -> Result<()> {
+    blocks_attacks_head(r)?;
+    optional(r, holder_set)?;
+    optional(r, sound)?;
+    optional(r, sound)
+}
+/// The BlocksAttacks fields before bypassedBy, the same in every layout.
+fn blocks_attacks_head(r: &mut Reader) -> Result<()> {
     f32(r)?;
     f32(r)?;
     list(r, |r| {
@@ -400,10 +407,40 @@ fn blocks_attacks(r: &mut Reader) -> Result<()> {
         f32(r)?;
         f32(r)
     })?;
-    (0..3).try_for_each(|_| f32(r))?;
-    optional(r, holder_set)?;
+    (0..3).try_for_each(|_| f32(r))
+}
+/// BlocksAttacks of 1.21.5 to 1.21.11, whose bypassedBy is a bare tag (TagKey.streamCodec).
+pub(super) fn blocks_attacks_tag(r: &mut Reader) -> Result<()> {
+    blocks_attacks_head(r)?;
+    optional(r, ident)?;
     optional(r, sound)?;
     optional(r, sound)
+}
+/// Converts one whole BlocksAttacks between the pinned layout and 1.21.5 to 1.21.11's, where bypassedBy
+/// is a bare tag: a named HolderSet (0, then the tag) becomes the tag when `up` is false, and the tag
+/// becomes the named HolderSet when `up` is true. A direct HolderSet has no tag form and is refused.
+pub(super) fn blocks_attacks_bypass(bytes: &[u8], up: bool) -> Result<Vec<u8>> {
+    let mut r = Reader::new(bytes);
+    blocks_attacks_head(&mut r)?;
+    let mut w = Writer::new();
+    w.bytes(&bytes[..r.position()]);
+    if !r.bool()? {
+        w.bool(false);
+    } else if up {
+        let tag = r.string(32767)?;
+        w.bool(true);
+        w.varint(0);
+        w.string(&tag);
+    } else {
+        if r.varint()? != 0 {
+            return Err(Error::new("a direct bypassedBy holder set has no tag form"));
+        }
+        let tag = r.string(32767)?;
+        w.bool(true);
+        w.string(&tag);
+    }
+    w.bytes(r.rest());
+    Ok(w.data)
 }
 /// KineticWeapon: contactCooldownTicks, delayTicks, the dismount, knockback and damage
 /// conditions (maxDurationTicks, minSpeed, minRelativeSpeed), forwardMovement,

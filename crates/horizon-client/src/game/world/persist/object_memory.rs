@@ -963,6 +963,15 @@ impl Game<'_> {
         } else {
             None
         };
+        // A projected or ended anger target replaces the loaded reference; a
+        // kept sentinel (`Who::Mob(0)`) or a targetless angry mob keeps it, so
+        // the saved `angry_at` still names the entity it was read naming.
+        if anger == 0
+            || (self.mob_at(object).extra.angry_at.is_some()
+                && self.mob_at(object).extra.angry_at != Some(horizon_client::mobs::Who::Mob(0)))
+        {
+            self.mob_at_mut(object).extra.angry_at_ref = None;
+        }
         // A mob gets its UUID when it is first saved (`uuid_for`): the anger
         // target still in the world gets it now, so `uuid_of` can name it.
         if let Some(horizon_client::mobs::Who::Mob(target)) = self.mob_at(object).extra.angry_at

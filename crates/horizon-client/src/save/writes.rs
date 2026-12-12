@@ -11,7 +11,6 @@ pub(super) struct Writer {
 }
 
 /// Writes still queued or running, with a condition to wait for none.
-#[derive(Default)]
 pub(super) struct Outstanding {
     count: Mutex<usize>,
     chunks: AtomicUsize,
@@ -19,6 +18,24 @@ pub(super) struct Outstanding {
     done: Condvar,
     /// What the folder's writes make stale: the portal blocks a search read from saved chunks.
     portals: saved_portals::SavedPortals,
+    /// Whether the drain of the writes queued so far already had its final
+    /// save-palette-stats line, so polling [`SaveDir::writes_finished`] at no
+    /// outstanding writes prints it once, not on every poll. Starts set:
+    /// nothing is queued, so there is no save to report yet.
+    final_reported: std::sync::atomic::AtomicBool,
+}
+
+impl Default for Outstanding {
+    fn default() -> Self {
+        Self {
+            count: Mutex::new(0),
+            chunks: AtomicUsize::new(0),
+            error: Mutex::new(None),
+            done: Condvar::new(),
+            portals: saved_portals::SavedPortals::default(),
+            final_reported: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
 }
 
 impl SaveDir {
@@ -43,50 +60,70 @@ impl SaveDir {
         wait: bool,
     ) -> Result<()> {
         if !records.is_empty() {
-            let mut batch = Vec::with_capacity(records.len());
-            {
-                let mut pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
-                for (key, record) in records {
-                    let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
-                    pending.insert((folder, key.0, key.1), (seq, record.clone()));
-                    batch.push((key, record, seq));
-                }
+            self.submit(self.register(folder, records)?)?;
+        }
+        if wait {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    pub(super) fn register(
+        &self,
+        folder: Folder,
+        records: Vec<((i32, i32), Record)>,
+    ) -> Result<WriteBatch> {
+        let mut batch = Vec::with_capacity(records.len());
+        {
+            let mut pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
+            for (key, record) in records {
+                let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
+                pending.insert((folder, key.0, key.1), (seq, record.clone()));
+                batch.push((key, record, seq));
             }
-            // After the pending writes: a search reads the new chunks from here on.
-            self.outstanding
-                .portals
-                .written(folder, batch.iter().map(|(key, _, _)| *key));
+        }
+        // After the pending writes: a search reads the new chunks from here on.
+        self.outstanding
+            .portals
+            .written(folder, batch.iter().map(|(key, _, _)| *key));
+        Ok((folder, batch))
+    }
+    pub(super) fn submit(&self, (folder, batch): WriteBatch) -> Result<()> {
+        // The increment and clearing the reported mark under the one lock, before
+        // the batch is sent (so the writer cannot drain it first): this drain
+        // still owes its final stats line, and no poll can mistake the gap
+        // between the two for an already-reported drain.
+        let mut count = self
+            .outstanding
+            .count
+            .lock()
+            .map_err(|_| "writer poisoned")?;
+        *count += 1;
+        self.outstanding
+            .final_reported
+            .store(false, Ordering::Relaxed);
+        drop(count);
+        let mut writer = self.writer.lock().map_err(|_| "writer poisoned")?;
+        let writer = writer.get_or_insert_with(|| self.start_writer());
+        let chunks = if folder == Folder::Region {
+            batch.len()
+        } else {
+            0
+        };
+        self.outstanding.chunks.fetch_add(chunks, Ordering::Release);
+        if writer.send.send((folder, batch)).is_err() {
+            self.outstanding.chunks.fetch_sub(chunks, Ordering::Release);
+            *self
+                .outstanding
+                .error
+                .lock()
+                .map_err(|_| "writer poisoned")? = Some("the region writer stopped".into());
             *self
                 .outstanding
                 .count
                 .lock()
-                .map_err(|_| "writer poisoned")? += 1;
-            let mut writer = self.writer.lock().map_err(|_| "writer poisoned")?;
-            let writer = writer.get_or_insert_with(|| self.start_writer());
-            let chunks = if folder == Folder::Region {
-                batch.len()
-            } else {
-                0
-            };
-            self.outstanding.chunks.fetch_add(chunks, Ordering::Release);
-            if writer.send.send((folder, batch)).is_err() {
-                self.outstanding.chunks.fetch_sub(chunks, Ordering::Release);
-                *self
-                    .outstanding
-                    .error
-                    .lock()
-                    .map_err(|_| "writer poisoned")? = Some("the region writer stopped".into());
-                *self
-                    .outstanding
-                    .count
-                    .lock()
-                    .map_err(|_| "writer poisoned")? -= 1;
-                self.outstanding.done.notify_all();
-                return Err("the region writer stopped".into());
-            }
-        }
-        if wait {
-            self.flush()?;
+                .map_err(|_| "writer poisoned")? -= 1;
+            self.outstanding.done.notify_all();
+            return Err("the region writer stopped".into());
         }
         Ok(())
     }
@@ -106,7 +143,19 @@ impl SaveDir {
             let mut buffer: std::collections::VecDeque<WriteBatch> =
                 std::collections::VecDeque::new();
             const MAX_BATCH_CHUNKS: usize = 64;
-            while let Some((kind, mut batch)) = buffer.pop_front().or_else(|| receive.recv().ok()) {
+            loop {
+                // A writer can sleep for the rest of a server's empty spell. Collect
+                // its heap when asked, after dropping the last batch and its locks.
+                horizon_threads::release_if_asked();
+                let (kind, mut batch) = if let Some(next) = buffer.pop_front() {
+                    next
+                } else {
+                    match receive.recv_timeout(horizon_threads::RELEASE_POLL) {
+                        Ok(next) => next,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                };
                 let mut batch_count = 1;
                 while batch.len() < MAX_BATCH_CHUNKS
                     && let Ok(next) = receive.try_recv()
@@ -125,23 +174,25 @@ impl SaveDir {
                     Folder::Poi => &poi_regions,
                 };
                 let folder = kind.name();
-                // IOWorker.pendingWrites: a chunk queued again since is
-                // written once, by its newest batch.
-                let newest = |k: &(i32, i32), seq: u64| {
-                    pending.lock().map_or(true, |p| {
-                        p.get(&(kind, k.0, k.1)).is_none_or(|p| p.0 <= seq)
-                    })
-                };
                 // Encoding can enter a mod, and a panic there must not end the thread: the batches
                 // behind this one, and every `flush`, would wait for it forever. The batch fails.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let resolved: Vec<_> = batch
-                        .iter()
-                        .filter(|(k, _, seq)| newest(k, *seq))
-                        .filter_map(|(k, r, _)| {
-                            Some((*k, resolve_poi(&root, cache, backend.as_deref(), *k, r)?))
-                        })
-                        .collect();
+                    let mut resolved = Vec::with_capacity(batch.len());
+                    for (key, record, seq) in &batch {
+                        // Producers can submit out of registration order. A missing entry
+                        // means a newer write already finished, including a deletion.
+                        let current = pending
+                            .lock()
+                            .map_err(|_| "pending writes poisoned")?
+                            .get(&(kind, key.0, key.1))
+                            .is_some_and(|p| p.0 == *seq);
+                        if current
+                            && let Some(record) =
+                                resolve_poi(&root, cache, backend.as_deref(), *key, record)
+                        {
+                            resolved.push((*key, record));
+                        }
+                    }
                     let records: Vec<_> = resolved.iter().map(|(k, r)| (*k, r)).collect();
                     write_region_records(&root, cache, folder, backend.as_deref(), &records)
                 }))
@@ -198,7 +249,26 @@ impl SaveDir {
                 .wait(count)
                 .map_err(|_| "writer poisoned")?;
         }
+        drop(count);
+        // The writes are on disk: their counters are final for this save.
+        self.report_final_stats();
         self.write_result()
+    }
+    /// Print the save-palette counters for the writes now on disk, and mark
+    /// the drain reported so a later [`Self::writes_finished`] poll at no
+    /// outstanding writes does not print them again. The mark is taken under
+    /// the count lock, as in [`Self::submit`], and only when no newer write
+    /// has been queued since the drain this flush waited for: that drain
+    /// still owes (and will get) its own final line.
+    fn report_final_stats(&self) {
+        if let Ok(count) = self.outstanding.count.lock()
+            && *count == 0
+        {
+            self.outstanding
+                .final_reported
+                .store(true, Ordering::Relaxed);
+        }
+        section_nbt::report_final(&self.section_palettes);
     }
     /// Wait until queued chunk writes drop below `limit` (or all writes finish).
     pub(super) fn wait_for_chunk_writes_below(&self, limit: usize) -> Result<()> {
@@ -221,7 +291,10 @@ impl SaveDir {
         self.outstanding.chunks.load(Ordering::Acquire)
     }
     /// Poll durability without holding up the event loop. Errors remain visible
-    /// to every waiter, including a later synchronous shutdown.
+    /// to every waiter, including a later synchronous shutdown. The first poll
+    /// to find no writes outstanding prints the final save-palette counters
+    /// (once per drain), as [`Self::flush`] does: a save awaited only by
+    /// polling, such as a control save, still ends with its counters complete.
     pub fn writes_finished(&self) -> Result<bool> {
         let count = self
             .outstanding
@@ -229,6 +302,14 @@ impl SaveDir {
             .lock()
             .map_err(|_| "writer poisoned")?;
         self.write_result()?;
+        if *count == 0
+            && !self
+                .outstanding
+                .final_reported
+                .swap(true, Ordering::Relaxed)
+        {
+            section_nbt::report_final(&self.section_palettes);
+        }
         Ok(*count == 0)
     }
     fn write_result(&self) -> Result<()> {

@@ -159,7 +159,12 @@ fn target(home: &Path, relative: &str, java: bool) -> Option<PathBuf> {
     }
     // The browser's list of what it installed is the launcher's, never a pack's: it names the
     // files Update and Remove delete.
-    if relative.eq_ignore_ascii_case(installed::MANIFEST) {
+    if relative.eq_ignore_ascii_case(installed::MANIFEST)
+        || path
+            .iter()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("mod-browser"))
+    {
         return None;
     }
     if java {

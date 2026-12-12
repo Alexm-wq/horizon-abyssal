@@ -69,6 +69,19 @@ impl Game<'_> {
             .entry(to)
             .or_default()
             .read_saved_over(saved);
+        // `read_saved_over` does not bind: a replacement made after its join
+        // (infection and cure) has no bound map yet, so attachment queries
+        // would omit the copied values until a mod stores one. Bind here as
+        // `construct_joining` does for constructor writes (`convert_to` binds
+        // again at its join, which the already-bound check skips).
+        if self
+            .entity_attachments
+            .get(&to)
+            .is_some_and(|map| map.has_index_entries())
+            && let Err(error) = self.bind_resident_entity_attachments(to)
+        {
+            log::warn!("copied attachment binding failed for entity {to}: {error:?}");
+        }
     }
 }
 
@@ -133,8 +146,8 @@ mod tests {
     }
 
     /// `Zombie.killedEntity` converts through `Mob.convertTo`, so the zombie
-    /// villager that rises keeps the villager's scoreboard team and the
-    /// villager's entry leaves it.
+    /// villager that rises keeps the villager's scoreboard team (and the
+    /// villager's entry leaves it), its tags and its codec attachments.
     #[test]
     #[ignore = "daily"]
     fn an_infected_villager_keeps_its_team() {
@@ -160,6 +173,11 @@ mod tests {
             game.score.board.add_team("test");
             let old = uuid_text(game.uuid_for(501));
             game.score.board.add_to_team(&old, "test");
+            game.set_entity_tags(
+                crate::game::commands::Target::Mob(501),
+                &["converted".to_string()],
+            );
+            MARK.set(game, Holder::Entity(501), 7).unwrap();
             game.zombie_killed(500, 501);
             let id = game
                 .mobs
@@ -170,11 +188,22 @@ mod tests {
             let new = uuid_text(game.uuid_for(id));
             assert_eq!(game.score.board.players_team(&new).unwrap().name, "test");
             assert!(game.score.board.players_team(&old).is_none());
+            assert_eq!(
+                game.tags_of(crate::game::commands::Target::Mob(id)),
+                vec!["converted".to_string()],
+                "the zombie villager keeps the villager's tags"
+            );
+            assert_eq!(
+                MARK.get_existing(game, Holder::Entity(id)),
+                Ok(Some(7)),
+                "the copied attachment is queryable on the zombie villager"
+            );
         });
     }
 
     /// `ZombieVillager.finishConversion` converts through `Mob.convertTo`,
-    /// so the cured villager keeps the zombie villager's scoreboard team.
+    /// so the cured villager keeps the zombie villager's scoreboard team, its
+    /// tags and its codec attachments.
     #[test]
     #[ignore = "daily"]
     fn a_cured_villager_keeps_its_team() {
@@ -201,6 +230,11 @@ mod tests {
             game.score.board.add_team("test");
             let old = uuid_text(game.uuid_for(502));
             game.score.board.add_to_team(&old, "test");
+            game.set_entity_tags(
+                crate::game::commands::Target::Mob(502),
+                &["converted".to_string()],
+            );
+            MARK.set(game, Holder::Entity(502), 9).unwrap();
             game.cure_zombie_villager(502);
             let id = game
                 .mobs
@@ -211,52 +245,20 @@ mod tests {
             let new = uuid_text(game.uuid_for(id));
             assert_eq!(game.score.board.players_team(&new).unwrap().name, "test");
             assert!(game.score.board.players_team(&old).is_none());
-        });
-    }
-
-    /// `ConversionType.SPLIT_ON_DEATH`: every child of a teamed cube joins
-    /// its team, and the dead cube itself leaves it.
-    #[test]
-    #[ignore = "daily"]
-    fn a_split_cubes_children_keep_the_parent_team() {
-        use horizon_client::{mobs::Species, save::uuid_text};
-
-        with_game(|game| {
-            let kind = game
-                .res
-                .mob_types()
-                .get("minecraft:slime")
-                .unwrap()
-                .clone();
-            let mut parent = Mob::new(503, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-            horizon_client::mobs::cube::set_size(&mut parent, 4);
-            game.mobs.push(parent.clone());
-            game.next_entity = 503;
-            game.load_scoreboard();
-            game.score.board.add_team("test");
-            let old = uuid_text(game.uuid_for(503));
-            game.score.board.add_to_team(&old, "test");
-            game.split_dead_cube(parent);
-            let children: Vec<u32> = game
-                .mobs
-                .iter()
-                .filter(|m| m.id != 503 && m.species() == Species::Slime && !m.removed)
-                .map(|m| m.id)
-                .collect();
-            assert!(
-                children.len() >= 2,
-                "a size 4 slime splits into at least two, got {}",
-                children.len()
+            assert_eq!(
+                game.tags_of(crate::game::commands::Target::Mob(id)),
+                vec!["converted".to_string()],
+                "the cured villager keeps the zombie villager's tags"
             );
-            for id in children {
-                let name = uuid_text(game.uuid_for(id));
-                assert_eq!(
-                    game.score.board.players_team(&name).unwrap().name,
-                    "test",
-                    "child {id} keeps the parent team"
-                );
-            }
-            assert!(game.score.board.players_team(&old).is_none());
+            assert_eq!(
+                MARK.get_existing(game, Holder::Entity(id)),
+                Ok(Some(9)),
+                "the copied attachment is queryable on the cured villager"
+            );
         });
     }
+
+    // The cube split's team transfer (`ConversionType.SPLIT_ON_DEATH`) is
+    // covered on main by `split_cube_children_inherit_the_parents_team`
+    // (game::creatures::tests, #22059), which this PR's merge keeps.
 }

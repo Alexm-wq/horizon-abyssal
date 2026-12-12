@@ -8,15 +8,17 @@ use horizon_world::{
     living_fluid::{LivingFluidWorld, TravelFluidTag},
 };
 impl MotionWorld<'_, '_, '_> {
-    pub(super) fn environment_hurt(&mut self, source: &str, damage: f32) -> Result<()> {
+    /// Returns whether the hit landed: `Entity.lavaHurt` only broadcasts its
+    /// burn sound after a successful `hurtServer`.
+    pub(super) fn environment_hurt(&mut self, source: &str, damage: f32) -> Result<bool> {
         if self.player.invulnerable || self.player.spectator {
-            return Ok(());
+            return Ok(false);
         }
         // Frost walker's `damage_immunity`: #burn_from_stepping (magma, campfire).
         if self.player.burn_from_stepping_immune
             && matches!(source, "minecraft:hot_floor" | "minecraft:campfire")
         {
-            return Ok(());
+            return Ok(false);
         }
         let id = self
             .health
@@ -24,7 +26,7 @@ impl MotionWorld<'_, '_, '_> {
             .id(source)
             .ok_or("missing environment damage type")?;
         let rules = self.scene.health_rules;
-        self.player.hurt(
+        let hurt = self.player.hurt(
             &mut crate::health::DamageLevel::of(
                 self.scene,
                 self.assets.registry,
@@ -37,7 +39,7 @@ impl MotionWorld<'_, '_, '_> {
             id,
             damage,
         )?;
-        Ok(())
+        Ok(hurt)
     }
     pub(super) fn tick_remaining_fire(&mut self) -> Result<()> {
         if self.player.spectator {
@@ -59,6 +61,25 @@ impl MotionWorld<'_, '_, '_> {
     }
     /// `LivingEntity.baseTick`'s air supply and drowning, then lava.
     pub fn tick_environment_damage(&mut self) -> Result<()> {
+        // `baseTick` runs the air behind `level() instanceof ServerLevel`: a client's copy of
+        // the player keeps the synced air (`DATA_AIR_SUPPLY`), and the server sends the
+        // drowning damage and bubbles (`EntityEvent.DROWN_PARTICLES`).
+        if !self.player.client_side {
+            self.tick_air()?;
+        }
+        if self.player.is_in_lava() {
+            self.player.ignite_for_ticks(300)?;
+            if self.environment_hurt("minecraft:lava", 4.0)? {
+                // Entity.lavaHurt: GENERIC_BURN at 0.4 and
+                // 2.0 + random.nextFloat() * 0.4, the entity's own random.
+                let pitch = 2.0 + self.player.random.next_float() * 0.4;
+                self.player.events.push(MotionEvent::LavaBurn { pitch });
+            }
+        }
+        Ok(())
+    }
+    /// `LivingEntity.baseTick`'s air supply and drowning, on the server's copy of the player.
+    fn tick_air(&mut self) -> Result<()> {
         let eye = BlockPos::containing(self.player.position.add_vector(Vec3::new(
             0.0,
             f64::from(self.player.dimensions.eye_height),
@@ -105,19 +126,15 @@ impl MotionWorld<'_, '_, '_> {
                 refill: if held { 0 } else { 4 },
             }
         };
-        // LivingBreatheEvent, on the server's copy of the player only.
-        let breath = if self.player.client_side {
-            vanilla
-        } else {
-            breathe(
-                self.loop_context,
-                self.player.entity_id as u32,
-                "minecraft:player",
-                self.player.air,
-                300,
-                vanilla,
-            )
-        };
+        // LivingBreatheEvent.
+        let breath = breathe(
+            self.loop_context,
+            self.player.entity_id as u32,
+            "minecraft:player",
+            self.player.air,
+            300,
+            vanilla,
+        );
         // LivingDrownEvent, likewise. A player's getMaxAirSupply is Entity's 300.
         if let Some(drowning) = drown(
             self.loop_context,
@@ -126,7 +143,7 @@ impl MotionWorld<'_, '_, '_> {
             &mut self.player.air,
             300,
             breath,
-            !self.player.client_side,
+            true,
         ) {
             self.player
                 .events
@@ -137,10 +154,6 @@ impl MotionWorld<'_, '_, '_> {
                 ));
                 self.environment_hurt("minecraft:drown", damage)?;
             }
-        }
-        if self.player.is_in_lava() {
-            self.player.ignite_for_ticks(300)?;
-            self.environment_hurt("minecraft:lava", 4.0)?;
         }
         Ok(())
     }

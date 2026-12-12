@@ -317,3 +317,93 @@ fn a_level_zero_splitscreen_seat_hears_no_admin_line() {
         "the command's own source never hears its admin line"
     );
 }
+
+/// The `translate` key of every system-chat line a guest was sent.
+fn system_translates(rx: &mpsc::Receiver<Out>) -> Vec<String> {
+    let mut keys = Vec::new();
+    for out in rx.try_iter() {
+        let bodies = match out {
+            Out::Packet(body) => vec![body],
+            Out::Packets(bodies) => bodies,
+            Out::Disconnect(_) => panic!("unexpected disconnect"),
+        };
+        for body in bodies {
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let C::SystemChat(packet) = C::decode(id, reader.rest()).unwrap()
+                && let Some(key) = packet.content.get("translate").and_then(string)
+            {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
+/// Vanilla's `list` needs no permission, but Horizon's guest-commands flag promises that
+/// with guest command access off an integrated-LAN guest is told nothing: no names, no
+/// UUIDs, just the unknown-command answer the other gated commands get.
+#[test]
+#[ignore = "daily"]
+fn a_guest_without_command_access_cannot_list_players() {
+    let mut game = crate::game::native_machines::tests::server_game();
+    host(&mut game, true, 2, &[]);
+    let mut host = game.lan.take().unwrap();
+    let (guest, guest_rx) = guest(BYSTANDER, "GuestA", 0, [8.5, 200.0, 8.5]);
+    host.hub.guests.push(guest);
+    game.lan = Some(host);
+
+    // With guest command access on, `list uuids` answers as vanilla does.
+    game.guest_command(BYSTANDER, "list uuids", None);
+    assert_eq!(
+        system_translates(&guest_rx),
+        ["commands.list.players".to_owned()],
+        "command access on: the guest lists the players"
+    );
+
+    // IntegratedServer.setGuestCommandAccess(false) at publish: the toggle and
+    // the effective access both drop (`apply_publish` keeps them in step).
+    let host = game.lan.as_mut().unwrap();
+    host.settings.guest_commands = false;
+    host.hub.config.guest_commands = false;
+    game.guest_command(BYSTANDER, "list uuids", None);
+    assert_eq!(
+        system_translates(&guest_rx),
+        ["command.unknown.command".to_owned()],
+        "command access off: the guest is denied, not handed the roster"
+    );
+    assert!(
+        game.lan.as_ref().unwrap().commands.is_empty(),
+        "the denied list is not queued either"
+    );
+
+    // Brigadier skips runs of any whitespace: the spaced and tabbed spellings
+    // reach the dispatcher as `list`, so the gate must refuse them too.
+    for spaced in ["list  uuids", "list\tuuids", "  list   uuids"] {
+        game.guest_command(BYSTANDER, spaced, None);
+        assert_eq!(
+            system_translates(&guest_rx),
+            ["command.unknown.command".to_owned()],
+            "{spaced:?} with command access off is denied"
+        );
+    }
+    assert!(
+        game.lan.as_ref().unwrap().commands.is_empty(),
+        "no spaced spelling queues the command either"
+    );
+
+    // A level-zero operator (an ops entry at level 0) keeps vanilla's `list`
+    // even with guest command access off; an ordinary guest does not.
+    game.lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .ops
+        .insert(100 + u128::from(BYSTANDER), 0);
+    game.guest_command(BYSTANDER, "list uuids", None);
+    assert_eq!(
+        system_translates(&guest_rx),
+        ["commands.list.players".to_owned()],
+        "a level-zero operator lists the players"
+    );
+}

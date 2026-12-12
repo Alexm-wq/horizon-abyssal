@@ -103,6 +103,13 @@ impl Game<'_> {
             (identity, g.bed, g.dead || g.health <= 0.0, g.uuid)
         });
         if let Some(head) = bed {
+            // A sleeper restored from its save (`playerdata::apply`) never
+            // passed through `lie_in_bed`, so register its bed here, before
+            // any wake below: `free_left_beds` then frees it (and breaks a
+            // straw bed) however the restored sleeper gets up. A sleeper
+            // who lay down in play is already registered, and `occupy_bed`
+            // leaves an already-occupied bed alone.
+            self.occupy_bed(head);
             let block = self.world.block(head[0], head[1], head[2]);
             let bed_exists = self.res.facts().get(block).name.ends_with("_bed");
             let modded = !mod_api::__private::mods().is_empty();

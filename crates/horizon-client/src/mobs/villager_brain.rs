@@ -785,17 +785,33 @@ fn sense_golem(m: &mut Mob, w: &MobWorld) {
 }
 
 /// `UseBonemeal.tick` after `BoneMealItem.growCrop` grew the crop the
-/// villager worked on: the next crop is picked on the next tick, and the next
-/// work cycle is 40 ticks away.
-pub fn bonemeal_grown(m: &mut Mob, now: i64) {
-    for entry in &mut brain_mut(m).list {
-        if let B::UseBonemeal {
-            next_work, repick, ..
-        } = &mut entry.b
-        {
-            *repick = true;
-            *next_work = now + 40;
+/// villager worked on: in the same tick the next crop (`crop`, picked by the
+/// caller with [`pick_bonemeal_crop_at`] as it stands after the growth)
+/// becomes the target, and the next work cycle is 40 ticks away.
+pub fn bonemeal_grown(m: &mut Mob, now: i64, crop: Option<[i32; 3]>) {
+    // `UseBonemeal` runs inside its activity's `RunOne` gate, so the update
+    // walks into gate kids as the tick does.
+    fn apply(b: &mut B, now: i64, crop: Option<[i32; 3]>) -> bool {
+        match b {
+            B::UseBonemeal {
+                next_work,
+                crop: current,
+                ..
+            } => {
+                *current = crop;
+                *next_work = now + 40;
+                true
+            }
+            B::Gate(g) => g.kids.iter_mut().any(|k| apply(&mut k.0, now, crop)),
+            _ => false,
         }
+    }
+    let applied = brain_mut(m)
+        .list
+        .iter_mut()
+        .any(|entry| apply(&mut entry.b, now, crop));
+    if applied {
+        bonemeal_target(m, crop);
     }
 }
 
@@ -866,15 +882,17 @@ fn chunk_pois(
     (qx, qz): (i32, i32),
     y0: i32,
     y1: i32,
+    lists: &mut Vec<(i32, std::sync::Arc<[(u16, Poi)]>)>,
     mut visit: impl FnMut(Poi, [i32; 3]),
 ) {
     let Some(chunk) = w.world.chunks.get(&(qx, qz)) else {
         return;
     };
     let kind = |state: u32| poi_of_state(w, horizon_world::registry::BlockStateId(state));
-    let (min, mut lists) = (w.world.bottom_y(), Vec::new());
-    w.world.pois.column(chunk, min, (y0, y1), kind, &mut lists);
-    for (base, pois) in &lists {
+    let min = w.world.bottom_y();
+    lists.clear();
+    w.world.pois.column(chunk, min, (y0, y1), kind, lists);
+    for (base, pois) in lists.iter() {
         for &(i, poi) in pois.iter() {
             let i = i32::from(i);
             let y = base + (i >> 8);
@@ -896,6 +914,7 @@ fn pois_in_range(
 ) -> Vec<(Poi, [i32; 3])> {
     let c = block_of(m.position);
     let mut found = Vec::new();
+    let mut lists = Vec::new();
     // Every candidate asks how taken it is: count the others' once.
     let mut taken = None;
     let r2 = i64::from(radius) * i64::from(radius);
@@ -905,7 +924,7 @@ fn pois_in_range(
     let y1 = (c[1] + radius).min(w.world.top_y() - 1);
     for qz in cz - chunks..=cz + chunks {
         for qx in cx - chunks..=cx + chunks {
-            chunk_pois(w, (qx, qz), y0, y1, |poi, p| {
+            chunk_pois(w, (qx, qz), y0, y1, &mut lists, |poi, p| {
                 if (p[0] - c[0]).abs() > radius
                     || (p[2] - c[2]).abs() > radius
                     || dist_sqr(p, c) > r2
@@ -934,6 +953,7 @@ pub(super) fn occupied_pois_in_range(
     radius: i32,
 ) -> Vec<[i32; 3]> {
     let mut found = Vec::new();
+    let mut lists = Vec::new();
     let r2 = i64::from(radius) * i64::from(radius);
     let (cx, cz) = (center[0] >> 4, center[2] >> 4);
     let chunks = radius.div_euclid(16) + 1;
@@ -941,7 +961,7 @@ pub(super) fn occupied_pois_in_range(
     let y1 = (center[1] + radius).min(w.world.top_y() - 1);
     for qz in cz - chunks..=cz + chunks {
         for qx in cx - chunks..=cx + chunks {
-            chunk_pois(w, (qx, qz), y0, y1, |_, p| {
+            chunk_pois(w, (qx, qz), y0, y1, &mut lists, |_, p| {
                 if (p[0] - center[0]).abs() <= radius
                     && (p[2] - center[2]).abs() <= radius
                     && dist_sqr(p, center) <= r2
@@ -1239,9 +1259,6 @@ enum B {
         last_session: i64,
         worked: i32,
         crop: Option<[i32; 3]>,
-        /// The next crop is picked on the next tick, when the level shows the
-        /// age the meal gave (vanilla grows the crop at once).
-        repick: bool,
     },
     WalkToBlockMemory {
         running: bool,
@@ -1692,7 +1709,6 @@ impl B {
                 last_session,
                 worked,
                 crop,
-                repick,
             } => {
                 let mm = mem(m);
                 if mm.look_target.present() || mm.walk_target.present() {
@@ -1716,7 +1732,6 @@ impl B {
                 m.extra.set_main_hand(Some("minecraft:bone_meal".into()));
                 *next_work = cx.now;
                 *worked = 0;
-                *repick = false;
                 true
             }
             // -- OneShots.
@@ -1728,23 +1743,25 @@ impl B {
                 if !mem(m).path.present() {
                     return false;
                 }
-                let Some(path) = m.ai.nav.path.clone() else {
-                    return false;
-                };
-                if path.next == 0 || path.is_done() {
-                    return false;
-                }
-                let next = path.next_node();
-                if *last_node == Some(next) {
-                    *cooldown = 20;
-                } else {
-                    *cooldown -= 1;
-                    if *cooldown > 0 {
+                let (from, next) = {
+                    let Some(path) = m.ai.nav.path.as_ref() else {
+                        return false;
+                    };
+                    if path.next == 0 || path.is_done() {
                         return false;
                     }
-                }
-                *last_node = Some(next);
-                let from = path.nodes[path.next - 1];
+                    let next = path.next_node();
+                    if *last_node == Some(next) {
+                        *cooldown = 20;
+                    } else {
+                        *cooldown -= 1;
+                        if *cooldown > 0 {
+                            return false;
+                        }
+                    }
+                    *last_node = Some(next);
+                    (path.nodes[path.next - 1], next)
+                };
                 interact_with_doors(m, cx, from, next);
                 *running = true;
                 true
@@ -2694,12 +2711,13 @@ impl B {
                     return;
                 }
                 // tick
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                let has_nav_path = m.ai.nav.path.is_some();
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
+                if has_nav_path
                     && let Some(last) = *last_target
                     && let Some(walk) = mem(m).walk_target.value()
                     && let Some(now_target) = walk.target.block(cx.w)
@@ -3022,14 +3040,8 @@ impl B {
                 next_work,
                 worked,
                 crop,
-                repick,
                 ..
             } => {
-                if *repick {
-                    *repick = false;
-                    *crop = pick_bonemeal_crop(m, cx);
-                    bonemeal_target(m, *crop);
-                }
                 // canStillUse: fewer than 80 work cycles and a crop to work on.
                 if now > t.end || *worked >= 80 || crop.is_none() {
                     self.do_stop(m, cx);
@@ -3450,16 +3462,27 @@ fn bonemeal_valid(w: &MobWorld, p: [i32; 3]) -> bool {
 /// `UseBonemeal.pickNextTarget`: one of the valid blocks around the villager,
 /// each equally likely (reservoir sampling with the level random).
 fn pick_bonemeal_crop(m: &Mob, cx: &mut Bx) -> Option<[i32; 3]> {
-    let c = block_of(m.position);
+    pick_bonemeal_crop_at(block_of(m.position), cx.level.random(), |p| {
+        bonemeal_valid(cx.w, p)
+    })
+}
+/// `UseBonemeal.pickNextTarget` over `center`'s 3x3x3 with a level random
+/// and a validity test of the caller's own: the grow tick's repick, which
+/// the game runs as `BoneMealItem.growCrop` ran it, before any later draw.
+pub fn pick_bonemeal_crop_at(
+    center: [i32; 3],
+    random: &mut LevelRandom,
+    mut valid: impl FnMut([i32; 3]) -> bool,
+) -> Option<[i32; 3]> {
     let mut result = None;
     let mut count = 0;
     for x in -1..=1 {
         for y in -1..=1 {
             for z in -1..=1 {
-                let p = [c[0] + x, c[1] + y, c[2] + z];
-                if bonemeal_valid(cx.w, p) {
+                let p = [center[0] + x, center[1] + y, center[2] + z];
+                if valid(p) {
                     count += 1;
-                    if cx.level.random().next_int_bound(count).unwrap_or(1) == 0 {
+                    if random.next_int_bound(count).unwrap_or(1) == 0 {
                         result = Some(p);
                     }
                 }
@@ -3513,11 +3536,12 @@ fn homes_in_range(m: &Mob, w: &MobWorld, radius: i32) -> Vec<[i32; 3]> {
     let c = block_of(m.position);
     let r2 = i64::from(radius) * i64::from(radius);
     let mut out = Vec::new();
+    let mut lists = Vec::new();
     let y0 = (c[1] - radius).max(w.world.bottom_y());
     let y1 = (c[1] + radius).min(w.world.top_y() - 1);
     for qz in (c[2] - radius) >> 4..=(c[2] + radius) >> 4 {
         for qx in (c[0] - radius) >> 4..=(c[0] + radius) >> 4 {
-            chunk_pois(w, (qx, qz), y0, y1, |poi, p| {
+            chunk_pois(w, (qx, qz), y0, y1, &mut lists, |poi, p| {
                 if poi == Poi::Vanilla(PoiType::Home) && dist_sqr(p, c) <= r2 {
                     out.push(p);
                 }
@@ -3986,7 +4010,6 @@ fn packages(baby: bool, seed: i64, farmer: bool) -> Vec<Entry> {
                             last_session: 0,
                             worked: 0,
                             crop: None,
-                            repick: false,
                         },
                         if farmer { 4 } else { 7 },
                     ),

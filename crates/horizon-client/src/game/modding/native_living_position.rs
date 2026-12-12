@@ -157,6 +157,7 @@ impl Game<'_> {
                         &w,
                         at,
                         avoid,
+                        true,
                         &mut events,
                     );
                     teleported = moved.then_some((from, m.position));

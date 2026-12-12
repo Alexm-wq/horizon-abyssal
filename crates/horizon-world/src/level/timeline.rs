@@ -109,7 +109,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             return;
         };
         self.set_block_and_update(pos, next);
-        self.game_event(pos, "minecraft:block_change");
+        self.game_event_state(pos, "minecraft:block_change", state);
         self.eyeblossom_particle(pos, !open);
         let min = pos.offset(-3, -2, -3);
         let max = pos.offset(3, 2, 3);
@@ -183,12 +183,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let pitch = 0.9 + self.random().next_float() * 0.2;
         if hatch < 2 {
             self.play(pos, "minecraft:entity.turtle.egg_crack", 0.7, pitch);
-            self.set_block(pos, b.table.set_int(state, b.props.hatch, hatch + 1), 2);
-            self.game_event(pos, "minecraft:block_change");
+            let next = b.table.set_int(state, b.props.hatch, hatch + 1);
+            self.set_block(pos, next, 2);
+            self.game_event_state(pos, "minecraft:block_change", state);
         } else {
             self.play(pos, "minecraft:entity.turtle.egg_hatch", 0.7, pitch);
             self.remove_block(pos, false);
-            self.game_event(pos, "minecraft:block_destroy");
+            self.game_event_state(pos, "minecraft:block_destroy", state);
             for _ in 0..b.table.int(state, b.props.eggs) {
                 self.level_event(2001, pos, state.0 as i32);
             }
@@ -229,8 +230,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if b.table.bool(state, b.props.waterlogged) {
             if hydration < 3 {
                 self.play(pos, "minecraft:block.dried_ghast.transition", 1.0, 1.0);
-                self.set_block(pos, b.table.set_int(state, key, hydration + 1), 2);
-                self.game_event(pos, "minecraft:block_change");
+                let next = b.table.set_int(state, key, hydration + 1);
+                self.set_block(pos, next, 2);
+                self.game_event_state(pos, "minecraft:block_change", state);
             } else {
                 self.remove_block(pos, false);
                 // The happy ghastling is an entity the caller spawns.
@@ -241,8 +243,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 });
             }
         } else if hydration > 0 {
-            self.set_block(pos, b.table.set_int(state, key, hydration - 1), 2);
-            self.game_event(pos, "minecraft:block_change");
+            let next = b.table.set_int(state, key, hydration - 1);
+            self.set_block(pos, next, 2);
+            self.game_event_state(pos, "minecraft:block_change", state);
         }
     }
     /// `DriedGhastBlock.randomTick`: keep a 5000-tick hydration tick scheduled.

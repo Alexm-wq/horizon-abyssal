@@ -113,6 +113,8 @@ struct Draw<'a> {
     /// More pipeline constants, for the material wrappers' own.
     constants: Vec<(&'static str, f64)>,
     pipelines: RefCell<HashMap<PipelineKey, wgpu::RenderPipeline>>,
+    /// Group 1, for `counting_material`'s counter.
+    counter: Option<wgpu::BindGroup>,
 }
 /// Everything that changes a pipeline built by `Draw::render`: the entry point,
 /// the override constants, and the draw's own flags. The
@@ -145,12 +147,40 @@ impl<'a> Draw<'a> {
                 + include_str!("../oit.wgsl")
                 + include_str!("../oit_world.wgsl")
                 + TERRAIN_VERTEX
+                + r#"
+@vertex fn test_oit_alpha(@builtin(vertex_index) i: u32) -> OitAlphaWire {
+    let p = vec2(f32((i << 1u) & 2u), f32(i & 2u));
+    let alpha = select(1.0, 0.5, globals.misc.z > 0.5);
+    return OitAlphaWire(vec4(p * 2.0 - 1.0, 0.5, 1.0), vec4(0.5, 0.5, alpha, globals.misc.y), 0u);
+}
+"#
         } else {
             super::super::entity_shader()
                 + include_str!("../oit.wgsl")
                 + include_str!("../oit_features.wgsl")
                 + include_str!("../oit_clouds.wgsl")
                 + ENTITY_VERTEX
+                + r#"
+@vertex fn test_oit_cloud_bounds(@builtin(vertex_index) i: u32) -> OitCloudBoundsOut {
+    let p = vec2(f32((i << 1u) & 2u), f32(i & 2u));
+    let tex = textureSampleLevel(atlas, atlas_sampler, vec2(0.5), 0.0);
+    return OitCloudBoundsOut(vec4(p * 2.0 - 1.0, 0.5, 1.0), tex.a);
+}
+@vertex fn test_oit_cloud_trans(@builtin(vertex_index) i: u32) -> OitCloudTransOut {
+    let p = vec2(f32((i << 1u) & 2u), f32(i & 2u));
+    let tex = textureSampleLevel(atlas, atlas_sampler, vec2(0.5), 0.0);
+    return OitCloudTransOut(vec4(p * 2.0 - 1.0, 0.5, 1.0), tex.a, globals.misc.x);
+}
+@vertex fn test_oit_cloud_acc(@builtin(vertex_index) i: u32) -> OitCloudAccOut {
+    let p = vec2(f32((i << 1u) & 2u), f32(i & 2u));
+    let tex = textureSampleLevel(atlas, atlas_sampler, vec2(0.5), 0.0);
+    return OitCloudAccOut(
+        vec4(p * 2.0 - 1.0, 0.5, 1.0),
+        vec4(0.8, 0.9, 0.7, 1.0) * tex,
+        globals.misc.x,
+    );
+}
+"#
         }
         .replace(
             "o.clip = vec4(p * 2.0 - 1.0, 0.0, 1.0)",
@@ -294,6 +324,19 @@ impl<'a> Draw<'a> {
                 stage_targets([Stage::DepthBounds, Stage::Transmittance, Stage::Accumulate][stage])
             };
             let shader = if stage == 3 { &screen_shader } else { &shader };
+            let vertex_entry = if stage == 3 {
+                "test_vertex"
+            } else if self.terrain && stage < 2 {
+                "test_oit_alpha"
+            } else if !self.terrain && kind == "cloud" {
+                [
+                    "test_oit_cloud_bounds",
+                    "test_oit_cloud_trans",
+                    "test_oit_cloud_acc",
+                ][stage]
+            } else {
+                "test_vertex"
+            };
             let pipeline = self
                 .device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -301,7 +344,7 @@ impl<'a> Draw<'a> {
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: shader,
-                        entry_point: Some("test_vertex"),
+                        entry_point: Some(vertex_entry),
                         compilation_options: wgpu::PipelineCompilationOptions {
                             constants: &constants,
                             ..Default::default()
@@ -548,11 +591,57 @@ impl<'a> Draw<'a> {
             material_frame: None,
             constants: Vec::new(),
             pipelines: RefCell::default(),
+            counter: None,
         }
     }
 
     fn material(&mut self) {
         self.pack_stage(super::super::native_material::coverage_test_shader(false));
+    }
+    /// `material`, with the pack's `material` adding 1 to `counter` (group 1) each time it runs.
+    fn counting_material(&mut self, counter: &wgpu::Buffer) {
+        let source = super::super::native_material::coverage_test_shader(false);
+        let call = "return Surface(vec4<f32>(1.4, 0.3, 0.1, test_alpha));";
+        assert!(
+            source.contains(call),
+            "the coverage shader's material changed"
+        );
+        let source = source.replace(
+            call,
+            &format!("atomicAdd(&test_material_calls, 1u);\n    {call}"),
+        ) + "@group(1) @binding(0) var<storage, read_write> test_material_calls: atomic<u32>;\n";
+        self.pack_stage(source);
+        let counted = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let frame = &self.material_frame.as_ref().unwrap().layout;
+        self.layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&self.bindings), Some(&counted), None, Some(frame)],
+                ..Default::default()
+            });
+        self.counter = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &counted,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: counter.as_entire_binding(),
+            }],
+        }));
     }
     /// The entity stage's wrapper around a pack's `entity` that returns alpha `test_alpha`,
     /// lighting a quad as an entity with the vertex alpha `test_layer_alpha` (the layer's
@@ -737,6 +826,9 @@ impl<'a> Draw<'a> {
             pass.set_bind_group(0, &self.group, &[]);
             if let Some(frame) = &self.material_frame {
                 pass.set_bind_group(3, &frame.group, &[]);
+            }
+            if let Some(counter) = &self.counter {
+                pass.set_bind_group(1, counter, &[]);
             }
             pass.set_pipeline(&pipeline);
             pass.draw(0..3, 0..1);
@@ -1023,6 +1115,59 @@ fn float_material_wrappers_keep_rgb_and_coverage_including_displacement() {
         );
     }
     eprintln!("material GPU ran the solid, displaced and translucent wrappers");
+}
+
+/// Under `coverage = "engine"` a translucent texel the texture leaves clear is cut before the
+/// pack's `material` runs, not after (counted by the test's material). Under `"pack"`, or for
+/// a texel the texture covers, `material` runs.
+#[test]
+fn engine_coverage_cuts_before_the_translucent_material_runs() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((device, queue)) = material_gpu() else {
+        return;
+    };
+    let globals = super::super::Globals {
+        filtering: [0.0, 1.0, 0.0, 0.0],
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let counter = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    // (coverage = "pack", the texel's alpha, the times `material` runs)
+    for (pack, texel, runs) in [(false, 0, 0), (true, 0, 1), (false, 255, 1)] {
+        let mut draw = Draw::new(&device, &queue, true, &globals, texel);
+        draw.counting_material(&counter);
+        draw.constants = vec![
+            ("horizon_material_coverage_pack", f64::from(u8::from(pack))),
+            ("test_alpha", 1.0),
+        ];
+        queue.write_buffer(&counter, 0, &[0; 4]);
+        draw.render(true, "horizon_material_fs_translucent", 0, 0, [0.0; 4]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&counter, 0, &read, 0, 4);
+        queue.submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let calls = u32::from_le_bytes(
+            read.slice(..).get_mapped_range().unwrap()[..4]
+                .try_into()
+                .unwrap(),
+        );
+        read.unmap();
+        assert_eq!(calls, runs, "pack {pack}, texel alpha {texel}");
+    }
 }
 
 #[test]

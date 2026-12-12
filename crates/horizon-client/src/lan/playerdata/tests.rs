@@ -592,6 +592,88 @@ fn a_save_cut_off_between_its_renames_loads_the_dat_old() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `PlayerDataStorage.load`: a guest file that does not read is copied to
+/// `<uuid>_corrupted_<time>.dat` at load, before the `.dat_old` fallback —
+/// with or without one — so the save that follows cannot bury it.
+#[test]
+fn a_corrupted_guest_file_is_copied_aside_at_load() {
+    let backups = |dir: &Path, uuid: u128| {
+        let stem = format!("{}_corrupted_", uuid_string(uuid));
+        let mut found: Vec<PathBuf> = std::fs::read_dir(path(dir, uuid).parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem))
+            .collect();
+        found.sort();
+        found
+    };
+    // With a readable `.dat_old`: the guest loads it, and the broken `.dat`
+    // survives beside it byte for byte.
+    let dir = world("corrupted-guest");
+    save(&holding(41, "minecraft:diamond", 5), &dir);
+    let file = path(&dir, 41);
+    std::fs::copy(&file, file.with_extension("dat_old")).unwrap();
+    std::fs::write(&file, b"cut short").unwrap();
+    let mut g = guest();
+    g.uuid = 41;
+    assert!(load(&mut g, &dir, &Default::default()));
+    assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
+    let kept = backups(&dir, 41);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(std::fs::read(&kept[0]).unwrap(), b"cut short");
+    // Saving over the broken file leaves the copy alone.
+    assert!(save(&g, &dir));
+    assert_eq!(backups(&dir, 41).len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+    // With no `.dat_old`: nobody loads, and the copy is still made.
+    let dir = world("corrupted-guest-only");
+    save(&holding(42, "minecraft:diamond", 5), &dir);
+    let file = path(&dir, 42);
+    std::fs::write(&file, b"cut short").unwrap();
+    let mut g = guest();
+    g.uuid = 42;
+    assert!(!load(&mut g, &dir, &Default::default()));
+    assert_eq!(backups(&dir, 42).len(), 1);
+    // A guest with no file at all gets no copy: there is nothing to keep.
+    let mut g = guest();
+    g.uuid = 43;
+    assert!(!load(&mut g, &dir, &Default::default()));
+    assert!(backups(&dir, 43).is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `PlayerDataStorage.backup` copies without `REPLACE_EXISTING`: a file
+/// already standing at the `_corrupted_<time>` destination (the stamp has
+/// one-second resolution) is left alone, not truncated by the backup.
+#[test]
+fn a_planted_corrupted_backup_destination_is_not_clobbered() {
+    let dir = world("corrupted-guest-planted");
+    save(&holding(44, "minecraft:diamond", 5), &dir);
+    let file = path(&dir, 44);
+    std::fs::write(&file, b"cut short").unwrap();
+    let players = file.parent().unwrap();
+    let base = chrono::Local::now();
+    let mut planted = Vec::new();
+    for ahead in 0..=5 {
+        let stamp = (base + chrono::Duration::seconds(ahead)).format("%Y-%m-%d_%H-%M-%S");
+        let destination = players.join(format!("{}_corrupted_{stamp}.dat", uuid_string(44)));
+        std::fs::write(&destination, b"planted").unwrap();
+        planted.push(destination);
+    }
+    let mut g = guest();
+    g.uuid = 44;
+    assert!(!load(&mut g, &dir, &Default::default()));
+    for destination in &planted {
+        assert_eq!(
+            std::fs::read(destination).unwrap(),
+            b"planted",
+            "{destination:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The owner's save writes their file once: its `.dat_old` is the file from before the save,
 /// not a copy the same save wrote a moment before.
 #[test]
@@ -852,6 +934,50 @@ fn a_saved_glide_comes_back() {
     let (tag, back) = round_trip(&guest());
     assert_eq!(tag.get("FallFlying"), Some(&Tag::Byte(0)));
     assert!(!back.fall_flying);
+}
+
+/// `LivingEntity.addAdditionalSaveData` writes `sleeping_pos` while the
+/// player sleeps and `readAdditionalSaveData` puts them back asleep in
+/// the bed: a player saved in bed loads in bed, and an awake player's
+/// save carries no stale bed.
+#[test]
+fn a_saved_sleep_comes_back() {
+    let mut g = guest();
+    g.bed = Some([3, 64, -7]);
+    g.sleeping = true;
+    let (tag, back) = round_trip(&g);
+    assert_eq!(
+        tag.get("sleeping_pos"),
+        Some(&Tag::IntArray(vec![3, 64, -7]))
+    );
+    assert_eq!(back.bed, Some([3, 64, -7]));
+    assert!(back.sleeping);
+    // Awake: no key, however the file being written over held one.
+    let mut awake = guest();
+    awake.saved = Some(Tag::compound([(
+        "sleeping_pos",
+        Tag::IntArray(vec![3, 64, -7]),
+    )]));
+    let (tag, back) = round_trip(&awake);
+    assert_eq!(tag.get("sleeping_pos"), None);
+    assert_eq!(back.bed, None);
+    assert!(!back.sleeping);
+}
+
+/// A `sleeping_pos` that is not a 3-int array leaves the player awake.
+#[test]
+fn a_malformed_sleeping_pos_loads_awake() {
+    let mut level = Level::default();
+    store(&guest(), &mut level, None);
+    let mut tag = level.player_tag();
+    put(&mut tag, "sleeping_pos", Tag::IntArray(vec![3, 64]));
+    let mut read = Level::default();
+    read.read_player(&tag);
+    assert_eq!(read.sleeping_pos, None);
+    let mut back = guest();
+    apply(&mut back, &read, &Default::default());
+    assert_eq!(back.bed, None);
+    assert!(!back.sleeping);
 }
 
 /// `getBooleanOr` takes any numeric tag: an int `FallFlying` from

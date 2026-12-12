@@ -191,7 +191,10 @@ impl ServerVersion {
             ..v26_1_2_ids::IDS
         };
         static V1_21_11: ids::Ids = ids::Ids {
-            quirks: BEFORE_26_1,
+            quirks: ids::Quirks {
+                blocks_attacks_bypass_is_tag: true,
+                ..BEFORE_26_1
+            },
             // 26.1 registered the cat, cow, pig and chicken sound variants among the others.
             entity_data_serializer: ids::Remap::Runs {
                 up: &[
@@ -212,7 +215,10 @@ impl ServerVersion {
             ..v1_21_11_ids::IDS
         };
         static V1_21_10: ids::Ids = ids::Ids {
-            quirks: BEFORE_26_1,
+            quirks: ids::Quirks {
+                blocks_attacks_bypass_is_tag: true,
+                ..BEFORE_26_1
+            },
             // As 1.21.11's, without the zombie nautilus variant 1.21.11 added after the chicken's.
             entity_data_serializer: ids::Remap::Runs {
                 up: &[
@@ -238,6 +244,7 @@ impl ServerVersion {
                 count_first_templates: true,
                 optional_profile_fields: true,
                 simple_spell_particles: true,
+                blocks_attacks_bypass_is_tag: true,
                 ..BEFORE_26_1
             },
             // EntityDataSerializers in 1.21.8's registration order: compound tags (16) went away;

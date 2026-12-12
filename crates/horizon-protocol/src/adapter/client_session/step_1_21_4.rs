@@ -20,9 +20,10 @@ use crate::{
     },
     buf::{Codec, List, Reader, Writer},
     chunk::{BlockEntityInfo, storage_len},
+    entity_data::{Value, serializer},
     ids as packet_ids,
     item::{Hashed, HashedSlot, Slot, Stack},
-    packets::play,
+    packets::{configuration, play},
 };
 use horizon_core::nbt::{JavaString, Tag};
 use horizon_world::datafix::json::{self, Json};
@@ -38,6 +39,16 @@ pub(super) enum Out {
 /// The clientbound packet `id` (`payload` in 1.21.5's layout) in 1.21.4's layout; `None` when it is laid out alike.
 pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     use packet_ids::play::clientbound as cb;
+    if state == State::Configuration {
+        return match id {
+            packet_ids::configuration::clientbound::DISCONNECT
+            | packet_ids::configuration::clientbound::RESOURCE_PACK_PUSH => {
+                // A packet this step can't read goes on as it is, as in the play state.
+                Ok(configuration_text_down(id, payload).ok().flatten())
+            }
+            _ => Ok(None),
+        };
+    }
     if state != State::Play {
         return Ok(None);
     }
@@ -63,6 +74,13 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
             Some(p) => p,
             None => return Ok(None),
         },
+        // A packet this step can't read goes on as it is, as a chat line does (see PLAYER_CHAT).
+        cb::BOSS_EVENT | cb::PLAYER_INFO_UPDATE | cb::SET_SCORE | cb::RESOURCE_PACK_PUSH => {
+            match text_packet_down(id, payload).ok().flatten() {
+                Some(p) => p,
+                None => return Ok(None),
+            }
+        }
         cb::SET_PLAYER_TEAM => team_down(payload)?,
         // The show flag is the last field; 1.21.4 has none.
         cb::UPDATE_ADVANCEMENTS => payload[..payload.len().saturating_sub(1)].to_vec(),
@@ -74,8 +92,7 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
 }
 
 /// A packet that carries text components, with their click and hover events in 1.21.4's form: `None` for any
-/// other packet. Not converted yet: boss bars, entity data (custom names, text displays), books, resource pack
-/// prompts, server links and the configuration state's disconnect.
+/// other packet. Not converted yet: books, server links and the item components of a `show_item` hover.
 fn text_packet_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     use play::Clientbound as P;
     let mut p = P::decode(id, payload)?;
@@ -101,8 +118,60 @@ fn text_packet_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
         P::OpenScreen(o) => down(&mut o.title),
         P::PlayerCombatKill(k) => down(&mut k.message),
         P::SetObjective(o) => {
-            if let Some((name, ..)) = &mut o.display {
+            if let Some((name, _, format)) = &mut o.display {
                 down(name);
+                number_format_down(format);
+            }
+        }
+        P::BossEvent(b) => match &mut b.action {
+            play::BossAction::Add { name, .. } | play::BossAction::UpdateName { name } => {
+                down(name)
+            }
+            _ => return Ok(None),
+        },
+        P::PlayerInfoUpdate(u) => {
+            for entry in &mut u.entries {
+                if let Some(Some(name)) = &mut entry.display_name {
+                    down(name);
+                }
+            }
+        }
+        P::SetScore(s) => {
+            if let Some(display) = &mut s.display {
+                down(display);
+            }
+            number_format_down(&mut s.number_format);
+        }
+        P::ResourcePackPush(push) => {
+            if let Some(prompt) = &mut push.prompt {
+                down(prompt);
+            }
+        }
+        _ => return Ok(None),
+    }
+    let encoded = p.encode();
+    let mut r = Reader::new(&encoded);
+    r.varint()?;
+    Ok(Some(r.rest().to_vec()))
+}
+
+/// A score's number format: the style of `styled` and the text of `fixed`, with 1.21.4's event spelling.
+fn number_format_down(format: &mut Option<play::NumberFormat>) {
+    if let Some(play::NumberFormat::Styled(tag) | play::NumberFormat::Fixed(tag)) = format {
+        text::component_down(tag);
+    }
+}
+
+/// The configuration packets with text components (the disconnect's reason, a resource pack's prompt), with their
+/// click and hover events in 1.21.4's form: `None` for any other packet.
+fn configuration_text_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
+    use configuration::Clientbound as C;
+    let mut p = C::decode(id, payload)?;
+    match &mut p {
+        C::Disconnect(d) => text::component_down(&mut d.reason),
+        C::ResourcePackPush(push) => {
+            if let Some(prompt) = &mut push.prompt {
+                text::component_down(prompt);
             }
         }
         _ => return Ok(None),
@@ -146,6 +215,48 @@ pub(super) fn entity_data(kind: Option<i32>, data: &mut play::SetEntityData) {
     if let Some(kind) = kind {
         translate::client_layout_v1_21_4::remap_entity_data(kind, data, false);
     }
+    // A text component of any entry (a custom name, a text display's text) takes 1.21.4's event spelling.
+    for (_, _, value) in &mut data.values {
+        if let Value::Text(tag) | Value::OptText(Some(tag)) = value {
+            text::component_down(tag);
+        }
+    }
+}
+
+/// EquipmentSlot.SADDLE, the saddle slot of set_equipment in 26.3 (and 1.21.5 and later). Up to 1.21.4 there is none.
+const SADDLE_SLOT: u8 = 7;
+
+/// The kinds whose saddle is a bit of their flags byte (`AbstractHorse.DATA_ID_FLAGS`, index 17, bit 4) up to 1.21.4:
+/// horses, donkeys, mules, the undead horses and camels. 26.3 keeps the saddle in the equipment slot instead.
+pub(super) fn is_saddled_by_flags(kind: Option<i32>) -> bool {
+    use crate::adapter::pinned_ids::entity_type as e;
+    matches!(
+        kind,
+        Some(e::HORSE | e::DONKEY | e::MULE | e::SKELETON_HORSE | e::ZOMBIE_HORSE | e::CAMEL)
+    )
+}
+
+/// The bit of an up-to-1.21.4 horse's flags byte that is the saddle.
+pub(super) const HORSE_SADDLED_BIT: i8 = 4;
+
+/// The saddle slot of a set_equipment in 26.3's layout (`payload`): the entity and whether it holds an item.
+/// `None` when the packet has no saddle slot.
+pub(super) fn saddle_slot(payload: &[u8]) -> Option<(i32, bool)> {
+    let equipment = play::SetEquipment::read(&mut Reader::new(payload)).ok()?;
+    let (_, saddle) = equipment
+        .slots
+        .iter()
+        .find(|(slot, _)| *slot == SADDLE_SLOT)?;
+    Some((equipment.id, saddle.is_some()))
+}
+
+/// The entity data that sets a horse's flags byte (index 17) to `flags`, in the client's numbering.
+pub(super) fn horse_flags_data(ids: &'static Ids, entity: i32, flags: i8) -> Vec<u8> {
+    let data = play::Clientbound::SetEntityData(play::SetEntityData {
+        id: entity,
+        values: vec![(17, serializer::BYTE, Value::Byte(flags))],
+    });
+    super::encode_down(ids, &data)
 }
 
 /// A paletted container as 1.21.5 sends it, back to 1.21.4's: its data array's length (a VarInt) comes before
@@ -307,13 +418,18 @@ fn text_json(tag: &Tag) -> Json {
 }
 
 /// Chunk biomes, 1.21.5's layout to 1.21.4's (the mirror of `translate::client_layout_v1_21_4::chunks_biomes_up`).
+/// The packet is a list of columns in both: a VarInt count, then each column's ChunkPos (a long) and its biome
+/// containers (a byte array). Only the containers change.
 fn chunks_biomes_down(payload: &[u8]) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
     let mut w = Writer::new();
-    w.i32(r.i32()?);
-    w.i32(r.i32()?);
-    let data = r.byte_array(r.remaining())?;
-    w.byte_array(&sections_down(&data, true)?);
+    let n = r.count(r.remaining())?;
+    w.varint(n as i32);
+    for _ in 0..n {
+        w.i64(r.i64()?);
+        let data = r.byte_array(2_097_152)?;
+        w.byte_array(&sections_down(&data, true)?);
+    }
     w.bytes(r.rest());
     Ok(w.data)
 }
@@ -789,6 +905,59 @@ mod tests {
     }
 
     #[test]
+    fn a_boss_bar_name_and_a_configuration_disconnect_take_the_old_event_spelling() {
+        let boss = play::Clientbound::BossEvent(play::BossEvent {
+            id: 7,
+            action: play::BossAction::UpdateName { name: click_new() },
+        })
+        .encode();
+        let mut r = Reader::new(&boss);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Play, id, r.rest()).unwrap().unwrap();
+        let Ok(play::Clientbound::BossEvent(b)) = play::Clientbound::decode(id, &down) else {
+            panic!("boss event");
+        };
+        assert_eq!(b.action, play::BossAction::UpdateName { name: click_old() });
+
+        let disconnect = configuration::Clientbound::Disconnect(configuration::Disconnect {
+            reason: click_new(),
+        })
+        .encode();
+        let mut r = Reader::new(&disconnect);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Configuration, id, r.rest())
+            .unwrap()
+            .unwrap();
+        let Ok(configuration::Clientbound::Disconnect(d)) =
+            configuration::Clientbound::decode(id, &down)
+        else {
+            panic!("configuration disconnect");
+        };
+        assert_eq!(d.reason, click_old());
+    }
+
+    #[test]
+    fn a_resource_pack_prompt_in_play_takes_the_old_event_spelling() {
+        let push = play::Clientbound::ResourcePackPush(configuration::ResourcePackPush {
+            id: 9,
+            url: "https://example.com/pack.zip".into(),
+            hash: "abc".into(),
+            required: true,
+            prompt: Some(click_new()),
+        })
+        .encode();
+        let mut r = Reader::new(&push);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Play, id, r.rest()).unwrap().unwrap();
+        let Ok(play::Clientbound::ResourcePackPush(p)) = play::Clientbound::decode(id, &down)
+        else {
+            panic!("resource pack push");
+        };
+        assert_eq!(p.prompt, Some(click_old()));
+        assert!(p.required);
+    }
+
+    #[test]
     fn a_signs_styled_line_has_the_old_event_spelling() {
         let mut tag = Tag::compound([(
             "front_text",
@@ -853,8 +1022,8 @@ mod tests {
             biomes.i64(3);
         }
         let mut w = Writer::new();
-        w.i32(4);
-        w.i32(-1);
+        w.varint(1);
+        w.i64(-4_294_967_292); // the column (4, -1): x in the low 32 bits, z in the high 32
         w.byte_array(&biomes.data);
         let newer = w.data;
         let older = clientbound(State::Play, id, &newer).unwrap().unwrap();
@@ -862,6 +1031,33 @@ mod tests {
         assert_eq!(
             translate::client_layout_v1_21_4::chunks_biomes_up(&older).unwrap(),
             newer
+        );
+    }
+
+    /// 1.21.4 reads a VarInt count, then per column a long (the ChunkPos) and a byte array with the biome containers.
+    /// One column at (4, -1), one section of the single biome 2 (bits 0, no data array in 1.21.5): the 1.21.4 container
+    /// gets its data array's length, 0, after the biome.
+    #[test]
+    fn chunk_biomes_is_a_list_for_1_21_4() {
+        let mut biomes = Writer::new();
+        biomes.u8(0);
+        biomes.varint(2);
+        let mut w = Writer::new();
+        w.varint(1);
+        w.i64(-4_294_967_292);
+        w.byte_array(&biomes.data);
+        let older = clientbound(
+            State::Play,
+            packet_ids::play::clientbound::CHUNKS_BIOMES,
+            &w.data,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            older,
+            vec![
+                0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x04, 0x03, 0x00, 0x02, 0x00
+            ]
         );
     }
 
@@ -956,6 +1152,38 @@ mod tests {
         let (newer, back) = up_then_down(translate::client_layout_v1_21_4::PIG, older);
         assert_eq!(newer, vec![(17, serializer::INT, Value::Int(7))]);
         assert_eq!(back, vec![(18, serializer::INT, Value::Int(7))]);
+    }
+
+    #[test]
+    fn a_horses_saddle_is_a_bit_of_its_flags_up_to_1_21_4() {
+        let ids = ServerVersion::V1_21_4.ids().unwrap();
+        let equipment = |slots: Vec<(u8, Option<Stack>)>| {
+            let mut w = Writer::new();
+            play::SetEquipment::write(&play::SetEquipment { id: 42, slots }, &mut w);
+            w.data
+        };
+        assert!(is_saddled_by_flags(Some(
+            crate::adapter::pinned_ids::entity_type::HORSE
+        )));
+        assert!(!is_saddled_by_flags(Some(
+            crate::adapter::pinned_ids::entity_type::PIG
+        )));
+        assert!(!is_saddled_by_flags(None));
+        let saddled = equipment(vec![(SADDLE_SLOT, Some(Stack::new(1, 1)))]);
+        assert_eq!(saddle_slot(&saddled), Some((42, true)));
+        assert_eq!(
+            saddle_slot(&equipment(vec![(SADDLE_SLOT, None)])),
+            Some((42, false))
+        );
+        assert_eq!(
+            saddle_slot(&equipment(vec![(0, Some(Stack::new(1, 1)))])),
+            None
+        );
+        // Entity 42, index 17 (0x11), serializer 0 (byte), the tamed and saddled bits, then the end of the list.
+        assert_eq!(
+            horse_flags_data(ids, 42, 2 | HORSE_SADDLED_BIT),
+            vec![0x2a, 0x11, 0x00, 0x06, 0xff]
+        );
     }
 
     #[test]

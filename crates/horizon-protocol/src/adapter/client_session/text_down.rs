@@ -12,9 +12,25 @@ use horizon_core::nbt::{JavaString, Tag};
 
 /// Rewrites the events of `tag` (a text component in NBT form) and of its `extra`, `with` and `separator`
 /// components, and of the `show_text` and `show_entity` components of its hover events.
+///
+/// A tag the rewrite leaves too deep for the writer (it would go out as "no tag") is kept as it was.
 pub(super) fn component_down(tag: &mut Tag) {
+    let original = tag.clone();
+    events_down(tag);
+    if horizon_core::nbt::write_network_into(
+        tag,
+        horizon_core::nbt::Limits::default(),
+        &mut Vec::new(),
+    )
+    .is_err()
+    {
+        *tag = original;
+    }
+}
+
+fn events_down(tag: &mut Tag) {
     match tag {
-        Tag::List(items) => items.iter_mut().for_each(component_down),
+        Tag::List(items) => items.iter_mut().for_each(events_down),
         Tag::Compound(c) => {
             if let Some(click) = c.remove(&JavaString::from("click_event"))
                 && let Some(click) = click_down(&click)
@@ -29,7 +45,7 @@ pub(super) fn component_down(tag: &mut Tag) {
             // `""` wraps an element of a list that mixes plain and styled text.
             for key in ["extra", "with", "separator", ""] {
                 if let Some(child) = c.get_mut(&JavaString::from(key)) {
-                    component_down(child);
+                    events_down(child);
                 }
             }
         }
@@ -76,7 +92,7 @@ fn hover_down(mut hover: Tag) -> Option<Tag> {
     let contents = match action.as_str() {
         "show_text" => {
             let mut value = fields.remove(&JavaString::from("value"))?;
-            component_down(&mut value);
+            events_down(&mut value);
             value
         }
         "show_item" => Tag::Compound(std::mem::take(fields)),
@@ -89,7 +105,7 @@ fn hover_down(mut hover: Tag) -> Option<Tag> {
                 entity.insert(JavaString::from("id"), uuid);
             }
             if let Some(name) = entity.get_mut(&JavaString::from("name")) {
-                component_down(name);
+                events_down(name);
             }
             Tag::Compound(entity)
         }
@@ -107,6 +123,40 @@ mod tests {
 
     fn click(action: &str, field: &str, value: Tag) -> Tag {
         Tag::compound([("action", string(action)), (field, value)])
+    }
+
+    /// A `show_item` hover gains a level (`hoverEvent` > `contents` > the item). Where that pushes a component past
+    /// the writer's depth limit, the component stays as it was: the writer would send "no tag" for it instead.
+    #[test]
+    fn a_rewrite_that_makes_a_component_too_deep_keeps_the_original() {
+        use horizon_core::nbt::{Limits, write_network_into};
+        let writable =
+            |tag: &Tag| write_network_into(tag, Limits::default(), &mut Vec::new()).is_ok();
+        let leaf = Tag::compound([
+            ("text", string("x")),
+            (
+                "hover_event",
+                Tag::compound([
+                    ("action", string("show_item")),
+                    ("id", string("minecraft:stone")),
+                ]),
+            ),
+        ]);
+        let mut kept = false;
+        for levels in 0..Limits::default().max_depth + 2 {
+            let mut tag = leaf.clone();
+            for _ in 0..levels {
+                tag = Tag::compound([("extra", Tag::List(vec![tag]))]);
+            }
+            if !writable(&tag) {
+                break;
+            }
+            let original = tag.clone();
+            component_down(&mut tag);
+            assert!(writable(&tag), "{levels} levels");
+            kept |= tag == original;
+        }
+        assert!(kept);
     }
 
     #[test]

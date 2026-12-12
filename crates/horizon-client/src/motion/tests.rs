@@ -93,6 +93,102 @@ fn sword_sweep_requires_charge_ground_and_slow_horizontal_movement() {
     assert!(!p.is_sweep_attack(1.0, false, true));
 }
 
+/// A tick of `advance_clock`, `set_health` to the health the player has and the food tick leaves exactly what
+/// the full `FoodData.tick` and `set_health` leave: the same food, saturation, exhaustion, timer, health and
+/// events, tick after tick, for full and hurt players, with natural regeneration on and off, a boosted
+/// maximum and a maximum that just fell.
+#[test]
+#[ignore = "daily"]
+fn the_idle_food_tick_and_the_settled_set_health_match_the_full_ones() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        eprintln!("skipped idle food tick: prepared resources unavailable");
+        return;
+    };
+    let resources = &v.motion;
+    let mut test_level = crate::health::TestLevel::new(0);
+    let level = &mut test_level.level();
+    let mut run = |reference: bool,
+                   (food, saturation, exhaustion, health): (i32, f32, f32, f32),
+                   regen: bool,
+                   boost: u8| {
+        let mut p = PlayerMotion::new(resources, Vec3::ZERO).unwrap();
+        let gear = "minecraft:effect.health_boost";
+        if boost > 0 {
+            p.set_modifier("minecraft:max_health", gear, 4.0, "add_value", true)
+                .unwrap();
+        }
+        p.health.food.food = food;
+        p.health.food.saturation = saturation;
+        p.health.food.exhaustion = exhaustion;
+        p.health.food.timer = 7;
+        p.set_health_full(health, false).unwrap();
+        let rules = crate::health::HealthRules {
+            natural_regeneration: regen,
+            ..Default::default()
+        };
+        let mut log = Vec::new();
+        for tick in 0..120 {
+            if boost == 2 && tick == 40 {
+                // The maximum falls without a clamp: the health above it is cut by the next `set_health`.
+                p.set_modifier_unclamped("minecraft:max_health", gear, 0.0, "add_value", false)
+                    .unwrap();
+            }
+            p.health.advance_clock();
+            let held = p.health.health();
+            if reference {
+                p.set_health_full(held, false).unwrap();
+                p.food_tick_full(
+                    crate::test_resources::server_loop_context(),
+                    level,
+                    &resources.health,
+                    rules,
+                )
+                .unwrap();
+            } else {
+                p.set_health(held, false).unwrap();
+                p.food_tick(
+                    crate::test_resources::server_loop_context(),
+                    level,
+                    &resources.health,
+                    rules,
+                )
+                .unwrap();
+            }
+            let f = &p.health.food;
+            log.push((
+                f.food,
+                f.saturation.to_bits(),
+                f.exhaustion.to_bits(),
+                f.timer,
+                p.health.health().to_bits(),
+                p.events.len(),
+            ));
+        }
+        log
+    };
+    for state in [
+        (20, 5.0, 0.0, 20.0),
+        (20, 0.0, 0.0, 20.0),
+        (20, 5.0, 5.0, 20.0),
+        (20, 5.0, 0.0, 12.5),
+        (18, 0.0, 0.0, 12.5),
+        (17, 5.0, 0.0, 19.0),
+        (12, 0.0, 3.9, 20.0),
+        (0, 0.0, 0.0, 20.0),
+        (3, 0.0, 0.0, 1.0),
+    ] {
+        for regen in [true, false] {
+            for boost in [0, 1, 2] {
+                assert_eq!(
+                    run(false, state, regen, boost),
+                    run(true, state, regen, boost),
+                    "state {state:?} regeneration {regen} boost {boost}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn max_health_modifier_changes_clamp_health() {
@@ -435,6 +531,28 @@ fn a_lava_cauldron_burns_the_player_inside_it() {
     assert!(player.health.health() < 20.0, "the lava must hurt");
     assert!(player.fire_ticks > 0, "the lava must ignite");
     assert_eq!(player.ticks_frozen, 0);
+    // Entity.lavaHurt: the landed hit plays GENERIC_BURN once, at
+    // 2.0 + nextFloat() * 0.4.
+    let burns = |p: &PlayerMotion| -> Vec<f32> {
+        p.events
+            .iter()
+            .filter_map(|e| match e {
+                MotionEvent::LavaBurn { pitch } => Some(*pitch),
+                _ => None,
+            })
+            .collect()
+    };
+    let landed = burns(&player);
+    assert_eq!(landed.len(), 1, "one burn sound for the landed hit");
+    assert!((2.0..2.4).contains(&landed[0]), "pitch {}", landed[0]);
+    // The next hit falls inside the hurt cooldown and is refused: no sound.
+    tick(&mut player);
+    assert_eq!(burns(&player).len(), 1);
+    // A player the lava can't hurt hears nothing either.
+    let mut immune = PlayerMotion::new(resources, Vec3::new(20.5, 4.25, 20.5)).unwrap();
+    immune.invulnerable = true;
+    tick(&mut immune);
+    assert!(burns(&immune).is_empty());
     // Beside it, nothing.
     let mut away = PlayerMotion::new(resources, Vec3::new(22.5, 4.0, 20.5)).unwrap();
     tick(&mut away);
@@ -774,6 +892,86 @@ fn the_damage_pass_taking_the_early_passes_cells_ends_as_two_sweeps_do() {
     assert!(
         shared_total > 0,
         "the damage pass took the early pass's cells"
+    );
+}
+
+/// A server's player that stands still in air has its block sweeps left out once one
+/// found nothing around it, and a block that appears in its box (a cactus) is felt on the very next tick: the player
+/// ends every tick exactly as with the sweeps run, and the sweeps are really left out (`QUIET_SKIPPED`) while only
+/// air is around it.
+#[test]
+#[ignore = "daily"]
+fn a_standing_players_block_sweeps_left_out_end_as_the_swept_ones_do() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let run = |off: bool| {
+        super::QUIET_OFF.set(off);
+        let result = {
+            let mut scene = World::test_scene(assets, render, 1).unwrap();
+            let stone = assets.registry.default_state("minecraft:stone").unwrap();
+            let cactus = assets.registry.default_state("minecraft:cactus").unwrap();
+            scene.set(20, 3, 20, stone).unwrap();
+            let at = Vec3::new(20.5, 4.0, 20.5);
+            let mut player = PlayerMotion::new(resources, at).unwrap();
+            super::QUIET_SKIPPED.set(0);
+            let mut seen = Vec::new();
+            for tick in 0..8_i64 {
+                // From tick 4 a cactus stands in the player's box.
+                if tick == 4 {
+                    scene.set(20, 5, 20, cactus).unwrap();
+                }
+                scene.random.set_seed(7 + tick);
+                let mut w = MotionWorld {
+                    tag_items: None,
+                    block_registries: None,
+                    loop_context: crate::test_resources::server_loop_context(),
+                    damage_hooks: &crate::health::DamageHooks::NONE,
+                    entities: &[],
+                    player: &mut player,
+                    scene: &mut scene,
+                    assets,
+                    collision_binding: binding,
+                    resources,
+                    health: &resources.health,
+                };
+                w.player.health.advance_clock();
+                w.server_stuck_in_blocks(at).unwrap();
+                w.server_block_damage(at).unwrap();
+                seen.push(format!(
+                    "{tick}: hp {} velocity {:?} fall {} frozen {} fire {} events {:?}",
+                    player.health.health(),
+                    player.velocity,
+                    player.fall_distance,
+                    player.ticks_frozen,
+                    player.fire_ticks,
+                    player.events,
+                ));
+                player.events.clear();
+            }
+            (seen, super::QUIET_SKIPPED.get())
+        };
+        super::QUIET_OFF.set(false);
+        result
+    };
+    let (swept, skipped_off) = run(true);
+    let (quiet, skipped) = run(false);
+    assert_eq!(skipped_off, 0, "with the shortcut off every sweep is run");
+    assert!(
+        skipped >= 4,
+        "the sweeps of the standing player are left out: {skipped}"
+    );
+    assert_eq!(quiet, swept);
+    assert!(
+        swept[3].contains("hp 20 "),
+        "nothing hurt it before the cactus: {}",
+        swept[3]
+    );
+    assert!(
+        !swept[4].contains("hp 20 "),
+        "the cactus is felt at once: {}",
+        swept[4]
     );
 }
 

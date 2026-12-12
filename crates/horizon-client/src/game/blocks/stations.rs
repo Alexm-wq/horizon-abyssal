@@ -275,14 +275,15 @@ impl CyclingSlot {
         }
     }
     /// What `CyclingSlotBackground.extractRenderState` draws for an empty slot: the icon before
-    /// this one fading out while this one fades in, with their alphas.
-    fn shown(&self, partial: f32) -> Vec<(&'static str, f32)> {
+    /// this one fading out while this one fades in, with their alphas. `delta_ticks` is
+    /// vanilla's `a` (`getIconTransitionTransparency`: `tick % 30 + a`).
+    fn shown(&self, delta_ticks: f32) -> Vec<(&'static str, f32)> {
         if self.icons.is_empty() {
             return Vec::new();
         }
         let fading = self.icons.len() > 1 && self.tick >= Self::CHANGE_TICKS;
         let alpha = if fading {
-            (((self.tick % Self::CHANGE_TICKS) as f32 + partial).min(Self::FADE_TICKS))
+            (((self.tick % Self::CHANGE_TICKS) as f32 + delta_ticks).min(Self::FADE_TICKS))
                 / Self::FADE_TICKS
         } else {
             1.0
@@ -1722,6 +1723,13 @@ impl Game<'_> {
         if let Some(text) = horizon_client::item_tooltip::bees_line(stack, &display, &translate) {
             push(&mut lines, text, gray);
         }
+        details.start("minecraft:container_loot", lines.len());
+        // SeededContainerLoot.addToTooltip.
+        if let Some(text) = horizon_client::item_tooltip::container_loot_line(
+            stack, item_info, &display, &translate,
+        ) {
+            push(&mut lines, text, u32::MAX);
+        }
         details.start("minecraft:container", lines.len());
         // ItemContainerContents.addToTooltip.
         let hover_name = |s: &ItemStack| {
@@ -1926,9 +1934,15 @@ impl Game<'_> {
             lines.push((text, u32::MAX));
         }
         details.start("minecraft:attribute_modifiers", lines.len());
-        let shown = display.shows("minecraft:attribute_modifiers");
-        let (modifier_lines, added) =
-            self.stack_attribute_tooltip(stack, shown, nested, advanced, creative, mod_callbacks);
+        let modifiers_shown = display.shows("minecraft:attribute_modifiers");
+        let (modifier_lines, added) = self.stack_attribute_tooltip(
+            stack,
+            modifiers_shown,
+            nested,
+            advanced,
+            creative,
+            mod_callbacks,
+        );
         for (text, c) in modifier_lines {
             push(&mut lines, text, c);
         }
@@ -2001,7 +2015,16 @@ impl Game<'_> {
             )
         {
             let gray = rgba(170, 170, 170, 255);
-            match block_entity_item::spawner_entity(stack) {
+            // `EntityType.CODEC` against the registry: the prepared entity
+            // types (loaded on the first block-entity tick), a content
+            // type in the mob registry, and — until the registry loads —
+            // any well-formed id, as vanilla's always-present registry
+            // would answer for the types it knows.
+            match block_entity_item::spawner_entity(stack, |id| {
+                !self.entity_types_loaded()
+                    || self.entity_type_exists(id)
+                    || self.res.mob_types().get(id).is_some()
+            }) {
                 Some(id) => {
                     let key = format!("entity.{}", id.replacen(':', ".", 1));
                     push(&mut lines, self.translate_with_fallback(&key, &id), gray);
@@ -2071,8 +2094,19 @@ impl Game<'_> {
                 );
             }
         }
-        // A nested projectile has no player, so no op warning.
+        // ItemStack.DISABLED_ITEM_TOOLTIP: after the advanced lines, before
+        // the op warning. A nested projectile has no player, so neither
+        // line shows for it, as in vanilla.
         if !nested {
+            let enabled_features = self
+                .remote
+                .as_ref()
+                .map_or(&self.level.enabled_features, |remote| &remote.features);
+            if let Some(text) =
+                horizon_client::item_tooltip::disabled_line(enabled_features, &translate)
+            {
+                push(&mut lines, text, rgba(255, 85, 85, 255));
+            }
             self.push_op_warning(stack, &mut lines);
         }
         // RegisterTooltipAppendersEvent: each registered appender's lines, where its placement puts them.
@@ -3358,6 +3392,8 @@ mod cycling_tests {
         // one before fades out.
         slot.advance(130, &icons);
         assert_eq!(slot.shown(0.0), vec![("helmet", 1.0), ("sword", 0.0)]);
+        // A fractional frame delta advances the fade (`tick % 30 + a`).
+        assert_eq!(slot.shown(0.5), vec![("helmet", 0.875), ("sword", 0.125)]);
         assert_eq!(slot.shown(2.0), vec![("helmet", 0.5), ("sword", 0.5)]);
         assert_eq!(slot.shown(4.0), vec![("sword", 1.0)]);
         // A new list starts again from its first icon, keeping the tick count.

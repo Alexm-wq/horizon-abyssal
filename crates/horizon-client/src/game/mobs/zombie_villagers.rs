@@ -93,7 +93,9 @@ impl Game<'_> {
         };
         convert_to_zombie_villager(&old, z);
         // `Mob.convertTo`: the zombie villager keeps the villager's tags,
-        // team and mods' attachments.
+        // team and mods' attachments. Unlike `convert_to`, which copies
+        // before the join, `spawn_mob` has already finalized and joined the
+        // replacement, so this copy wins over any join listener's values.
         self.transfer_conversion_identity(old.id, id);
         self.copy_conversion_attachments(old.id, id, "minecraft:zombie_villager");
         for rider in self.mobs.iter_mut() {
@@ -177,6 +179,9 @@ impl Game<'_> {
         let drops = convert_to_villager(&old, v, nausea, &world_stations!(self).enchantments);
         // `Mob.convertTo`: the cured villager keeps the zombie villager's
         // tags, team and mods' attachments.
+        // `spawn_mob` has already finalized and joined the replacement, so this
+        // copy wins over any join listener's values, where `convert_to`'s
+        // pre-join copy loses to them.
         self.transfer_conversion_identity(old.id, vid);
         self.copy_conversion_attachments(old.id, vid, "minecraft:villager");
         for rider in self.mobs.iter_mut() {
@@ -328,8 +333,26 @@ fn carry_over(from: &Mob, to: &mut Mob, copy_unfinalized_data: bool) {
         .unwrap_or(&0.0) as f32;
     to.absorption = from.absorption.clamp(0.0, maximum);
     to.retain_effects(|_| false);
+    // `addEffect` for each, as `convertCommon` does: a copied Absorption
+    // effect restarts and refills the amount `onEffectStarted` grants, where
+    // a plain load would leave the clamped amount to expire with the effect.
     for effect in &from.extra.effects {
-        to.load_effect(*effect);
+        to.add_effect(effect.id, effect.duration, effect.amplifier);
+        // `new MobEffectInstance(effect)` copies its icon flag too.
+        if let Some(copy) = to.extra.effects.iter_mut().find(|e| e.id == effect.id) {
+            copy.show_icon = effect.show_icon;
+        }
+    }
+    to.extra.hidden_effects = from.extra.hidden_effects.clone();
+    to.extra.effect_chains = from.extra.effect_chains.clone();
+    to.extra.ambient_effects = from.extra.ambient_effects.clone();
+    if to
+        .extra
+        .effects
+        .iter()
+        .any(|e| e.id == "minecraft:health_boost")
+    {
+        finalize::health_boost_changed(to);
     }
 
     // VillagerData and the trades, experience and gossip.
@@ -463,6 +486,56 @@ mod tests {
             &Enchantments::default(),
         );
         assert_eq!(raised_villager.absorption, 3.0, "clamped to the maximum");
+        // `convertCommon` then adds each copied effect with `addEffect`, so a
+        // copied Absorption restarts and refills what `onEffectStarted`
+        // grants (4 per level), over the amount clamped above.
+        let mut thirsty = mob(5, "minecraft:villager", None);
+        thirsty.absorption = 2.0;
+        thirsty.extra.effects.push(horizon_client::mobs::StoredEffect::new(
+            "minecraft:absorption",
+            600,
+            0,
+        ));
+        let mut plain_zombie = mob(6, "minecraft:zombie_villager", None);
+        convert_to_zombie_villager(&thirsty, &mut plain_zombie);
+        assert_eq!(
+            plain_zombie.absorption, 4.0,
+            "infection restarts Absorption I at 4, even on an unmodified kind"
+        );
+        assert_eq!(
+            plain_zombie.extra.effects,
+            vec![horizon_client::mobs::StoredEffect::new(
+                "minecraft:absorption",
+                600,
+                0
+            )]
+        );
+        let mut raised_zombie = mob(7, "minecraft:zombie_villager", Some(3.0));
+        raised_zombie.absorption = 1.0;
+        raised_zombie.extra.effects.push(horizon_client::mobs::StoredEffect::new(
+            "minecraft:absorption",
+            600,
+            1,
+        ));
+        let mut raised_villager = mob(8, "minecraft:villager", Some(3.0));
+        convert_to_villager(
+            &raised_zombie,
+            &mut raised_villager,
+            false,
+            &Enchantments::default(),
+        );
+        assert_eq!(
+            raised_villager.absorption, 8.0,
+            "the cure restarts Absorption II at 8"
+        );
+        assert_eq!(
+            raised_villager.extra.effects,
+            vec![horizon_client::mobs::StoredEffect::new(
+                "minecraft:absorption",
+                600,
+                1
+            )]
+        );
     }
 
     #[test]

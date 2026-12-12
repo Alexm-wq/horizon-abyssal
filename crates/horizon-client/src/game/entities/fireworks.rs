@@ -236,7 +236,10 @@ impl Game<'_> {
     ) {
         let mut own = horizon_core::random::EntityRandom::own(random_source::entity());
         let mut rocket = self.new_rocket(at, stack, false, &mut own);
-        rocket.velocity = shoot(&mut own);
+        // Shoot from the rocket's own random (copied out of `own` after the
+        // constructor's draws), so the shot's spread and any spawned effect
+        // draw from the one continuing sequence, as on the entity itself.
+        rocket.velocity = shoot(&mut rocket.random);
         rocket.turn_to_shot();
         rocket.angled = true;
         rocket.owner = owner;

@@ -673,4 +673,46 @@ mod global_mouse_tests {
             );
         });
     }
+
+    /// `MouseHandler.onButton` calls `handleGlobalKeyPress` whatever screen
+    /// or overlay is up, as the keyboard's globals do above the loading and
+    /// pending-save gates in `handle_window_event_inner`: a mouse-bound
+    /// fullscreen press fires while a world entry is still pending (the
+    /// gate takes every other mouse press there), and a mouse-bound
+    /// screenshot press is taken there too.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mouse_bound_global_press_fires_while_a_world_entry_is_pending() {
+        with_scratch_game(|game, _dir| {
+            game.settings.keys.set("key.fullscreen", "key.mouse.7");
+            game.settings.keys.set("key.screenshot", "key.mouse.8");
+            game.pending_entry = Some(crate::game::PendingWorldEntry::StudioReplay(
+                std::path::PathBuf::from("trip.mcpr"),
+            ));
+            let was = game.settings.fullscreen;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_ne!(
+                game.settings.fullscreen, was,
+                "the press toggles fullscreen while an entry is pending"
+            );
+            assert_eq!(game.drag_button, Some(MouseButton::Other(6)));
+
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(7)),
+            );
+            assert_eq!(
+                game.settings.fullscreen, !was,
+                "the screenshot press toggles nothing"
+            );
+            assert_eq!(
+                game.drag_button,
+                Some(MouseButton::Other(7)),
+                "the screenshot press is taken while an entry is pending"
+            );
+        });
+    }
 }

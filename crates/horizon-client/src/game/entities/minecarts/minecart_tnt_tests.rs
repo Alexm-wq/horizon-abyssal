@@ -135,9 +135,9 @@ fn a_tnt_cart_blasts_as_whoever_lit_it() {
         Some(Who::Player),
         "the player's hit is the cart's ignition"
     );
-    let mut primed = game.carts[0].clone();
-    let ignition = primed.ignition.clone();
-    assert!(game.explode_cart(&mut primed, 0.0, ignition));
+    // The fuse-out tick blast reads the recorded ignition itself.
+    game.carts.update(0, |c| c.fuse = 0);
+    game.tick_carts();
     assert!(game.carts.is_empty(), "the cart went off");
     assert_eq!(
         last_blow(&mut game),
@@ -296,4 +296,113 @@ fn lava_hurts_a_cart_once_on_its_first_tick() {
     let cart = still(&game, 43);
     assert_eq!(cart.damage, 80.0, "both lava hurts on a later tick");
     assert_eq!(cart.fall_distance, 2.0, "the tick's branch halves the fall");
+}
+
+/// The same first-tick lava gate through the unridden server loop: the tick
+/// records `first_tick_now` before clearing `first_tick`, and the tick-end
+/// lava pass reads it (`tick_carts_now`), rather than a caller passing it.
+#[test]
+fn an_unridden_carts_first_tick_in_lava_hurts_once() {
+    let mut resources = None;
+    let Some(mut game) = server(&mut resources) else {
+        return;
+    };
+    game.world.chunks.insert(
+        (0, 0),
+        std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+    );
+    let lava = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:lava")
+        .unwrap();
+    game.world.set(8, 64, 8, lava).unwrap();
+    game.carts.clear();
+    game.carts
+        .push(Minecart::new(42, CartKind::Tnt, Vec3::new(8.5, 64.0, 8.5)));
+    game.carts.update(0, |c| c.fall_distance = 4.0);
+    game.tick_carts();
+    let cart = &game.carts[0];
+    assert_eq!(cart.damage, 40.0, "one lava hurt on the first tick");
+    assert!(cart.fuse >= 0, "the hurt primed the TNT cart");
+    assert!(
+        (4.0..4.2).contains(&cart.fall_distance),
+        "no halving on the first tick: {}",
+        cart.fall_distance
+    );
+    // Keep the random fuse from going out on the second tick.
+    game.carts.update(0, |c| c.fuse = 80);
+    game.tick_carts();
+    let cart = &game.carts[0];
+    assert_eq!(cart.damage, 119.0, "both lava hurts on the second tick");
+    assert!(
+        (2.0..2.2).contains(&cart.fall_distance),
+        "the second tick halves the fall: {}",
+        cart.fall_distance
+    );
+}
+
+/// A cart lit by an ownerless arrow blasts as the arrow, and that blast
+/// primes the next cart with the arrow too: the blast's kill credit keeps
+/// the causing entity a projectile, so the second cart records it instead
+/// of looking the arrow up among the mobs and finding none.
+#[test]
+fn a_blast_from_an_ownerless_arrow_lit_cart_primes_the_next_cart_as_the_arrow() {
+    use horizon_client::mobs::Who;
+    let mut resources = None;
+    let Some(mut game) = server(&mut resources) else {
+        return;
+    };
+    game.world.chunks.insert(
+        (0, 0),
+        std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+    );
+    game.set_allow_commands(true);
+    victim(&mut game);
+    game.carts.clear();
+    game.carts
+        .push(Minecart::new(46, CartKind::Tnt, Vec3::new(9.5, 64.0, 8.5)));
+    game.carts
+        .push(Minecart::new(47, CartKind::Tnt, Vec3::new(10.5, 64.0, 8.5)));
+    game.carts
+        .update(0, |c| c.velocity = Vec3::new(0.5, 0.0, 0.0));
+    game.arrow_hits_cart(
+        0,
+        100.0,
+        Vec3::new(0.0, 0.0, 1.0),
+        false,
+        false,
+        None,
+        None,
+        557,
+    );
+    assert_eq!(
+        game.carts[0].ignition.as_ref().map(|i| i.entity),
+        Some(557),
+        "the destroying hit primed the first cart as the arrow"
+    );
+    // The fuse-out tick blast primes the neighbouring cart.
+    game.carts.update(0, |c| c.fuse = 0);
+    game.tick_carts();
+    assert_eq!(game.carts.len(), 1, "only the primed neighbour remains");
+    let ignition = game.carts[0].ignition.clone().expect("the blast primed it");
+    assert_eq!(ignition.entity, 557, "the neighbour took the arrow as igniter");
+    assert_eq!(ignition.who, Who::Mob(557), "the species-less carrier");
+    assert_eq!(ignition.species, None, "no mob species for an arrow");
+    assert_eq!(
+        last_blow(&mut game),
+        ("minecraft:player_explosion".to_owned(), 557),
+        "the first blast lands as the arrow's"
+    );
+    // And the neighbour's own fuse-out blast lands as the arrow's too.
+    victim(&mut game);
+    game.carts.update(0, |c| c.fuse = 0);
+    game.tick_carts();
+    assert!(game.carts.is_empty(), "the neighbour went off");
+    assert_eq!(
+        last_blow(&mut game),
+        ("minecraft:player_explosion".to_owned(), 557),
+        "the primed neighbour's blast lands as the arrow's"
+    );
 }

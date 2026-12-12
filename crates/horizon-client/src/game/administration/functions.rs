@@ -2078,7 +2078,7 @@ mod tests {
             assert_eq!(wool(game), (true, true));
             assert_eq!(
                 game.level.data_packs.as_ref().map(|s| s.0.clone()),
-                Some(["file/x".to_owned(), "vanilla".to_owned()])
+                Some(vec!["file/x".to_owned(), "vanilla".to_owned()])
             );
             game.level.write(scratch.path()).unwrap();
             game.reload_datapacks(false, &[]).unwrap();

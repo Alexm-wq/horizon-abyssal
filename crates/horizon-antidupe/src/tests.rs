@@ -3998,7 +3998,7 @@ fn gear_missing_before_a_restart_is_retired_an_hour_into_the_next_run() {
 /// ticks, the next save retires it, and so does the log for the next open. Gear the chunk still
 /// shows, gear missing for less than the hour and a player's stack that went missing stay active.
 #[test]
-fn aged_missing_ids_are_retired_at_a_save() {
+fn gear_no_save_has_shown_for_an_hour_is_retired_at_a_save() {
     let scratch = Scratch::new();
     let status = |ledger: &dyn Sink| {
         ledger

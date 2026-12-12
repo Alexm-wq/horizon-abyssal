@@ -984,9 +984,9 @@ const MAX_HELD: usize = 65_536;
 /// `the_pending_bound_holds_many_saves_of_the_worlds_scale`).
 pub(crate) const MAX_PENDING_BYTES: usize = 64 << 20;
 
-/// An hour of ticks: how long an ID may go unseen by every save before [`Inner::retire_lost`]
-/// retires it. A live stack remains in a saved holder, and that holder's save shows it within an
-/// autosave or two.
+/// An hour of ticks: how long an ID an entity held may go unseen by every save before
+/// [`Inner::retire_lost`] retires it. A mob or an item that went on living is in some chunk, and
+/// that chunk's save shows it within an autosave or two.
 pub(crate) const LOST_AFTER: u64 = 72_000;
 
 /// A save that holds the server thread longer is logged as a warning, which the daily audit reads.
@@ -1813,7 +1813,7 @@ impl Inner {
             self.record(now, &mut records, RecordKind::Retire { id });
         }
         log::info!(
-            "anti-dupe: retired {} IDs no save has shown holding for an hour",
+            "anti-dupe: retired {} IDs no save has shown an entity holding for an hour",
             lost.len()
         );
         self.retired_lost += lost.len() as u64;
@@ -2263,7 +2263,7 @@ impl Sink for Ledger {
                 ));
                 if inner.retired_lost > 0 {
                     lines.push(format!(
-                        "retired {} IDs no save showed holding for an hour",
+                        "retired {} IDs no save showed an entity holding for an hour",
                         inner.retired_lost
                     ));
                 }

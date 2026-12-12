@@ -982,3 +982,20 @@ fn an_item_used_in_every_tick_for_three_seconds_flags_fast_use() {
     send(&mut cheat, packets, &[]);
     assert_eq!(level(&cheat, Check::FastUse), 1.0);
 }
+
+#[test]
+fn recent_block_changes_expire_with_combat_geometry_disabled() {
+    let mut hub = player();
+    let mut cfg = horizon_anticheat::Config::default();
+    cfg.reach.enabled = false;
+    cfg.wall.enabled = false;
+    cfg.aim.enabled = false;
+    hub.set_anticheat(cfg);
+    hub.ticks = 1;
+    hub.geometry_changed(&[(0, 64, 0)], &[]);
+    assert!(hub.geometry_changed_since([0, 64, 0], 1));
+
+    hub.ticks = 1 + horizon_anticheat::combat_geometry::CHANGES_KEPT + 1;
+    let _ = hub.anticheat_tick(20.0);
+    assert!(!hub.geometry_changed_since([0, 64, 0], 0));
+}

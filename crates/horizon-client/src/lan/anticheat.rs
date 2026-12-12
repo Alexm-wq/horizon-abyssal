@@ -358,6 +358,7 @@ impl Hub {
             ac.stalled_until = self.ticks + AFTER_STALL;
         }
         let tick = self.ticks;
+        ac.geometry.changes.expire(tick);
         for i in 0..self.guests.len() {
             self.guests
                 .update_nameless(i, |g| super::anticheat_movement::quiet(g, tick));

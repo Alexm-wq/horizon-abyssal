@@ -640,8 +640,14 @@ impl Game<'_> {
         if let Some(mut renderer) = renderer {
             // The old one's size: a splitscreen player's view is smaller than the window the new
             // one was sized from (it drew a window-sized frame into the view, cut off).
-            if let Some(old) = &self.renderer {
+            if let Some(old) = &mut self.renderer {
                 renderer.resize(old.config.width, old.config.height);
+                // A capture accepted before the swap (the keyboard's globals
+                // fire above the reload gate) must not die with the old
+                // renderer: its queued request, running readback and
+                // finished result move to the new one. A failed build
+                // above returned with the old renderer keeping its work.
+                renderer.adopt_screenshot_work(old);
             }
             self.renderer = Some(renderer);
             self.apply_ui_settings();

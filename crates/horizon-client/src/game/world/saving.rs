@@ -451,6 +451,18 @@ impl Game<'_> {
                     return Ok(false);
                 }
                 if save.quit {
+                    // A screenshot accepted above the pending-save gate (the
+                    // keyboard's globals, and now the mouse's) is still in
+                    // flight on the renderer or its writer: hold the exit
+                    // (the caller keeps requesting redraws, which complete
+                    // it) rather than dropping the accepted capture. The
+                    // save is durable, so the rest of it only needs the
+                    // `Quit` stage to be polled again.
+                    if self.screenshot_outstanding() {
+                        save.stage = Stage::Quit;
+                        self.pending_save = Some(save);
+                        return Ok(false);
+                    }
                     self.saved_for_exit = true;
                     Ok(true)
                 } else {
@@ -482,7 +494,16 @@ impl Game<'_> {
         let Some(save) = &self.pending_save else {
             return Ok(());
         };
-        if matches!(save.stage, Stage::Quit) {
+        // A quit with no saving screen draws nothing — unless a screenshot
+        // accepted above the gate is still queued or being read back, which
+        // only a drawn frame completes; the exit waits for it in
+        // `poll_closing_save`.
+        if matches!(save.stage, Stage::Quit)
+            && !self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.screenshot_in_flight())
+        {
             return Ok(());
         }
         // disconnectWithSavingScreen: a GenericMessageScreen, its title and
@@ -509,6 +530,7 @@ impl Game<'_> {
         };
         let mut replacement = None;
         if !renderer.suspended
+            && !matches!(save.stage, Stage::Quit)
             && mod_api::__private::listened(mod_api::HookId::ClosingSaveScreenDraw)
         {
             let operation = if !save.close {

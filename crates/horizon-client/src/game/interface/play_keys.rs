@@ -754,4 +754,55 @@ mod global_mouse_tests {
             );
         });
     }
+
+    /// `MouseHandler.onButton`'s `KeyMapping.set(mouseKey, pressed)` runs
+    /// above the loading and pending-save gates, as the keyboard's debug
+    /// keys do: a mouse-bound debug modifier pressed while a world entry
+    /// is pending suppresses the next mouse-bound global press, and its
+    /// release while still pending lets that press fire again.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mouse_bound_debug_modifier_tracks_its_button_while_an_entry_is_pending() {
+        with_scratch_game(|game, _dir| {
+            game.settings.keys.set("key.debug.modifier", "key.mouse.4");
+            game.settings.keys.set("key.fullscreen", "key.mouse.7");
+            game.pending_entry = Some(crate::game::PendingWorldEntry::StudioReplay(
+                std::path::PathBuf::from("trip.mcpr"),
+            ));
+            let was = game.settings.fullscreen;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(3)),
+            );
+            assert!(
+                game.debug_keys.modifier_down,
+                "the modifier press registers above the pending-entry gate"
+            );
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_eq!(
+                game.settings.fullscreen, was,
+                "fullscreen is suppressed while the mouse-bound modifier is held"
+            );
+
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Released, MouseButton::Other(3)),
+            );
+            assert!(
+                !game.debug_keys.modifier_down,
+                "the modifier release registers above the gate"
+            );
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_ne!(
+                game.settings.fullscreen, was,
+                "fullscreen fires again once the modifier is let go"
+            );
+        });
+    }
 }

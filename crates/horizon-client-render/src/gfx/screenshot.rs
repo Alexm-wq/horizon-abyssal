@@ -22,6 +22,18 @@ impl super::Renderer {
             || self.screenshot_result.is_some()
             || !self.screenshot_readbacks.is_empty()
     }
+
+    /// Take a replaced renderer's capture work over whole: the queued
+    /// request, the readback still running on its worker, and the finished
+    /// result. The game calls this when a successful replacement (a pack
+    /// reload, a settings rebuild) swaps renderers, so a capture accepted
+    /// just before the swap still produces its file; on a failed
+    /// replacement the old renderer keeps its work untouched.
+    pub fn adopt_screenshot_work(&mut self, replaced: &mut super::Renderer) {
+        self.screenshot = replaced.screenshot.take();
+        self.screenshot_result = replaced.screenshot_result.take();
+        self.screenshot_readbacks = std::mem::take(&mut replaced.screenshot_readbacks);
+    }
 }
 
 pub(super) struct HdrScreenshot {

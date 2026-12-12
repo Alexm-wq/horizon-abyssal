@@ -440,7 +440,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn player_stab_awards_the_captured_weapon_not_the_swapped_hand() {
-        let mut game = crate::game::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         game.creative = false;
         *game.held_mut() = Some(ItemStack::new("minecraft:stick", 1));
         let spear = ItemStack::new("minecraft:iron_spear", 1);
@@ -459,7 +460,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn player_stab_breaking_its_spear_counts_once_for_the_batch() {
-        let mut game = crate::game::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         game.creative = false;
         let max_damage = game.items().get("minecraft:iron_spear").unwrap().max_damage;
         let mut spear = ItemStack::new("minecraft:iron_spear", 1);
@@ -480,7 +482,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn player_stab_breaking_its_offhand_spear_wears_no_main_hand() {
-        let mut game = crate::game::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         game.creative = false;
         let max_damage = game.items().get("minecraft:iron_spear").unwrap().max_damage;
         let mut spear = ItemStack::new("minecraft:iron_spear", 1);

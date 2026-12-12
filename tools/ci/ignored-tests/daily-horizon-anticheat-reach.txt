@@ -1,0 +1,2 @@
+# Reach cheat timing table across reaches, latencies, and seeds.
+horizon-anticheat combat_geometry::tests::reach_cheat_table lib daily slow

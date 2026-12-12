@@ -952,7 +952,7 @@ fn an_attack_without_turning_to_the_target_is_flagged() {
 
 /// Prints how soon each cheat is flagged and kicked (`cargo test -- --ignored --nocapture`).
 #[test]
-#[ignore = "manual"]
+#[ignore = "daily"]
 fn reach_cheat_table() {
     for reach in [3.2, 3.4, 3.6, 4.0, 4.5, 5.0, 6.0] {
         for latency_ms in LATENCIES {

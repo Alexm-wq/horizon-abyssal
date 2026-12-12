@@ -2980,7 +2980,7 @@ mod tests {
             .skip(first.unwrap_or(0) + 1)
             .find(|step| step.played.client[1] < -0.50);
         if let Some(step) = after {
-            assert_eq!(step.over.gross, 0, "{step:?}");
+            assert_eq!(step.over.gross, 0);
         }
     }
 

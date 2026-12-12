@@ -18,7 +18,9 @@ The opening, then Play ([clip](docs/opening.webm)):
   folder, and removes it again. **Import a game build…** takes a `horizon-client` you have (one
   built on your fork's Actions, or the zip holding it) and installs it as `imported-<date>-<sha>`:
   a copy of the selected release or Nightly's folder, game files included, with that program as the
-  game. Imported builds are listed apart as unsigned, and no update replaces them.
+  game. Nothing signed that program, so the launcher asks first and imports it only if you trust it
+  (so does dropping one on the window). Imported builds are listed apart as unsigned, and no update
+  replaces them.
 - **Move data to another drive**: Settings → About → Data folder → Move… copies the launcher's
   installations, downloads and account files, the game's worlds and instances, and managed native
   build data to an empty folder. Close games and servers and wait for active jobs first. The launcher
@@ -412,7 +414,7 @@ and don't set `%ERRORLEVEL%` / `$LASTEXITCODE`. Scripts that need the exit code 
     horizon-launcher install <tag|latest>
     horizon-launcher remove <tag>
     horizon-launcher import-build <path> [--version <tag>] --trust-unsigned   a game program you have, as its own version
-    horizon-launcher prepare [--minecraft <dir>] [--version <tag>]
+    horizon-launcher prepare [--minecraft <dir> | --download] [--version <tag>]
     horizon-launcher play [--version <tag>] [--instance <name>] [--arg <ARG>]...   start the client; --arg passes an extra argument through (repeatable)
     horizon-launcher server [--dir <dir>] [--version <tag>] [--accept-eula]
     horizon-launcher notes [<tag>]                  patch notes as plain text

@@ -3259,16 +3259,15 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
                         pack.slug
                     );
                 }
-                // A game build is its own command: it installs a version
-                // rather than touching an instance, and takes a `--version` to
-                // say which release's game files it plays with.
+                // A game build is its own command: nothing signed it, so only
+                // `import-build --trust-unsigned` installs one. This command is
+                // also the agents' `instance_import` tool, which must never
+                // trust a program for the player.
                 Dropped::Build => {
-                    let tag = horizon_launcher::build_import::import(&file, None)?;
-                    if as_json {
-                        json(serde_json::json!({ "version": tag }));
-                    } else {
-                        println!("Imported the build as {tag}, and selected it.");
-                    }
+                    return Err(trf(
+                        "{file} is an unsigned game build: if you trust it, import it with horizon-launcher import-build --trust-unsigned.",
+                        &[("file", &file.display().to_string())],
+                    ));
                 }
                 Dropped::Pack(_) => {
                     let i = match instance {
@@ -3759,6 +3758,43 @@ mod tests {
                 text.contains("Multiplayer server list, including its addresses"),
                 "{flag} omitted the export disclosure: {text}"
             );
+        }
+    }
+
+    /// The `docs/hosting.md` headless sequence (section 2) must keep parsing: a renamed
+    /// subcommand or flag there breaks a host following the guide, so it fails here first.
+    #[test]
+    fn documented_headless_hosting_commands_parse() {
+        let commands: &[&[&str]] = &[
+            &["horizon-launcher", "install", "latest"],
+            &["horizon-launcher", "account", "sign-in"],
+            &["horizon-launcher", "prepare", "--download"],
+            &["horizon-launcher", "servers", "set-up"],
+            &[
+                "horizon-launcher",
+                "servers",
+                "create",
+                "--name",
+                "My server",
+                "--player",
+                "Alex",
+                "--accept-eula",
+            ],
+            &[
+                "horizon-launcher",
+                "servers",
+                "run",
+                "My server",
+                "--",
+                "start",
+            ],
+        ];
+        for args in commands {
+            Cli::try_parse_from(args.iter().copied()).unwrap_or_else(|e| {
+                panic!(
+                    "documented command {args:?} no longer parses (docs/hosting.md section 2): {e}"
+                )
+            });
         }
     }
 

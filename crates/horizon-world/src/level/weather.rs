@@ -45,7 +45,7 @@ impl Behaviours {
         pos: BlockPos,
     ) -> BlockPos {
         if !(pos.x >= -30000000 && pos.z >= -30000000 && pos.x < 30000000 && pos.z < 30000000) {
-            return BlockPos::new(pos.x, sea_level(level) + 1, pos.z);
+            return BlockPos::new(pos.x, sea_level(level).wrapping_add(1), pos.z);
         }
         let blocks = self.tag("minecraft:blocks_motion_in_heightmap");
         let top = level.world_surface(pos.x, pos.z).min(level.max_y());

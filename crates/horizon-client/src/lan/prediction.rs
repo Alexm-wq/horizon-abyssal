@@ -2758,6 +2758,16 @@ mod tests {
             velocity: [0.04, -0.08, 0.0],
         };
         assert!(is_gross_air_fly(&air, 0.25));
+        // The real-client trace rose at roughly flight speed while remaining airborne. Its
+        // vertical movement is already gross even before the sustained-hover rule is needed.
+        assert!(is_gross_air_fly(
+            &Played {
+                client: [0.0, 1.5, 1.5],
+                off: [0.0, 1.4, 1.4],
+                ..air
+            },
+            0.25
+        ));
         // Upward air fly (+1.0 b/t with +0.9 offset, even with no direction keys).
         assert!(is_gross_air_fly(
             &Played {

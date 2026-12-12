@@ -160,10 +160,11 @@ impl Hub {
     pub(super) fn geometry_changed(&mut self, blocks: &[(i32, i32, i32)], columns: &[(i32, i32)]) {
         let tick = self.ticks;
         if blocks.is_empty() && columns.is_empty()
-            || !self
-                .anticheat
-                .as_deref()
-                .is_some_and(|ac| ac.config.runs(Check::Wall))
+            || !self.anticheat.as_deref().is_some_and(|ac| {
+                ac.config.runs(Check::Wall)
+                    || ac.config.runs(Check::Dig)
+                    || ac.config.runs(Check::Place)
+            })
         {
             return;
         }

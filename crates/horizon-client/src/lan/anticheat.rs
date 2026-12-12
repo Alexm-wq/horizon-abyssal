@@ -34,8 +34,6 @@ mod world;
 
 pub struct Anticheat {
     pub config: Config,
-    /// Blocks the server changed lately, for `dig` and `place`.
-    world: world::Recent,
     /// The thread writing `log`, started at the first flag: the tick only hands it the lines.
     log: Option<LogWriter>,
     /// The players' kicks by check, read from `strikes` at the first kick.
@@ -72,7 +70,6 @@ impl Anticheat {
         Self {
             recorder,
             config,
-            world: world::Recent::default(),
             log: None,
             strikes: None,
             kick_cooldowns: HashMap::new(),

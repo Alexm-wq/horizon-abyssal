@@ -11,7 +11,6 @@ type Level<'a, 'r> = (&'a World, Option<&'a BlockCollisionRegistry<'r>>);
 use horizon_anticheat::world::{self, Hit, Look};
 use horizon_anticheat::{Check, inventory};
 use horizon_protocol::packets::play;
-use std::collections::HashMap;
 
 /// How long, in hub ticks, a block the server changed may still be missing from a client (5 s: a
 /// slow connection's lag, with room for a burst).
@@ -26,22 +25,6 @@ const LOG_FAST: usize = 4;
 /// With `place`'s offset of 5, slot 10.
 const LOG_AIR: usize = 5;
 const LOG_TOTEM: usize = 15;
-
-/// Blocks the server changed lately, for the sight check: a client may not have them yet.
-#[derive(Default)]
-pub struct Recent {
-    blocks: HashMap<[i32; 3], u64>,
-    /// When the map was last cut back.
-    pruned: u64,
-}
-
-impl Recent {
-    fn changed(&self, pos: [i32; 3], now: u64) -> bool {
-        self.blocks
-            .get(&pos)
-            .is_some_and(|&t| now.saturating_sub(t) < UNSEEN)
-    }
-}
 
 /// The unit vector of a block face, as `Direction`'s 3D data values number them.
 fn face(direction: i32) -> Option<[i32; 3]> {
@@ -81,28 +64,21 @@ fn block_text(p: [i32; 3]) -> String {
 
 impl Hub {
     /// The blocks this tick changed, as they go out to the players.
+    #[cfg(test)]
     pub(in crate::lan) fn anticheat_blocks_changed(&mut self, changes: &[(i32, i32, i32)]) {
         let now = self.ticks;
         let Some(ac) = self.anticheat.as_deref_mut() else {
             return;
         };
-        if !(ac.config.runs(Check::Dig) || ac.config.runs(Check::Place)) {
+        if !(ac.config.runs(Check::Wall)
+            || ac.config.runs(Check::Dig)
+            || ac.config.runs(Check::Place))
+        {
             return;
         }
-        let recent = &mut ac.world;
-        if now >= recent.pruned + UNSEEN {
-            recent
-                .blocks
-                .retain(|_, &mut t| now.saturating_sub(t) < UNSEEN);
-            recent.pruned = now;
-        }
-        // A flood of changes (a big redstone build) keeps the newest: older ones are past UNSEEN
-        // sooner than the map fills again.
-        if recent.blocks.len() > 1 << 18 {
-            recent.blocks.clear();
-        }
+        ac.geometry.changes.expire(now);
         for &(x, y, z) in changes {
-            recent.blocks.insert([x, y, z], now);
+            ac.geometry.changes.changed(now, [x, y, z]);
         }
     }
 
@@ -153,9 +129,10 @@ impl Hub {
 
     /// The server changed block `pos` lately: a client may not have it yet.
     fn anticheat_changed_lately(&self, pos: [i32; 3]) -> bool {
+        let since = self.ticks.saturating_sub(UNSEEN - 1);
         self.anticheat
             .as_deref()
-            .is_some_and(|ac| ac.world.changed(pos, self.ticks))
+            .is_some_and(|ac| ac.geometry.changes.since(pos, since))
     }
 
     /// The fewest solid blocks between guest `i`'s eyes and `points` of block `target`, by the
@@ -188,8 +165,9 @@ impl Hub {
             fresh.contains(&(c[0], c[1], c[2])) || blocks.bulk_log.contains(&(c[0] >> 4, c[2] >> 4))
         };
         // Only changes the game made count: a dig or use the server refused changed nothing.
+        let since = now.saturating_sub(UNSEEN - 1);
         let solid = |c: [i32; 3]| {
-            if ac.world.changed(c, now) || unsent(c) || !blocks.loaded(c[0], c[2]) {
+            if ac.geometry.changes.since(c, since) || unsent(c) || !blocks.loaded(c[0], c[2]) {
                 return false;
             }
             let state = blocks.block(c[0], c[1], c[2]);

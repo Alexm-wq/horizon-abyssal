@@ -335,7 +335,7 @@ impl Changes {
 
     /// Whether the block at `pos` was sent at tick `since` or later (or may have been).
     pub fn since(&self, pos: [i32; 3], since: u64) -> bool {
-        self.flooded >= since
+        (self.flooded > 0 && self.flooded >= since)
             || self.blocks.get(&pos).is_some_and(|&at| at >= since)
             || self
                 .columns

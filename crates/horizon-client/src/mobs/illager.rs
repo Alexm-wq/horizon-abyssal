@@ -631,7 +631,9 @@ impl Goal for CrossbowAttack {
         // five ticks inside its radius, and rests while its attack delay
         // runs.
         let needs_to_move = match self.walk_stop_sqr {
-            Some(stop_sqr) => !sees || d2 > stop_sqr,
+            // `closerThan` is strict: the walk stands until the target is
+            // strictly inside the stop range.
+            Some(stop_sqr) => !sees || d2 >= stop_sqr,
             None => (d2 > self.radius_sqr || self.see_time < 5) && self.attack_delay == 0,
         };
         if needs_to_move {
@@ -657,7 +659,9 @@ impl Goal for CrossbowAttack {
                 // the walk target still stands (between the two ranges);
                 // the goal charges only once it need not move.
                 let in_range = match self.walk_stop_sqr {
-                    Some(_) => sees && d2 <= self.radius_sqr,
+                    // `isWithinAttackRange(..., 0)` is `closerThan(range)`:
+                    // strictly inside, so exactly at the range no charge.
+                    Some(_) => sees && d2 < self.radius_sqr,
                     None => !needs_to_move,
                 };
                 if in_range {
@@ -1271,20 +1275,64 @@ mod tests {
     /// it starts charging within the crossbow's range (8) while the walk
     /// target still stands, and the walk stops one block inside that
     /// (`isWithinAttackRange` margin 1), so seven and a half blocks out it
-    /// charges and walks, and six blocks out it stands charging.
+    /// charges and walks, and six blocks out it stands charging. Vanilla's
+    /// `closerThan` is strict at both ends: exactly eight blocks out does
+    /// not charge, and exactly seven still walks (the navigation path is
+    /// still set) — the walk stops only strictly inside seven.
     #[test]
     #[ignore = "daily"]
     fn the_piglin_crossbow_charges_while_walking_in_and_stops_at_seven_blocks() {
-        use crate::mobs::world::{test_player, with_test_world};
-        let ran = with_test_world(&[], |w, types| {
+        use crate::mobs::world::{test_player, with_built_test_world};
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for cx in -1..2 {
+                for cz in -1..2 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for bx in -4..16 {
+                for bz in -4..5 {
+                    world.set(bx, 63, bz, stone).unwrap();
+                }
+            }
+        };
+        let ran = with_built_test_world(&[], build, |w, types| {
             let kind = Arc::new(types.types["minecraft:piglin"].clone());
             let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.on_ground = true;
             m.extra
                 .set_main_hand_stack(Some(ItemStack::new("minecraft:crossbow", 1)));
             m.ai.target = Some(Who::Player);
             let mut goal = crossbow_goal(1.0, 8.0);
             let mut test_level = crate::health::TestLevel::new(0);
+            // Exactly eight blocks out: `closerThan(8)` is false, so no
+            // charge yet, but the walk target stands — a navigation path
+            // to the player is taken. (This first tick is the one that
+            // calls `nav_move_to_entity`.)
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(8.5, 64.0, 0.5)));
+            m.ai.seen_cache = vec![(Who::Player, true)];
             let mut events = Vec::new();
+            goal.tick(
+                &mut m,
+                &mut Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                },
+            );
+            assert_eq!(
+                goal.state,
+                Crossbow::Uncharged,
+                "exactly eight blocks is not closerThan(8): no charge"
+            );
+            assert!(
+                m.ai.nav.path.is_some(),
+                "the walk target stands at eight blocks"
+            );
             // Seven and a half blocks out: inside the charge range, outside
             // the walk-stop range.
             let mut w = w.clone();
@@ -1303,7 +1351,26 @@ mod tests {
                 Crossbow::Charging,
                 "charging starts at 7.5 blocks"
             );
-            assert!(goal.path_delay > 0, "the walk target still stands");
+            assert!(m.ai.nav.path.is_some(), "the walk target still stands");
+            // Exactly seven blocks out: `closerThan(7)` is false, so the
+            // walk target still stands (stopping it would clear the path).
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(7.5, 64.0, 0.5)));
+            m.ai.seen_cache = vec![(Who::Player, true)];
+            let mut events = Vec::new();
+            goal.tick(
+                &mut m,
+                &mut Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                },
+            );
+            assert_eq!(goal.state, Crossbow::Charging, "still charging");
+            assert!(
+                m.ai.nav.path.is_some(),
+                "exactly seven blocks is not closerThan(7): the walk stands"
+            );
             // Six blocks out: the walk stops (the goal rests it), charging
             // goes on.
             let mut w = w.clone();
@@ -1319,7 +1386,7 @@ mod tests {
                 },
             );
             assert_eq!(goal.state, Crossbow::Charging, "still charging");
-            assert_eq!(goal.path_delay, 0, "the walk stopped inside seven blocks");
+            assert!(m.ai.nav.path.is_none(), "the walk stopped inside seven blocks");
         });
         assert!(ran, "vanilla data is missing");
     }

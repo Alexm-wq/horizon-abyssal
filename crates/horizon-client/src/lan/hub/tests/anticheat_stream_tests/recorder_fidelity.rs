@@ -114,10 +114,13 @@ fn turn(bench: &mut Bench) -> Option<Over> {
     }
     if let Some(over) = over {
         if excused {
-            bench
-                .hub
-                .guests
-                .update(0, |g| g.replay.as_deref_mut().unwrap().excuse());
+            // As the game: movement's counts alone leave the replay judging.
+            if over.ticks > 0 || over.gross > 0 {
+                bench
+                    .hub
+                    .guests
+                    .update(0, |g| g.replay.as_deref_mut().unwrap().excuse());
+            }
         } else {
             let replay = bench.hub.guests[0].replay.as_deref().unwrap();
             let (agreed, boundary) = (replay.agreed(), replay.blatant_boundary());

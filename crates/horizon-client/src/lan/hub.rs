@@ -2740,8 +2740,9 @@ impl Hub {
             self.pending_logouts
                 .retain(|_, guard| guard.strong_count() != 0);
         }
-        self.anticheat_tick(ctx.tick_rate);
+        let timer = self.anticheat_tick(ctx.tick_rate);
         let mut events = self.begin_payload_poll();
+        events.extend(timer);
         self.finish_fake_kicks(&mut events);
         self.expire_arrivals(&mut events);
         let mut credits = Vec::new();
@@ -4868,6 +4869,7 @@ impl Hub {
                     self.guests.update(i, |g| {
                         g.loaded = true;
                         g.loading = false;
+                        g.anticheat.movement.level_loading = false;
                         g.load_timeout = 0;
                         events.push(HostEvent::PlayerLoaded(conn));
                     });
@@ -4893,13 +4895,16 @@ impl Hub {
                     // sent (used up by it): nothing is queued for the rest, or with no listener.
                     // Without a listener the ledger is still kept, so one listening later is not
                     // fed stale pings.
-                    let answers_a_ping = self.guests.get(i).is_some_and(|g| {
+                    let sent = self.guests.get(i).and_then(|g| {
                         g.pings
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .answered(p.id, std::time::Instant::now())
+                            .answered_sent(p.id, std::time::Instant::now())
                     });
-                    if self.pong_listened && answers_a_ping {
+                    if let Some(sent) = sent {
+                        self.anticheat_answered(i, sent);
+                    }
+                    if self.pong_listened && sent.is_some() {
                         events.push(HostEvent::Pong { conn, id: p.id });
                     }
                 }
@@ -4911,6 +4916,13 @@ impl Hub {
                 S::Attack(p) => {
                     if !self.anticheat_attack(i, p.id, events) {
                         self.geometry_heard(i, p.id);
+                        if self.attack_slows_attacker(i, p.id) {
+                            self.guests.update_nameless(i, |g| {
+                                if let Some(record) = g.record.as_mut() {
+                                    record.attacked();
+                                }
+                            });
+                        }
                         events.push(HostEvent::Packet(conn, Box::new(S::Attack(p))));
                         *held = self.move_queued(i);
                     }
@@ -5105,6 +5117,17 @@ impl Hub {
                         main.map(|s| &s.item) != g.offhand.as_ref().map(|s| &s.item)
                     };
                     self.guests.update(i, |g| {
+                        let spear = g
+                            .inventory
+                            .get(g.selected)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|s| s.item.ends_with("_spear"));
+                        if stab
+                            && spear
+                            && let Some(record) = g.record.as_mut()
+                        {
+                            record.attacked();
+                        }
                         let stops = p.action == 6 || (p.action == 7 && swapped(g));
                         if g.heard_use.is_some() && stops {
                             g.heard_use = None;
@@ -6145,6 +6168,9 @@ impl Hub {
                 // ClientboundRespawnPacket.KEEP_ALL_DATA.
                 keep: 3,
             }));
+            // ClientPacketListener.handleRespawn: the client loads the level before it sends a
+            // position again (`sendChanges`), and says when (ServerboundPlayerLoadedPacket).
+            g.anticheat.movement.level_loading = true;
         });
         // Its chunks, queues and entities left behind, or kept as a viewed level (arismoko/horizon#3716).
         self.leave_level(i, &left);

@@ -142,6 +142,10 @@ pub struct ClientTick {
     /// What the server made of the tick's last use ([`Record::judged`]): the slowdown of the item
     /// it started (the speed, and whether it stops a sprint), none where it started none.
     pub slowed: Option<(f32, bool)>,
+    /// The tick's packets attacked (ServerboundAttackPacket, a STAB): a sprint or knockback hit
+    /// slows the attacker before its tick moves (`Player.causeExtraKnockback`), which the replay
+    /// doesn't play. Not kept in windows.
+    pub attacked: bool,
 }
 
 /// A player's last client ticks.
@@ -322,6 +326,11 @@ impl Record {
 
     /// ServerboundUseItemPacket `sequence`: a use of an item the server starts for it starts in the
     /// tick being heard, before its move. What it slows, the game says ([`Self::judged`]).
+    /// The client attacked in the tick being heard ([`ClientTick::attacked`]).
+    pub fn attacked(&mut self) {
+        self.current.attacked = true;
+    }
+
     pub fn used(&mut self, sequence: i32) {
         self.note(|| Op::Used(sequence));
         self.used = Some(self.ended);

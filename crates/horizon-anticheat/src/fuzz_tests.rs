@@ -481,62 +481,160 @@ fn the_balance_stays_a_number_at_the_edges() {
     }
 }
 
-/// A client a few percent faster than the clock (a timer cheat that stays small), with the
-/// thresholds the check gets once trusted (`setback = 2`, `alert = 5`, `kick = 20`) and the hub's
-/// count of one flag per ten seconds, weighing 2: counted once it is `tolerance_ms` and a tick
-/// ahead, sent back at once, and kicked within eight minutes from 3% up: a level rises by 2 for
-/// each ten seconds with a flag and decays by 1 in them, however many flags the ten seconds held,
-/// so 15% takes as long as 3%. Below 2% the level never rises. Printed with `--nocapture`.
+/// A client a few percent faster than the clock (a timer cheat that stays small), with the timer's
+/// default thresholds, 80 ms each way give or take 40, at 60 frames a second: from 1.1 times as
+/// fast it is kicked within 30 s, from 1.03 within 3 minutes, from 1.02 within 5; at 1.01 times, a
+/// slower clock than any game's, never in 20 minutes. Printed with `--nocapture`.
 #[test]
-fn a_slightly_sped_up_client_is_sent_back_within_seconds_and_kicked_within_minutes() {
-    let mut config = Config::default();
-    (config.timer.setback, config.timer.alert, config.timer.kick) = (2.0, 5.0, 20.0);
-    for factor in [1.01, 1.02, 1.03, 1.05, 1.10, 1.15] {
-        let mut b = Balance::default();
+fn a_sped_up_client_is_kicked_within_seconds_to_minutes() {
+    use crate::timer::sim::{Model, counted, rand};
+    let config = Config::default();
+    for (factor, within) in [
+        (1.01_f64, None),
+        (1.02, Some(300.0)),
+        (1.03, Some(180.0)),
+        (1.05, Some(90.0)),
+        (1.10, Some(30.0)),
+        (1.15, Some(25.0)),
+        (1.30, Some(15.0)),
+        (1.50, Some(12.0)),
+        (3.00, Some(10.0)),
+    ] {
+        let (mut a, mut b) = (rand(factor.to_bits()), rand(factor.to_bits() + 1));
+        let flags = counted(Model {
+            seconds: 1200.0,
+            down: &mut |_| 40.0 + 80.0 * a(),
+            up: &mut |_| 40.0 + 80.0 * b(),
+            speed: &mut |_| factor,
+            frame: &mut |_| 1000.0 / 60.0,
+            work: &mut |_| 5.0,
+            catch_up: u32::MAX,
+            answer: 0.0,
+        });
         let mut player = Player::default();
-        let (mut owed, mut flags, mut counted) = (0.0, 0u32, 0u32);
-        let (mut first, mut kicked, mut peak) = (None, None, 0.0_f32);
-        for tick in 0..20 * 1200u64 {
-            b.elapse(50.0, &config.timer);
-            owed += factor;
-            while owed >= 1.0 {
-                owed -= 1.0;
-                if b.tick_end(20.0, &config.timer).is_none() {
-                    continue;
-                }
-                flags += 1;
-                if !b.take_flag_window() {
-                    continue;
-                }
-                counted += 1;
-                let verdict = player.flag(&config, Check::Timer, 2.0, tick);
-                peak = peak.max(verdict.vl);
-                first.get_or_insert((tick, verdict.setback));
-                if verdict.kick {
-                    kicked.get_or_insert(tick);
-                }
-            }
-            if kicked.is_some() {
+        let (mut first, mut kicked) = (None, None);
+        for (at, surplus) in flags {
+            let tick = (at / 50.0) as u64;
+            let verdict = player.flag(
+                &config,
+                Check::Timer,
+                crate::timer::Clock::weight(surplus),
+                tick,
+            );
+            first.get_or_insert(at / 1000.0);
+            if verdict.kick {
+                kicked = Some(at / 1000.0);
                 break;
             }
         }
-        let seconds = |tick: u64| tick as f64 / 20.0;
-        println!(
-            "timer {factor}: first counted at {:?} s, {flags} flags, {counted} counted, level {peak:.1} at most, kicked at {:?} s",
-            first.map(|(tick, _)| seconds(tick)),
-            kicked.map(seconds)
-        );
-        let (at, sent_back) = first.expect("counted");
-        let due = (config.timer.tolerance_ms + 50.0) / (factor - 1.0) / 1000.0;
+        println!("timer {factor}: first counted at {first:?} s, kicked at {kicked:?} s");
+        match within {
+            Some(most) => assert!(
+                kicked.is_some_and(|s| s <= most),
+                "{factor}: kicked at {kicked:?} s, not within {most} s"
+            ),
+            None => assert_eq!(kicked, None, "{factor}"),
+        }
+    }
+}
+
+/// A client twice as fast that answers no pings and holds its packets for 25 s at a time: each
+/// batch's surplus weighs over the seconds after it, and it is kicked within 40 s.
+#[test]
+fn a_withholding_client_sending_long_batches_is_kicked() {
+    use crate::timer::sim::{Model, counted};
+    let config = Config::default();
+    let flags = counted(Model {
+        seconds: 120.0,
+        down: &mut |_| 80.0,
+        up: &mut |t: f64| (t / 25_000.0).floor() * 25_000.0 + 25_000.0 - t + 80.0,
+        speed: &mut |_| 2.0,
+        frame: &mut |_| 1000.0 / 60.0,
+        work: &mut |_| 5.0,
+        catch_up: u32::MAX,
+        answer: f64::INFINITY,
+    });
+    let mut player = Player::default();
+    let kicked = flags.into_iter().find_map(|(at, surplus)| {
+        let weight = crate::timer::Clock::weight(surplus);
+        let verdict = player.flag(&config, Check::Timer, weight, (at / 50.0) as u64);
+        verdict.kick.then_some(at / 1000.0)
+    });
+    assert!(kicked.is_some_and(|s| s <= 40.0), "kicked at {kicked:?} s");
+}
+
+/// A client that answers every second ping at once and holds the others 28.95 s (within the 30 s
+/// ledger, landing on the same tick ahead of the fresh answer), sending a held answer before each
+/// tick end, banking at 0.6× for 80 s and then speeding up: out-of-order answers are ignored, so
+/// it cannot bank and is kicked within 15 s of speeding up.
+#[test]
+fn a_client_holding_old_answers_for_a_burst_is_kicked() {
+    use crate::timer::Clock;
+    let config = Config::default();
+    let (down, up, hold, bank_ms, end_ms) = (80.0, 80.0, 28_950.0, 80_000.0, 140_000.0);
+    for factor in [1.2_f64, 2.0] {
+        let mut clock = Clock::default();
+        let mut player = Player::default();
+        let mut pings = Vec::new();
+        let mut t = 0.0;
+        while t < end_ms {
+            pings.push(t + 5.0);
+            t += 50.0;
+        }
+        // Even pings answered at once; odd pings held 29 s and sent ahead of fresh answers.
+        let mut sent: Vec<(f64, Option<f64>)> = Vec::new();
+        let (mut frame, mut previous, mut owed) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut next_even, mut next_odd) = (0usize, 1usize);
+        while frame < end_ms {
+            while next_odd < pings.len() && pings[next_odd] + down + hold <= frame {
+                sent.push((frame + up, Some(pings[next_odd])));
+                next_odd += 2;
+            }
+            while next_even < pings.len() && pings[next_even] + down <= frame {
+                sent.push((frame + up, Some(pings[next_even])));
+                next_even += 2;
+            }
+            let speed = if frame < bank_ms { 0.6 } else { factor };
+            owed += (frame - previous) * speed / 50.0;
+            let ticks = owed.floor();
+            owed -= ticks;
+            for _ in 0..ticks as u32 {
+                sent.push((frame + up, None));
+            }
+            previous = frame;
+            frame += 1000.0 / 60.0;
+        }
+        let mut next = 0usize;
+        let mut previous = 0.0;
+        let mut kicked = None;
+        let mut start = 0.0;
+        while start < end_ms {
+            if let Some(surplus) = clock.elapse(start - previous) {
+                let verdict = player.flag(
+                    &config,
+                    Check::Timer,
+                    Clock::weight(surplus),
+                    (start / 50.0) as u64,
+                );
+                if verdict.kick {
+                    kicked = Some((start - bank_ms) / 1000.0);
+                    break;
+                }
+            }
+            previous = start;
+            while next < sent.len() && sent[next].0 <= start {
+                match sent[next].1 {
+                    Some(ping_sent) if start - ping_sent <= 30_000.0 => clock.pong(ping_sent),
+                    Some(_) => {}
+                    None => clock.tick_end(start, 20.0),
+                }
+                next += 1;
+            }
+            start += 50.0;
+        }
         assert!(
-            sent_back && seconds(at) <= due + 1.0,
-            "{factor}: {} s",
-            seconds(at)
-        );
-        assert_eq!(
-            kicked.is_some_and(|tick| seconds(tick) <= 480.0),
-            factor >= 1.03,
-            "{factor}"
+            kicked.is_some_and(|s| (0.0..=15.0).contains(&s)),
+            "{factor}: kicked {kicked:?} s after speed-up"
         );
     }
 }

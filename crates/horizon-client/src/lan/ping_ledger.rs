@@ -5,9 +5,11 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Most pings kept per guest; the oldest goes when a new one comes. The server's own ping at the
-/// end of each tick (20 a second) shares the ledger with a mod's, and a slow client has a second
-/// of them outstanding.
-pub const MAX_PENDING: usize = 64;
+/// end of each tick (20 a second) shares the ledger with a mod's, and a client whose upload is
+/// backed up answers them late, up to the keep-alive timeout ([`EXPIRY`]): the timer's clock
+/// needs those answers matched (`horizon_anticheat::timer::Clock`). 30 s of the server's own,
+/// and room for a mod's.
+pub const MAX_PENDING: usize = 640;
 /// How long a ping may wait for its answer: the keep-alive timeout.
 pub const EXPIRY: Duration = Duration::from_secs(30);
 
@@ -29,14 +31,14 @@ impl PingLedger {
     /// An answer numbered `id` arrived at `now`: whether it answers a ping still waiting. That ping
     /// is used up, so the same answer again is not.
     pub fn answered(&mut self, id: i32, now: Instant) -> bool {
+        self.answered_sent(id, now).is_some()
+    }
+
+    /// [`Self::answered`], with when the ping it answers went out.
+    pub fn answered_sent(&mut self, id: i32, now: Instant) -> Option<Instant> {
         self.expire(now);
-        match self.sent.iter().position(|(sent, _)| *sent == id) {
-            Some(at) => {
-                self.sent.remove(at);
-                true
-            }
-            None => false,
-        }
+        let at = self.sent.iter().position(|(sent, _)| *sent == id)?;
+        self.sent.remove(at).map(|(_, sent)| sent)
     }
 
     fn expire(&mut self, now: Instant) {

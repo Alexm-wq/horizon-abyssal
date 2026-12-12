@@ -236,6 +236,12 @@ impl Game<'_> {
             guests: &host.hub.guests,
         };
         let (excused, seen) = excuse::judge(over.as_ref(), &live, firework, recording);
+        // What an excused turn still counts: what the client's packets say, and its pushes when
+        // nothing near could have taken them.
+        let kept = over
+            .as_ref()
+            .filter(|_| excused)
+            .map(|o| o.movement.excused(excuse::entities_only(o, &live, firework)));
         if let Some(seen) = seen
             && let Some(recorder) = host
                 .hub
@@ -249,11 +255,20 @@ impl Game<'_> {
             return;
         };
         if excused {
-            let _ = host.hub.update_guest(conn, |g| {
-                if let Some(replay) = g.replay.as_deref_mut() {
-                    replay.excuse();
+            // Only ticks that landed off move the replay's excuse: `movement`'s counts alone
+            // (ahead of the replay, a partial push) leave the other checks judging.
+            if over.ticks > 0 || over.gross > 0 {
+                let _ = host.hub.update_guest(conn, |g| {
+                    if let Some(replay) = g.replay.as_deref_mut() {
+                        replay.excuse();
+                    }
+                });
+            }
+            if let Some(kept) = kept.filter(|k| k.counted()) {
+                for event in host.hub.anticheat_excused_movement(conn, &kept, dim) {
+                    self.lan_log_event(event);
                 }
-            });
+            }
             return;
         }
         let g = host.hub.guest(conn).expect("found above");

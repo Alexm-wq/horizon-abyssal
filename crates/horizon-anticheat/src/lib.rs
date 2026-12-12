@@ -3,7 +3,8 @@
 //! (`horizon_client::lan`) feeds it what players send and carries out what it decides.
 //!
 //! It is on by default, and so is every check, but only the checks that have shown no false positive
-//! act on their own: `combat`, which a vanilla client can't trip, and `ground`, which players who
+//! act on their own: `combat`, which a vanilla client can't trip, `timer`, which counts only ticks a
+//! client on time never sends, and `ground`, which players who
 //! weren't cheating never took near its thresholds on the official server; the others log only until
 //! they have (their `setback`, `alert` and `kick` are 0). `enabled = false` turns the anticheat, or one
 //! check, off. A check that fails *flags* the player: its violation level (VL) rises by the flag's
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod combat;
 pub mod combat_geometry;
+pub mod movement;
 pub mod recorder;
 pub mod shadow;
 pub mod timer;
@@ -158,10 +160,17 @@ macro_rules! checks {
 
 checks! {
     /// Timer: more client ticks than the server's clock allows (a sped-up game). Vanilla's client ends
-    /// every tick with ServerboundClientTickEndPacket, at the server's tick rate; each one spends a tick's
-    /// time from a balance that wall-clock time fills, capped so a pause can't be saved up for a burst.
-    /// It logs only by default; once trusted: `setback = 2`, `alert = 5`, `kick = 20`.
-    timer: Timer => TimerConfig [0.0, 0.0, 0.0, 0.1, 0] {
+    /// every tick with ServerboundClientTickEndPacket, at the server's tick rate, and answers the ping
+    /// that ends each server tick before it runs the ticks its frame owes. The level rises with the
+    /// time its ticks have spent beyond the server's clock, that time never counted as more than
+    /// [`timer::CLOCK_SLACK_MS`] behind the send time of a ping it had answered ([`timer::Clock`]: 1
+    /// for each 80 ms, at most 3 a second), which a client on time never reaches whatever its
+    /// connection does: latency that rises or clears, stalls and their backlog. A client that answers
+    /// no pings is held to [`timer::CLOCK_STALE_MS`] behind the clock. It kicks by default:
+    /// 1.1 times as fast in about 20 s, 1.03 times in about 1.5 minutes. A balance that wall-clock time
+    /// fills, capped so a pause can't be saved up for a burst, also logs a client `tolerance_ms`
+    /// ahead (once every 10 s), with no level.
+    timer: Timer => TimerConfig [0.0, 10.0, 20.0, 0.15, 0] {
         /// How far ahead of the clock, in milliseconds, a client may get before it is flagged.
         tolerance_ms: f64 = 300.0,
         /// The most time, in milliseconds, a quiet connection banks for the ticks that follow (a lag
@@ -237,6 +246,17 @@ checks! {
     aim: Aim => AimConfig [2.0, 5.0, 12.0, 0.5, 0] {
         angle: f64 = 30.0,
         snap: f64 = 45.0,
+    }
+
+    /// Movement: what the replay's ticks show a vanilla client can't do (horizon-client's
+    /// `lan::prediction::movement`): take less than 0.6 of a push the server sent, step higher than
+    /// 0.65 blocks on the ground, or send no position for more than 25 ticks (2 each); and, with
+    /// `speed_acts`, go farther across than its keys allow tick after tick (the blocks it went
+    /// farther). It kicks by default, at a level a client in step never reaches.
+    movement: Movement => MovementConfig [0.0, 4.0, 8.0, 0.25, 0] {
+        /// The speed rule weighs on the level. Off: it keeps a shadow score with the same `kick`
+        /// and `decay`, and writes "would be kicked" lines only ([`movement::State::shadow`]).
+        speed_acts: bool = false,
     }
 }
 
@@ -363,6 +383,10 @@ pub struct Player {
     /// When each check last alerted, in the same milliseconds.
     alerted: [Option<f64>; CHECKS],
     pub timer: timer::Balance,
+    /// The timer's acting rule ([`timer::Clock`]).
+    pub clock: timer::Clock,
+    /// `movement`'s weight not yet flagged, and its speed rule's shadow score.
+    pub movement: movement::State,
     /// The server tick and height where the ground last held the player.
     pub ground: Option<(u64, f64)>,
     /// Where `ground` last dropped a claim of the ground.
@@ -469,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn on_by_default_but_only_combat_ground_and_attack_geometry_act() {
+    fn on_by_default_but_only_combat_timer_ground_movement_and_attack_geometry_act() {
         let c = Config::from_server_toml("[server]\nport = 25565\n").unwrap();
         assert_eq!(c, Config::default());
         for &check in Check::ALL {
@@ -480,7 +504,13 @@ mod tests {
                 acts,
                 matches!(
                     check,
-                    Check::Combat | Check::Ground | Check::Reach | Check::Wall | Check::Aim
+                    Check::Combat
+                        | Check::Timer
+                        | Check::Ground
+                        | Check::Reach
+                        | Check::Wall
+                        | Check::Aim
+                        | Check::Movement
                 ),
                 "{}",
                 check.name()

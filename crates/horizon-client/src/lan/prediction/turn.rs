@@ -93,7 +93,7 @@ pub fn turn(
         };
         return (None, turned);
     };
-    if (over.ticks == 0 && over.gross == 0) || turn.waiting {
+    if (over.ticks == 0 && over.gross == 0 && !over.movement.counted()) || turn.waiting {
         return (None, turned);
     }
     (Some(over), turned)

@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 
 pub mod excuse;
 pub mod launch;
+pub mod movement;
 pub mod record;
 pub mod turn;
 pub mod window;
@@ -76,6 +77,8 @@ pub struct Over {
     pub gross_from: Option<[f64; 3]>,
     /// Worst gross tick in this catch-up, for logging.
     pub gross_worst: Option<Played>,
+    /// The `movement` check's rules on these ticks ([`movement`]).
+    pub movement: movement::MovementOver,
 }
 
 /// The blocks a player may go faster than the replay on the ground with no direction key told
@@ -415,6 +418,7 @@ pub struct Replay {
     air_hover_ticks: u8,
     /// Whether this replay has already used its one bounded unseen-change excuse chain.
     unseen_excused: bool,
+    movement: movement::Movement,
     /// What is left of the backlog ticks it may excuse, in [`LAG_COST`]s.
     pub(crate) lag_credit: u32,
     /// The excuse in force (`drift`) is a backlog's: the ticks it covers are paid from the credit.
@@ -477,6 +481,7 @@ impl Replay {
             gross_quiet: 0,
             air_hover_ticks: 0,
             unseen_excused: false,
+            movement: Default::default(),
             lag_credit: LAG_CREDIT,
             lag_drift: false,
             launch: None,
@@ -502,6 +507,7 @@ impl Replay {
         };
         let mut replay = Self::new(server, &restart).dressed(record);
         replay.excuse();
+        replay.movement = movement::Movement::lost_history();
         replay
     }
 
@@ -655,6 +661,7 @@ impl Replay {
             while let Some(&&(sent, change)) = changes.peek()
                 && tick.seen.is_some_and(|seen| sent <= seen)
             {
+                self.movement.pushed(change, self.body.velocity);
                 self.apply(change, record.worn(self.applied, change), server);
                 self.applied += 1;
                 changes.next();
@@ -838,6 +845,13 @@ impl Replay {
                     self.gross_from = None;
                 }
             }
+            let judged = !exempted && self.drift == 0;
+            let heard = movement::Heard {
+                position: tick.position.is_some(),
+                attacked: tick.attacked,
+                burst: new > 1,
+            };
+            self.judge_movement(&played, heard, judged, &mut over);
             // A launch from the ground: vanilla's lift ends the client's ground, and a client that
             // keeps it slows on the push's tick as on the ground. The tick after it takes the
             // client's velocity, that tick alone.
@@ -947,11 +961,17 @@ impl Replay {
     /// client never said STOP: its LocalPlayer.aiStep started the sprint again, which takes the sprint
     /// key held, or forward pressed again (a double tap). Without either it would have stopped and
     /// said so: one that sprints on is played walking, until it holds the key or says STOP.
+    ///
+    /// A sprint said with the backward key held and not the forward one is played walking too
+    /// ([`movement::Movement::backward_sprint`]).
     fn sprints(&mut self, tick: &ClientTick, keys: Keys) -> bool {
         let restarted = tick.sprinting && self.claimed && !self.body.sprinting;
         self.claimed = tick.sprinting;
         let forward = std::mem::replace(&mut self.forward, keys.direction()[1] > 1.0e-5);
-        tick.sprinting && (!restarted || keys.sprint || !forward)
+        let backward = self
+            .movement
+            .backward_sprint(tick.sprinting, keys, &self.body);
+        tick.sprinting && (!restarted || keys.sprint || !forward) && !backward
     }
 
     /// Plays `tick` again. `server` is the server's copy of the player, for what the server decides
@@ -1450,6 +1470,7 @@ mod tests {
     mod corpus;
     mod fuzz;
     mod lag_credit;
+    mod movement_rules;
     mod rejoin;
     mod stealth;
     mod windows;
@@ -1534,6 +1555,12 @@ mod tests {
         /// Ticks `.0 .. .1` arrive together: the server plays them all at tick `.1`, in one
         /// catch-up, as it does when its tick lags the client's.
         burst: Option<(usize, usize)>,
+        /// The client takes the push a tick before the record says it saw it (a mob's knockback
+        /// sent ahead of the tick's ping).
+        push_early: bool,
+        /// The client attacks on this tick with a sprinting hit: its own speed across is cut to
+        /// 0.6 (`Player.causeExtraKnockback`).
+        attack_at: Option<usize>,
         /// Ticks `.0 .. .1` are never played, and the record keeps fewer than the gap: at tick `.1`
         /// the replay can't catch up and starts again ([`Replay::rebased`]) where the client is.
         gap: Option<(usize, usize)>,
@@ -1580,6 +1607,8 @@ mod tests {
                 glider: false,
                 teleport: None,
                 burst: None,
+                push_early: false,
+                attack_at: None,
                 gap: None,
                 blocks: Vec::new(),
                 attributes: None,
@@ -1681,9 +1710,22 @@ mod tests {
                 if push.heard {
                     record.changed(tick, Change::Velocity(velocity));
                 }
-                if push.taken {
+                if push.taken && !run.push_early {
                     client.velocity = Vec3::new(velocity[0], velocity[1], velocity[2]);
                 }
+            }
+            // The client handles the push before the ping of the tick that sent it.
+            if let Some(push) = push
+                .as_ref()
+                .filter(|p| run.push_early && p.taken && p.tick == i + 1)
+            {
+                let v = horizon_protocol::buf::LpVec3::quantize(push.velocity);
+                client.velocity = Vec3::new(v[0], v[1], v[2]);
+            }
+            if run.attack_at == Some(i) {
+                record.attacked();
+                client.velocity.x *= 0.6;
+                client.velocity.z *= 0.6;
             }
             if let Some((_, sprint)) = run_attributes.filter(|&(at, _)| at == i) {
                 record.changed(tick, Change::Attributes { sprint });
@@ -2526,6 +2568,43 @@ mod tests {
                 step.over
             );
         }
+    }
+
+    /// A held packet burst does not hide a server motion update: the client that takes the
+    /// knockback stays in step through the catch-up, while one that ignores it is counted once
+    /// when the burst is played.
+    #[test]
+    fn a_held_burst_keeps_knockback_detection() {
+        let push = |taken| Push {
+            tick: 25,
+            velocity: [0.3, 0.42, -0.5],
+            heard: true,
+            excused: false,
+            taken,
+        };
+        let run = Run {
+            burst: Some((20, 35)),
+            ..Run::walk()
+        };
+        let Some(clean) = steps_in(run, |_, _, honest| honest, Some(push(true))) else {
+            return;
+        };
+        assert!(
+            clean.iter().all(|step| step.over == Over::default()),
+            "clean client during a held burst"
+        );
+
+        let run = Run {
+            burst: Some((20, 35)),
+            ..Run::walk()
+        };
+        let Some(ignored) = steps_in(run, |_, _, honest| honest, Some(push(false))) else {
+            return;
+        };
+        assert!(
+            ignored.iter().any(|step| step.over.ticks > 0),
+            "anti-knockback was not counted after the held burst"
+        );
     }
 
     /// A push the server never sent (a riptide, excused) takes a falling client up while the replay

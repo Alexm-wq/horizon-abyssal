@@ -78,6 +78,62 @@ pub fn excuses(
     (loading && !over.moved) || firework || fall_flying || glided || surroundings()
 }
 
+/// Whether an entity of `kind` is solid to a player's move (`Entity.canBeCollidedWith`): it can
+/// stop a push or hold a player up as a block does.
+fn solid(kind: &str) -> bool {
+    matches!(kind, "minecraft:shulker" | "minecraft:happy_ghast")
+        || kind.ends_with("_boat")
+        || kind.ends_with("_raft")
+}
+
+/// When only entities and players near the player excuse its turn ([`judge`]), none of them solid:
+/// how many there are. Such an entity moves a player only by `Entity.push`, across and by little
+/// ([`super::movement::ENTITY_PUSH`] each), so a turn they excuse still counts its steps, and its
+/// pushes that fell short by more than all of them could make up
+/// ([`super::movement::MovementOver::excused`]). A melee hit always has its attacker near.
+pub fn entities_only(over: &Over, live: &Live, firework: bool) -> Option<u32> {
+    let g = live.g;
+    only_entities(over, live, g.loading, firework, gliding(g))
+}
+
+/// [`entities_only`] on any [`Surroundings`], with the player's loading screen, firework and glide.
+pub fn only_entities(
+    over: &Over,
+    live: &impl Surroundings,
+    loading: bool,
+    firework: bool,
+    gliding: bool,
+) -> Option<u32> {
+    if loading || firework || gliding || excuses(over, false, false, false, || false) {
+        return None;
+    }
+    let at = live.at();
+    let previous = live.previous();
+    let slack = slack(std::array::from_fn(|i| at[i] - previous[i]));
+    let (cx, cz) = ((at[0].floor() as i32) >> 4, (at[2].floor() as i32) >> 4);
+    let unloaded = (-1..=1).any(|dx| (-1..=1).any(|dz| !live.has_chunk((cx + dx, cz + dz))));
+    if unloaded
+        || live.any_unsent(|b| near(at, b, slack))
+        || live.any_piston(|p| near(at, p, slack))
+    {
+        return None;
+    }
+    let own = live.own();
+    let (mut solid_near, mut crowd) = (false, 0_u32);
+    live.any_entity(|e| {
+        if entity_moves(e, own, at, slack) {
+            solid_near |= solid(e.kind);
+            crowd += 1;
+        }
+        false
+    });
+    live.any_player(|o| {
+        crowd += u32::from(player_moves(o, at, slack));
+        false
+    });
+    (!solid_near).then_some(crowd)
+}
+
 /// Whether guest `g` glides as the excuse counts it: the server's flag, or the window after a
 /// glide's landing the server saw (`glide_landing`), while a vanilla client glides on until the
 /// server's flag reaches it.
@@ -588,5 +644,74 @@ mod tests {
         assert!(!surroundings(&kept), "the rules can't see what decided");
         assert!(Verdict::Rerun.surroundings(&kept));
         assert!(Verdict::Recorded.surroundings(&kept));
+    }
+
+    /// Only entities near: a melee hit's push that the client dropped still counts, unless a crowd
+    /// of them could have pushed it as far or something solid stands near; anything else that
+    /// excuses a turn (a block not sent, a missing chunk, a glide) keeps it all excused.
+    #[test]
+    fn a_push_near_entities_counts_unless_they_could_have_made_it_up() {
+        use crate::lan::prediction::movement::MovementOver;
+        let at = [8.5, 64.0, 8.5];
+        let window = |entities: Vec<(i32, &'static str, [f64; 3])>| Excuse::<&str> {
+            at,
+            previous: at,
+            own: 1,
+            loading: false,
+            firework: false,
+            fall_flying: false,
+            riptide: 0,
+            chunks: u32::MAX,
+            unsent: Vec::new(),
+            pistons: Vec::new(),
+            entities,
+            players: Vec::new(),
+            cut: false,
+            surroundings: false,
+            excused: false,
+        };
+        let over = |short: f64| Over {
+            movement: MovementOver {
+                pushes: 1,
+                push_short: short,
+                steps: 1,
+                ..MovementOver::default()
+            },
+            ..Over::default()
+        };
+        let husk = |id: i32, dx: f64| (id, "minecraft:husk", [at[0] + dx, at[1], at[2]]);
+        let crowd = only_entities(&over(0.4), &window(vec![husk(2, 1.2)]), false, false, false);
+        assert_eq!(crowd, Some(1));
+        let kept = over(0.4).movement.excused(crowd);
+        assert_eq!((kept.pushes, kept.steps), (1, 1), "one husk");
+        let six = (2..8).map(|id| husk(id, 0.4)).collect();
+        let crowd = only_entities(&over(0.4), &window(six), false, false, false);
+        assert_eq!(over(0.4).movement.excused(crowd).pushes, 0, "six husks");
+        let boat = window(vec![husk(2, 1.2), (3, "minecraft:oak_boat", at)]);
+        assert_eq!(
+            only_entities(&over(0.4), &boat, false, false, false),
+            None,
+            "a boat"
+        );
+        let mut unsent = window(vec![husk(2, 1.2)]);
+        unsent.unsent.push([8, 64, 9]);
+        assert_eq!(
+            only_entities(&over(0.4), &unsent, false, false, false),
+            None,
+            "a block"
+        );
+        let glide = only_entities(&over(0.4), &window(vec![husk(2, 1.2)]), false, false, true);
+        assert_eq!(glide, None, "a glide");
+        // Whatever excused it, what the packets say stays.
+        let packets = Over {
+            movement: MovementOver {
+                unsent: 1,
+                sprints: 1,
+                ..MovementOver::default()
+            },
+            ..Over::default()
+        };
+        let kept = packets.movement.excused(None);
+        assert_eq!((kept.unsent, kept.sprints), (1, 1));
     }
 }

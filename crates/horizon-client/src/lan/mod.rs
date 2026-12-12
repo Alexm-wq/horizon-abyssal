@@ -11,6 +11,7 @@ pub mod announced_channels;
 pub mod config_payloads;
 pub use advancements::ServerAdvancements;
 pub mod anticheat;
+mod anticheat_movement;
 pub mod arrivals;
 pub mod attributes;
 mod biome_resend;

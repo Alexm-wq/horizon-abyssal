@@ -1018,7 +1018,10 @@ pub fn play(
             _ => false,
         };
         // As the game does with a turn it excuses.
-        if now_excused && let Some(replay) = replay.as_deref_mut() {
+        if now_excused
+            && now.as_ref().is_some_and(|o| o.ticks > 0 || o.gross > 0)
+            && let Some(replay) = replay.as_deref_mut()
+        {
             replay.excuse();
         }
         again.push(Again {

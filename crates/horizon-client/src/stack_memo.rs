@@ -50,7 +50,15 @@ fn slot_of(stack: &ItemStack) -> usize {
 /// enchantment lists of the same levels in a different order as equal (vanilla keeps them in a map), but a patch
 /// built from the stack lists them in the stack's order, so the order is compared here too.
 pub fn same_stack(kept: &ItemStack, stack: &ItemStack) -> bool {
+    let default_selected = horizon_items::item_data::BundleSelected::default().0;
+    let kept_selected = kept
+        .data()
+        .map_or(default_selected, |d| d.bundle_selected.0);
+    let stack_selected = stack
+        .data()
+        .map_or(default_selected, |d| d.bundle_selected.0);
     kept == stack
+        && kept_selected == stack_selected
         && match (kept.data(), stack.data()) {
             (Some(a), Some(b)) => {
                 a.enchantments == b.enchantments && a.stored_enchantments == b.stored_enchantments

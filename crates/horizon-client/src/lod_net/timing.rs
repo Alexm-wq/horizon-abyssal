@@ -81,6 +81,8 @@ pub struct Report {
     pub ignored: u64,
     /// Replies held back for a connection with a long backlog, summed over polls.
     pub busy: u64,
+    /// Queued tiles refused without a sample: the player had left them behind.
+    pub dropped: u64,
 }
 impl Report {
     pub fn starting_at(now: Instant) -> Self {
@@ -92,6 +94,7 @@ impl Report {
             refused: 0,
             ignored: 0,
             busy: 0,
+            dropped: 0,
         }
     }
     /// Log the summary when [`INTERVAL`] has passed and anything happened.
@@ -111,11 +114,13 @@ impl Report {
         let worked = worked();
         let busy =
             worked.sample.total.as_secs_f64() / (elapsed.as_secs_f64() * workers as f64) * 100.0;
-        if self.total.count + worked.hits + self.full + self.refused + self.ignored > 0 {
+        if self.total.count + worked.hits + self.full + self.refused + self.ignored + self.dropped
+            > 0
+        {
             log::info!(
                 "[far] {:.0}s: sent {} ({} cached, {:.1}/s) | queue ms {} | sample ms {} | \
                  worker busy {busy:.0}% | tick wait ms {} | queued to sent ms {} | \
-                 refused: {} slots full, {} other; {} ignored; {} held for backlog | {workers} workers, {allowed} allowed",
+                 refused: {} slots full, {} other; {} ignored; {} held for backlog | {workers} workers, {allowed} allowed | {} dropped unsampled",
                 elapsed.as_secs_f64(),
                 self.total.count,
                 worked.hits,
@@ -128,6 +133,7 @@ impl Report {
                 self.refused,
                 self.ignored,
                 self.busy,
+                self.dropped,
             );
         }
         *self = Self::starting_at(now);

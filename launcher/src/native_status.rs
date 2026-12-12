@@ -393,7 +393,13 @@ pub fn untracked(home: &Path) -> Vec<Installed> {
 
 /// Reports names as packages are read. Switches are settled after all ids are known.
 pub fn untracked_reporting(home: &Path, mut found: impl FnMut(&str)) -> Vec<Installed> {
-    let tracked = crate::browser::installed::Installed::load(home);
+    let tracked = match crate::browser::installed::Installed::load(home) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("{e}");
+            return Vec::new();
+        }
+    };
     let native = listed(home)
         .into_iter()
         .map(|path| (native_mods::INSTALLED, path));

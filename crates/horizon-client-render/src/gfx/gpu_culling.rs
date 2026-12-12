@@ -753,7 +753,7 @@ impl Records {
         self.records.clear();
         self.free.clear();
         self.first_free = 0;
-        self.dirty = Vec::new();
+        self.dirty.clear();
         self.all_dirty = false;
         self.page_sections.clear();
         self.fading = 0;
@@ -794,7 +794,7 @@ impl Records {
         }
         if self.dirty.len() >= DIRTY_LIMIT {
             self.all_dirty = true;
-            self.dirty = Vec::new();
+            self.dirty.clear();
         } else {
             self.dirty.push(id);
         }
@@ -1058,17 +1058,32 @@ impl BoxTest {
     /// Its bind group: the parameters, then the test list (`counts`), the
     /// origins, the stamps (`runs`) and the records.
     fn bind(&self, device: &wgpu::Device, buffers: [&wgpu::Buffer; 5]) -> wgpu::BindGroup {
-        let entries = [0, 9, 10, 11, 12]
-            .into_iter()
-            .zip(buffers)
-            .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding,
-                resource: buffer.as_entire_binding(),
-            });
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffers[0].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: buffers[1].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: buffers[2].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: buffers[3].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: buffers[4].as_entire_binding(),
+            },
+        ];
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("GPU culling occlusion test"),
             layout: &self.layout,
-            entries: &entries.collect::<Vec<_>>(),
+            entries: &entries,
         })
     }
 }

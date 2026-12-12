@@ -94,7 +94,7 @@ ServerPlayer.loadAndSpawnEnderPearl	port	crates/horizon-client/src/game/network/
 ServerPlayer.placeEnderPearlTicket	port	crates/horizon-client/src/ticket_levels.rs::ChunkTickets::add_ender_pearl	TicketType.ENDER_PEARL of radius 2 (level 31), 40 ticks once its chunk has loaded, never saved, keeps its level active
 ServerPlayer.setExperiencePoints	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::change_experience	/xp set points
 ServerPlayer.setExperienceLevels	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::change_experience	/xp set levels
-ServerPlayer.onLeaveCombat	skip:other		the client ignores ClientboundPlayerCombatEnd
+ServerPlayer.onLeaveCombat	port	crates/horizon-client/src/game/items/combat.rs::Game::recheck_combat	the end packet (duration from combat_start/combat_end) goes to the fighting player's connection; at death it waits for removal in guest_respawn
 ServerPlayer.playShoulderEntityAmbientSound	port	crates/horizon-client/src/game/mobs/shoulders.rs::Game::play_shoulder_entity_ambient_sound	a parrot that is not Silent chirps or imitates a mob within 20 blocks, one tick in 200, from handle_shoulder_entities
 ServerPlayer.respawnEntityOnShoulder	port	crates/horizon-client/src/game/mobs/shoulders.rs::Game::remove_entities_on_shoulder
 ServerPlayer.trackStartFallingPosition	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::tick_marks	the fall start and the lava ride feed `DistanceTrigger` (`fall_from_height`, `ride_entity_in_lava`)

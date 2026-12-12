@@ -209,7 +209,7 @@ impl Game<'_> {
     /// `MaceItem.getAttackDamageBonus` against `victim`: 4 per block for the
     /// first three blocks fallen, 2 for the next five, 1 after that, plus
     /// `smash_damage_per_fallen_block` (Density) for every block.
-    pub(super) fn smash_damage_bonus(&mut self, victim: &str) -> f32 {
+    pub(super) fn smash_damage_bonus(&mut self, victim: &str, origin: Option<[f64; 3]>) -> f32 {
         if !self.smash_attack() {
             return 0.0;
         }
@@ -235,6 +235,8 @@ impl Game<'_> {
                 .as_ref()
                 .map(|p| (p.fall_distance, p.fall_flying)),
             items: Some(world_items!(self)),
+            // `Enchantment.damageContext`: ORIGIN is the victim's position.
+            origin,
             ..Default::default()
         };
         stack_smash_damage(
@@ -335,6 +337,12 @@ impl Game<'_> {
                 _ => "minecraft:player_attack",
             }),
             items: Some(world_items!(self)),
+            // `Enchantment.damageContext`: ORIGIN is the victim's position.
+            origin: Some([
+                self.mobs[index].position.x,
+                self.mobs[index].position.y,
+                self.mobs[index].position.z,
+            ]),
             ..Default::default()
         };
         let enchantments = &world_stations!(self).enchantments;
@@ -551,6 +559,7 @@ impl Game<'_> {
             return;
         };
         let smash = self.smash_attack();
+        let victim_origin = victim.map(|v| [v.position.x, v.position.y, v.position.z]);
         let on_ground = victim.is_some_and(|v| v.on_ground);
         if smash
             && let Some(fall) = self.mace_smash_self(on_ground)
@@ -566,7 +575,7 @@ impl Game<'_> {
         if self.res.items().weapon_damage(&stack).is_some() {
             self.award_stat("used", &stack.item, 1);
         }
-        self.post_attack_bursts(&stack, "minecraft:player");
+        self.post_attack_bursts(&stack, "minecraft:player", victim_origin);
         // MaceItem.postHurtEnemy
         if smash && let Some(p) = self.player.as_mut() {
             p.fall_distance = 0.0;
@@ -590,7 +599,11 @@ impl Game<'_> {
         if self.res.items().weapon_damage(&stack).is_some() {
             self.award_stat("used", &stack.item, 1);
         }
-        self.post_attack_bursts(&stack, "minecraft:armor_stand");
+        self.post_attack_bursts(
+            &stack,
+            "minecraft:armor_stand",
+            Some([center.x, center.y, center.z]),
+        );
         // MaceItem.postHurtEnemy
         if self.smash_attack()
             && let Some(p) = self.player.as_mut()

@@ -243,15 +243,18 @@ impl Hook {
     fn cast(
         id: u32,
         eye: Vec3,
+        feet: Vec3,
         rotation: (f32, f32),
         enchantments: &horizon_items::enchant::Enchantments,
         rod: &ItemStack,
         level_random: &mut LevelRandom,
         entity_random: &mut EntityRandom,
     ) -> Self {
-        // FishingRodItem.use: the angler is THIS_ENTITY in both effects.
+        // FishingRodItem.use: the angler is THIS_ENTITY in both effects,
+        // with ORIGIN the angler's position (`entityContext`).
         let ctx = horizon_items::enchant::EffectContext {
             this: Some("minecraft:player"),
+            origin: Some([feet.x, feet.y, feet.z]),
             ..Default::default()
         };
         let lure = (enchantments
@@ -619,6 +622,7 @@ impl Game<'_> {
             let hook = Hook::cast(
                 self.next_entity,
                 eye,
+                p.position,
                 (self.yaw, self.pitch),
                 &world_stations!(self).enchantments,
                 stack,
@@ -2466,6 +2470,7 @@ mod tests {
 
         let hook = Hook::cast(
             1,
+            Vec3::ZERO,
             Vec3::ZERO,
             (0.0, 0.0),
             &enchantments,

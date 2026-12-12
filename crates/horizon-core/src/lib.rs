@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arm_pose;
+pub mod background_writes;
 pub mod biome;
 pub mod bounding_box;
 pub mod carving;

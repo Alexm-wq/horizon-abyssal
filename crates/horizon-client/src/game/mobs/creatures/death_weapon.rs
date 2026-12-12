@@ -115,8 +115,21 @@ impl Game<'_> {
                 .map(|m| m.kind.id.clone()),
             None => None,
         };
+        // `Enchantment.damageContext`: ORIGIN is the victim's position.
+        let origin = match who {
+            Who::Player => self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
+            Who::Mob(id) => self
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| [m.position.x, m.position.y, m.position.z]),
+        };
         let ctx = horizon_client::enchant::EffectContext {
             this: victim,
+            origin,
             attacker: attacker_kind.as_deref(),
             direct_attacker: Some(if trident {
                 "minecraft:trident"

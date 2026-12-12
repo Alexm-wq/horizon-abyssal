@@ -58,10 +58,7 @@ pub struct Profile {
 /// `ByteBufCodecs.GAME_PROFILE_PROPERTIES`.
 fn read_properties(r: &mut Reader) -> Result<Vec<crate::packets::login::Property>> {
     use crate::buf::Codec;
-    let n = r.count(16)?;
-    (0..n)
-        .map(|_| crate::packets::login::Property::read(r))
-        .collect()
+    r.collect(16, crate::packets::login::Property::read)
 }
 fn write_properties(p: &[crate::packets::login::Property], w: &mut Writer) {
     use crate::buf::Codec;
@@ -535,8 +532,9 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
         RESOLVABLE_PROFILE => Value::Profile(read_profile(r)?),
         PARTICLES => {
             let n = r.count(65536)?;
-            let mut list = Vec::with_capacity(n.min(64));
+            let mut list = r.vec_for(n)?;
             for _ in 0..n {
+                Reader::grow_charged(&mut list, n);
                 list.push(Particle::read(r)?);
             }
             Value::Particles(list)
@@ -626,6 +624,15 @@ impl Codec<Vec<(u8, i32, Value)>> for EntityData {
         for (index, kind, value) in v {
             // Written for an older client: its serializer ids, and nothing it has no serializer for.
             let wire = match ids::active() {
+                // A player's shoulder parrot for 1.21.8 and older: the compound tag that serializer 16 reads.
+                Some((_, ids::Way::Down))
+                    if matches!(*index, SHOULDER_LEFT_MARK | SHOULDER_RIGHT_MARK) =>
+                {
+                    w.u8(if *index == SHOULDER_LEFT_MARK { 19 } else { 20 });
+                    w.varint(COMPOUND_TAG_ID);
+                    w.nbt(&shoulder_parrot(value));
+                    continue;
+                }
                 Some((ids, ids::Way::Down)) => match ids.entity_data_serializer.down(*kind) {
                     Some(wire) => wire,
                     None => continue,
@@ -642,6 +649,27 @@ impl Codec<Vec<(u8, i32, Value)>> for EntityData {
 
 /// ItemEntity.DATA_ITEM (after the eight Entity data entries).
 pub const ITEM_ENTITY_ITEM: u8 = 8;
+
+/// Player.DATA_SHOULDER_LEFT and DATA_SHOULDER_RIGHT are 19 and 20 in the pinned layout. Through 1.21.8 a client reads
+/// them as compound tags (serializer 16), so step_1_21_8 moves them to these indexes, which no entity data reaches, and
+/// [`EntityData::write`] writes each one as that compound. Until then the value stays an optional variant, which is
+/// what the pinned encoder and decoder between the two steps read.
+pub const SHOULDER_LEFT_MARK: u8 = 0xFE;
+pub const SHOULDER_RIGHT_MARK: u8 = 0xFD;
+/// COMPOUND_TAG's serializer id through 1.21.8: 16 in the registration orders of 1.20.2, 1.20.4, 1.21.4 and 1.21.8.
+const COMPOUND_TAG_ID: i32 = 16;
+
+/// The compound 1.21.8 reads a shoulder parrot as, from its optional variant (`Value::Id`: 0 for none, else the variant
+/// plus one): `{id: "minecraft:parrot", Variant: variant}`, or an empty compound for none.
+fn shoulder_parrot(value: &Value) -> Tag {
+    match value {
+        Value::Id(variant) if *variant > 0 => Tag::compound([
+            ("id", Tag::String("minecraft:parrot".into())),
+            ("Variant", Tag::Int(*variant - 1)),
+        ]),
+        _ => Tag::Compound(Default::default()),
+    }
+}
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
 impl crate::retained::OwnedHeap for Value {
@@ -849,6 +877,39 @@ mod tests {
         };
         assert_eq!(back.len(), 2);
         assert_eq!(back[1].1, serializer::RESOLVABLE_PROFILE);
+    }
+
+    #[test]
+    fn a_shoulder_parrot_is_written_as_the_compound_1_21_8_reads() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let data = vec![
+            (
+                SHOULDER_LEFT_MARK,
+                serializer::OPTIONAL_UNSIGNED_INT,
+                Value::Id(2),
+            ),
+            (
+                SHOULDER_RIGHT_MARK,
+                serializer::OPTIONAL_UNSIGNED_INT,
+                Value::Id(0),
+            ),
+        ];
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+            EntityData::write(&data, &mut w);
+        }
+        // Left: index 19, serializer 16, then the compound with its keys in order (Variant before id): Variant 1
+        // (the variant 2 less one), id "minecraft:parrot" (16 bytes), and the end tag. Right: index 20, serializer
+        // 16, an empty compound (its end tag only).
+        let mut want: Vec<u8> = vec![19, 16, 0x0a, 0x03, 0x00, 0x07];
+        want.extend_from_slice(b"Variant");
+        want.extend_from_slice(&[0, 0, 0, 1, 0x08, 0x00, 0x02]);
+        want.extend_from_slice(b"id");
+        want.extend_from_slice(&[0x00, 0x10]);
+        want.extend_from_slice(b"minecraft:parrot");
+        want.extend_from_slice(&[0x00, 20, 16, 0x0a, 0x00, 0xff]);
+        assert_eq!(w.data, want);
     }
 
     #[test]

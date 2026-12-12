@@ -375,6 +375,23 @@ async fn metadata_never_follows_an_insecure_redirect() {
         assert!(redirect_target(&secure, target).is_err());
     }
 }
+
+#[test]
+fn an_initial_plain_http_url_is_refused_before_any_request() {
+    let engine = Downloader::new(config()).unwrap();
+    for url in [
+        "http://example.invalid/version.json",
+        "http://maven.example/org/x.jar",
+        "ftp://example.invalid/x",
+    ] {
+        let error = run(engine.metadata(url, &AtomicBool::new(false))).unwrap_err();
+        assert!(error.contains("HTTPS"), "{url}: {error}");
+    }
+    // Loopback http stays fetchable: every fixture server above serves on it.
+    assert!(crate::proxy::secure_url("http://127.0.0.1:8130/file"));
+    assert!(crate::proxy::secure_url("https://example.invalid/file"));
+}
+
 #[tokio::test]
 #[ignore = "daily"]
 async fn missing_or_malformed_hashes_never_reuse_cache_or_start_a_request() {

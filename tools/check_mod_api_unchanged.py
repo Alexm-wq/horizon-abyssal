@@ -447,16 +447,17 @@ def added_parts_modules(base_root, head_root, diff, base_revision=None):
         return set()
     source = Path("crates/horizon-mod-api/src/parts")
     for name in modules:
+        module_path = source / f"{name}.rs"
         if base_revision:
             try:
-                git("cat-file", "-e", f"{base_revision}:{source / f'{name}.rs'}")
+                git("cat-file", "-e", f"{base_revision}:{module_path.as_posix()}")
             except RuntimeError:
                 pass
             else:
                 return set()
-        elif (Path(base_root) / source / f"{name}.rs").exists():
+        elif (Path(base_root) / module_path).exists():
             return set()
-        if not (Path(head_root) / source / f"{name}.rs").is_file():
+        if not (Path(head_root) / module_path).is_file():
             return set()
     return modules
 

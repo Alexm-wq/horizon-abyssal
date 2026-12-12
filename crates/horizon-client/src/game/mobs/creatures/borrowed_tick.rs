@@ -139,18 +139,25 @@ impl Game<'_> {
         let mut dispatch_panic = None;
         let mut pushes = std::mem::take(state.pushes);
         let original_len = snapshot.len();
-        let mut keep = vec![true; original_len];
-        let mut grid =
-            horizon_client::mobs::seen_grid::SeenGrid::new(snapshot.iter().map(|s| s.bounds));
+        let mut keep = std::mem::take(&mut self.creatures.tick_keep);
+        keep.clear();
+        keep.resize(original_len, true);
+        let mut grid = std::mem::take(&mut self.creatures.tick_grid);
+        grid.rebuild(snapshot.iter().map(|s| s.bounds));
         // Snapshot slots stay stable even if a full-host listener removes an
         // earlier row or adds a new one. Only that rare boundary needs a map
         // from stable identities to the owning list's current positions.
         let mut positions: Option<horizon_client::fast_hash::FxHashMap<u32, usize>> = None;
-        let mut index = horizon_client::fast_hash::FxHashMap::<u32, u32>::default();
-        let mut villager_slots = Vec::new();
+        let mut index = std::mem::take(&mut self.creatures.tick_index);
+        index.clear();
+        index.reserve(original_len);
+        let mut villager_slots = std::mem::take(&mut self.creatures.tick_villager_slots);
+        villager_slots.clear();
         let mut village = horizon_client::mobs::village_index::VillageIndex::default();
-        let mut solid_slots = Vec::new();
-        let mut species_slots = horizon_client::mobs::species_slots::SpeciesSlots::new(&snapshot);
+        let mut solid_slots = std::mem::take(&mut self.creatures.tick_solid_slots);
+        solid_slots.clear();
+        let mut species_slots = std::mem::take(&mut self.creatures.tick_species_slots);
+        species_slots.rebuild(&snapshot);
         for (i, s) in snapshot.iter().enumerate() {
             index.entry(s.id).or_insert(i as u32);
             if s.may_block_mobs() {
@@ -191,11 +198,12 @@ impl Game<'_> {
                 let nearest = super::super::natural_spawning::NearestPlayers::new(&players);
                 // All but the snapshot is the same for every mob of the tick, so
                 // build it once: the player view and the teams scan every UUID.
-                self.leash_boats = self
-                    .boats
-                    .iter()
-                    .map(super::super::boat_leads::boat_state)
-                    .collect();
+                self.leash_boats.clear();
+                self.leash_boats.extend(
+                    self.boats
+                        .iter()
+                        .map(super::super::boat_leads::boat_state),
+                );
                 self.stand_targets = self.armor_stand_targets();
                 let mut base = self.mob_world_base(&[]);
                 // Install the shared observer only on the per-mob view below; keeping the
@@ -754,8 +762,7 @@ impl Game<'_> {
                     let reclassified = snapshot[slot].species != fresh.species;
                     snapshot[slot] = fresh;
                     if reclassified {
-                        species_slots =
-                            horizon_client::mobs::species_slots::SpeciesSlots::new(&snapshot);
+                        species_slots.rebuild(&snapshot);
                     }
                     snapshot[slot].alive &= kept;
                     snapshot[slot].removed |= !kept;
@@ -898,7 +905,7 @@ impl Game<'_> {
             }
             villager_slots.clear();
             village = horizon_client::mobs::village_index::VillageIndex::default();
-            species_slots = horizon_client::mobs::species_slots::SpeciesSlots::new(&snapshot);
+            species_slots.rebuild(&snapshot);
             solid_slots.clear();
             for (slot, s) in snapshot.iter().enumerate() {
                 if s.species == Species::Villager {
@@ -908,8 +915,7 @@ impl Game<'_> {
                     solid_slots.push(slot as u32);
                 }
             }
-            grid =
-                horizon_client::mobs::seen_grid::SeenGrid::new(snapshot.iter().map(|s| s.bounds));
+            grid.rebuild(snapshot.iter().map(|s| s.bounds));
             positions = Some(current);
             if let Some(writes) = self.world.path_writes.as_mut() {
                 path_writes.append(writes);
@@ -944,7 +950,7 @@ impl Game<'_> {
                 }
             }
             if positions.is_none() {
-                let mut flags = keep.into_iter();
+                let mut flags = keep.iter().copied();
                 mobs.retain(|_| flags.next().unwrap_or(true));
             } else {
                 mobs.retain(|m| {
@@ -971,6 +977,12 @@ impl Game<'_> {
         } else {
             self.native_lifecycle.entity_sections.ticked = section_moves;
         }
+        self.creatures.tick_keep = keep;
+        self.creatures.tick_grid = grid;
+        self.creatures.tick_index = index;
+        self.creatures.tick_villager_slots = villager_slots;
+        self.creatures.tick_solid_slots = solid_slots;
+        self.creatures.tick_species_slots = species_slots;
         *state.pushes = pushes;
         *state.mobs = mobs;
         *state.snapshot = snapshot;

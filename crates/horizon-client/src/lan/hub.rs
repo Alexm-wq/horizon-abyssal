@@ -418,6 +418,8 @@ pub struct Hub {
     /// The active world session rule definitions.
     pub rule_registry: Arc<crate::gamerules::RuleRegistry>,
     pub ticks: u64,
+    /// The tick the players' views were last compared (`update_retention`).
+    views_checked: u64,
     /// `Level.soundSeedGenerator`: a fresh `nextLong` per `playSound`.
     pub(super) sound_seeds: Mutex<LegacyRandom>,
     pub(super) sound_order: Mutex<super::sound_order::SoundOrder>,
@@ -877,6 +879,7 @@ impl Hub {
             sync,
             rule_registry: crate::gamerules::rule_registry(),
             ticks: 0,
+            views_checked: u64::MAX,
             sound_seeds: Mutex::new(crate::random_source::create()),
             sound_order: Mutex::default(),
             immediate_respawn: false,
@@ -1114,6 +1117,75 @@ impl Hub {
                 .max(g.view_distance)
         })
     }
+    /// The areas of this level the players are sent: each placed (or held) player's view, and the
+    /// areas of those looking at it from another level.
+    fn level_areas(&self) -> Vec<super::chunk_cache::Area> {
+        let dimension = &self.config.dimension;
+        let mut areas = Vec::new();
+        for (i, g) in self.guests.iter().enumerate() {
+            if self.watches(g) {
+                areas.push((i, g.center.unwrap_or_else(|| g.view_chunk()), self.reach(g)));
+            } else if g.views_level(dimension)
+                && let Some(view) = g.viewed.views.get(dimension)
+            {
+                areas.extend(
+                    view.sources
+                        .iter()
+                        .map(|&(centre, reach)| (i, centre, reach)),
+                );
+            }
+        }
+        areas
+    }
+
+    /// Tell the chunk encoder which columns two or more players are sent: what is sent there may
+    /// be sent again, and nothing else is kept. Once a tick.
+    pub(in crate::lan) fn update_retention(&mut self) {
+        use super::chunk_cache::{Gate, Policy};
+        let policy = Policy::get();
+        if policy.legacy || policy.gate != Gate::Overlap {
+            self.encoder.set_retain_wire(self.guests.len() > 1);
+            return;
+        }
+        if self.views_checked == self.ticks {
+            return;
+        }
+        self.views_checked = self.ticks;
+        let mut areas = self.level_areas();
+        let zones = super::chunk_cache::overlap_zones(&mut areas);
+        // The players behind the zones size the caches' budget (a crowd's overlap is every pair
+        // of it, so the count is made once the zones are many, from the areas).
+        let sharing = if zones.is_empty() {
+            0
+        } else if areas.len() > 256 {
+            areas.len()
+        } else {
+            super::chunk_cache::overlapping_players(&areas)
+        };
+        super::chunk_cache::set_overlapping(sharing);
+        self.encoder.set_zones(zones);
+    }
+
+    /// Once a tick: age the chunk caches, and now and then record how they and the players'
+    /// views stand (`HORIZON_CHUNK_STATS`).
+    fn maintain_chunk_caches(&mut self) {
+        self.encoder.maintain();
+        super::conn::sweep_shared_frames();
+        if super::chunk_cache::Policy::get().stats_every != 0 && self.ticks.is_multiple_of(20) {
+            let stats = super::chunk_cache::stats();
+            let areas = self.level_areas();
+            stats.guests.store(self.guests.len(), Ordering::Relaxed);
+            stats.guests_overlapping.store(
+                super::chunk_cache::overlapping_players(&areas),
+                Ordering::Relaxed,
+            );
+            let queued: usize = self.guests.iter().map(|g| g.sender.queued().1).sum();
+            stats.queued_bytes.store(queued, Ordering::Relaxed);
+            stats.peak_queued_bytes.fetch_max(queued, Ordering::Relaxed);
+            super::chunk_cache::log_if_due();
+        }
+    }
+
     /// Where the far ring reads the level in place from: its saves, before each of its ticks.
     pub fn far_level(&mut self, save: &Arc<crate::save::SaveDir>) {
         if let Some(far) = self.far.as_mut() {
@@ -2898,6 +2970,7 @@ impl Hub {
 
     /// After every level: `PlayerList.tick`.
     pub fn end_tick(&mut self) {
+        self.maintain_chunk_caches();
         // PlayerList.tick: UPDATE_LATENCY once `++sendAllPlayerInfoIn > 600`,
         // so on the 601st tick, then every 601. On every other tick the list of latencies is not
         // gathered (a read of every guest's row, for a list that would be dropped unread).
@@ -3254,11 +3327,11 @@ impl Hub {
                 }
             }
         }
-        // In solo singleplayer there is only one receiver, so retaining encoded
-        // wire sections and heightmaps across sends only duplicates chunk RAM.
-        // Update before the empty-batch return so a departing guest releases the
-        // multiplayer cache even if the remaining player stands still.
-        self.encoder.set_retain_wire(self.guests.len() > 1);
+        // Encoded sections and heightmaps are kept across sends only while two players' views
+        // overlap: one receiver, or players far apart, would only fill RAM with them. Update
+        // before the empty-batch return so that the original rule's departing guest releases
+        // the multiplayer cache even if the remaining player stands still.
+        self.update_retention();
         if batches.is_empty() {
             return;
         }
@@ -3338,15 +3411,18 @@ impl Hub {
             })
             .into_iter()
             .zip(&columns.uses)
-            .map(|(body, &uses)| {
-                if uses == 1 {
+            .zip(chunks)
+            .map(|((body, &uses), chunk)| {
+                // Shared also when another player is, or will be, sent the column: its frame
+                // is compressed once for them all.
+                if uses == 1 && !self.encoder.in_zone((chunk.x, chunk.z)) {
                     super::Body::Owned(body)
                 } else {
                     super::Body::shared(body)
                 }
             })
             .collect();
-        self.encoder.clear_batch_wire();
+        self.encoder.clear_batch_wire(chunks);
         for (i, taken, far, batch) in batches {
             let g = &self.guests[i];
             let keys = taken

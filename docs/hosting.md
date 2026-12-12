@@ -402,9 +402,23 @@ works every 5 seconds, back to all of them. Between 45 and 50 ms it stays as it 
 once the ticks run a little longer, and the threads settle at the number the ticks can bear. A request is checked as it arrives and a tile
 leaves the moment it is sampled, neither waiting for a tick; a tile past the
 distance or over a player's limits is refused, and a client that keeps breaking the limits is disconnected.
+A player's waiting tiles are sampled nearest to where the player is now first, and one the player has left behind
+(a /tp, a new level) before a thread comes to it is refused without a sample.
 A tile is the same for every player in its level, so the server keeps the tiles it sampled in memory (up to
-32 MiB, about 4,000 tiles; the least recently asked for go first) and answers the next player who asks for one
-with it: players looking at the same land cost one sample, even when they ask while it is being sampled. Vanilla clients never hear of it. Start the server with
+32 MiB, about 2,500 tiles; the least recently asked for go first) and answers the next player who asks for one
+with it: players looking at the same land cost one sample, even when they ask while it is being sampled.
+`horizon-lod-memory-mb` under `[properties]` sets the 32. A full pass of one player's 256 chunks is about 3,500
+tiles and 46 MB, so a player who joins after another has finished finds the memory holding only the far end of it;
+a server that wants the next player served from memory raises it past that (64 holds a pass: the CPU it
+saves is about a second a player, since a tile the memory has dropped is cheap, below). A tile in memory shows the
+saved chunks as they were when it was sampled, until the memory pushes it out.
+Most of what a tile costs is the world generator, whose samples the server keeps on disk in each level's
+folder (`dimensions/<namespace>/<level>/horizon_lod/`, the folder single player keeps its far terrain in too): a
+restarted server answers from there, and so does a tile the memory has dropped, at a seventh of the CPU of a new
+sample, and one tile takes about 3 KB (10 MB for a pass of 256 chunks). The folder is emptied when the world's seed, its
+generator settings or data packs, or this build of Horizon change, and held to 512 MiB a level: past it the file
+written longest ago goes first (`horizon-lod-disk-mb` under `[properties]` sets the 512; 0 keeps nothing). Saved chunks are not in it: they are laid over a
+sample as the tile is made, so builds show as before, and a damaged file only costs a new sample. Vanilla clients never hear of it. Start the server with
 `HORIZON_FAR_TIMING=1` and it logs a `[far]` line every 10 seconds while tiles are served: tiles sent, how long
 they waited in the queue, took to sample, and waited to be sent (a player's connection with a backlog waits, as does one
 that just changed level), how busy each thread was and how many may work now. The console also says when that number changes.

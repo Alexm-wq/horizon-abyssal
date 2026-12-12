@@ -1736,6 +1736,13 @@ pub fn main() -> horizon_client::Result<()> {
                     }
                 }
             }
+            // `ServerEntity.sendChanges` (`ChunkMap.tick`) after the entity
+            // ticks, as production runs it after the creature phase: the
+            // shared invisibility flag follows the effects only now, so a
+            // goal next tick reads the flag as of this sync.
+            for m in &mut mobs {
+                horizon_client::mobs::ai::update_data_before_sync(m);
+            }
             mobs.extend(born);
             mobs.extend(added);
             for e in &heart_events {

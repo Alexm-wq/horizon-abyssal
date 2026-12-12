@@ -199,7 +199,7 @@ pub enum Event {
 /// The play ingress byte budget. Bundle staging (raw payloads and decoded
 /// packets between delimiters) is charged against what is still free here
 /// before it is accepted, so staging cannot grow past the connection budget.
-const INGRESS_BUDGET: usize = 96 << 20;
+const INGRESS_BUDGET: usize = horizon_protocol::buf::MAX_PACKET_HEAP;
 
 fn event_channel() -> (ingress::Producer<Event>, ingress::Consumer<Event>) {
     event_channel_with_capacity(INGRESS_BUDGET)

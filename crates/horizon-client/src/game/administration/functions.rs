@@ -214,7 +214,8 @@ impl PreparedFunctionCall {
 
 /// The world's pack stack: the built-in pack (unless disabled), the packs
 /// of `<world>/datapacks` and the resources root's feature packs, with the
-/// enabled ids from `datapacks.json` (`PackRepository.reload`).
+/// enabled ids the world's saved selection makes (`PackRepository.reload`,
+/// `MinecraftServer.configurePackRepository`).
 pub(super) struct PackStack {
     pub builtin: Option<DataPack>,
     pub(super) content: DataPack,
@@ -275,11 +276,38 @@ pub(super) fn pack_stack(
     enabled_features: &[String],
     additional: &[Arc<DataPack>],
 ) -> PackStack {
-    let builtin = (!vanilla_disabled)
-        .then(|| DataPack::from_source("vanilla".into(), builtin_source.clone()));
+    let saved = horizon_client::save::data_pack_selection(world_root);
+    pack_stack_with(
+        world_root,
+        resources,
+        builtin_source,
+        content_source,
+        saved.as_ref(),
+        Some(vanilla_disabled),
+        enabled_features,
+        additional,
+    )
+}
+/// [`pack_stack`] for the `saved` selection (`WorldDataConfiguration.dataPacks`). Without
+/// `vanilla_disabled` the built-in pack is on as `configurePackRepository` decides for `saved`
+/// ([`datapack::vanilla_selected`]).
+pub(super) fn pack_stack_with(
+    world_root: &std::path::Path,
+    resources: &std::path::Path,
+    builtin_source: &horizon_assets::resource_source::ResourceSource,
+    content_source: &horizon_assets::resource_source::ResourceSource,
+    saved: Option<&datapack::Selection>,
+    vanilla_disabled: Option<bool>,
+    enabled_features: &[String],
+    additional: &[Arc<DataPack>],
+) -> PackStack {
     let packs = super::pack_finders::data_repository(world_root, resources, additional);
     let (enabled, below_vanilla) =
-        datapack::enabled_ids_with_below(world_root, &packs, enabled_features);
+        datapack::enabled_ids_with_below(saved, &packs, enabled_features);
+    let vanilla_disabled =
+        vanilla_disabled.unwrap_or_else(|| !datapack::vanilla_selected(saved, &enabled, &packs));
+    let builtin = (!vanilla_disabled)
+        .then(|| DataPack::from_source("vanilla".into(), builtin_source.clone()));
     PackStack {
         content: DataPack::from_source("horizon-content".into(), content_source.clone()),
         builtin,
@@ -436,8 +464,16 @@ enum PackLoad {
 impl Game<'_> {
     // ---- loading -----------------------------------------------------------
 
-    fn datapack_settings_path(&self) -> std::path::PathBuf {
-        self.world_root.join("datapacks.json")
+    /// The selection a pack load starts from: `/reload`'s is the one the server runs with
+    /// (`ReloadCommand.discoverNewPacks` reads `worldData.getDataConfiguration()`), a world
+    /// open's is the world's saved one (level.dat's `DataPacks`). An older Horizon's
+    /// `datapacks.json` stands for either while it is there.
+    fn saved_pack_selection(&self, mode: PackLoad) -> Option<datapack::Selection> {
+        if mode == PackLoad::Reload && self.fns.loaded {
+            datapack::legacy_selection(&self.world_root).or_else(|| self.level.data_packs.clone())
+        } else {
+            horizon_client::save::data_pack_selection(&self.world_root)
+        }
     }
     /// Discover and load the data packs of the world (once, or on `/reload`).
     pub(super) fn ensure_datapacks(&mut self) {
@@ -500,12 +536,17 @@ impl Game<'_> {
             .as_ref()
             .map_or(&self.pack.data_changes, |root| root.data_changes());
         let additional = super::pack_finders::data_packs(&self.mods);
-        let mut stack = pack_stack(
+        let saved = self.saved_pack_selection(mode);
+        // A `/reload` keeps the built-in pack as the server has it; a world open takes it
+        // from the world's selection.
+        let reload = mode == PackLoad::Reload && self.fns.loaded;
+        let mut stack = pack_stack_with(
             &self.world_root,
             &resources,
             data,
             changes,
-            self.cmds.vanilla_disabled,
+            saved.as_ref(),
+            reload.then_some(self.cmds.vanilla_disabled),
             enabled_features,
             &additional,
         );
@@ -556,7 +597,13 @@ impl Game<'_> {
         self.fns.packs = stack.packs.clone();
         self.fns.enabled = stack.enabled.clone();
         self.fns.below_vanilla = stack.below_vanilla;
+        self.cmds.vanilla_disabled = stack.builtin.is_none();
         self.pack.additional_data = additional.into();
+        // `WorldDataConfiguration(getSelectedPacks(...))` goes into the world data. A world
+        // open's level is not in place yet: `finish_open_world` records it there.
+        if mode != PackLoad::OpenWorld {
+            self.record_pack_selection();
+        }
         // Explicit reloads and fresh world opens both bind the content tables
         // before admission. A library-only load keeps the caller's world tables.
         if mode == PackLoad::OpenWorld {
@@ -691,21 +738,51 @@ impl Game<'_> {
             }
         }
     }
-    fn save_datapack_settings(&self) {
-        let mut disabled: Vec<String> = self
-            .fns
-            .packs
-            .iter()
-            .filter(|p| !self.fns.enabled.contains(&p.id))
-            .map(|p| p.id.clone())
+    /// `MinecraftServer.getSelectedPacks(packRepository, true)`: the selected ids, lowest
+    /// priority first, and every other available one, in id order.
+    fn selected_pack_config(&self) -> datapack::Selection {
+        let enabled = self.selected_packs();
+        let mut disabled: Vec<String> = std::iter::once("vanilla".to_owned())
+            .chain(self.fns.packs.iter().map(|p| p.id.clone()))
+            .filter(|id| !enabled.contains(id))
             .collect();
-        // A disabled built-in pack is recorded as disabled, as a world's packs
-        // are, so the saved selection says it is off.
-        if self.cmds.vanilla_disabled {
-            disabled.insert(0, "vanilla".into());
+        disabled.sort();
+        disabled.dedup();
+        (enabled, disabled)
+    }
+    /// `MinecraftServer.reloadResources` (and `WorldLoader` on a world open):
+    /// `worldData.setDataConfiguration(new WorldDataConfiguration(getSelectedPacks(...)))`, so
+    /// the next save writes the selection to level.dat's `DataPacks`. An older Horizon's
+    /// `datapacks.json` follows it until that save removes the file.
+    pub(super) fn record_pack_selection(&mut self) {
+        if self.remote.is_some() || self.world_root.as_os_str().is_empty() {
+            return;
         }
-        let json = serde_json::json!({"enabled": self.selected_packs(), "disabled": disabled});
-        let _ = std::fs::write(self.datapack_settings_path(), json.to_string());
+        let selection = self.selected_pack_config();
+        let legacy = self.world_root.join(datapack::LEGACY_SELECTION_FILE);
+        if legacy.is_file() {
+            let json = serde_json::json!({"enabled": selection.0, "disabled": selection.1});
+            let _ = std::fs::write(legacy, json.to_string());
+        }
+        self.level.data_packs = Some(selection);
+    }
+    /// A safe-mode load's saved selection: what loaded, with nothing disabled
+    /// (`getSelectedPacks(repo, false)`; the legacy `datapacks.json` beside it
+    /// holds the same until the next save writes level.dat and drops the file),
+    /// so the next normal start finds the world's packs as new ones again.
+    pub(super) fn record_safe_mode_selection(&mut self) {
+        if self.remote.is_some() || self.world_root.as_os_str().is_empty() {
+            return;
+        }
+        self.level.data_packs = Some((self.selected_packs(), Vec::new()));
+    }
+    /// Once level.dat holds the selection the server runs with, an older Horizon's
+    /// `datapacks.json` goes: it would stand for level.dat's `DataPacks` on the next open, and
+    /// vanilla, which never reads it, could change the selection under it.
+    pub(super) fn drop_legacy_pack_selection(&self) {
+        if self.fns.loaded && self.remote.is_none() && self.level.data_packs.is_some() {
+            let _ = std::fs::remove_file(self.world_root.join(datapack::LEGACY_SELECTION_FILE));
+        }
     }
     pub(super) fn sync_function_registries(&mut self, stack: &PackStack) {
         self.sync_schedule_registry();
@@ -1900,7 +1977,7 @@ impl Game<'_> {
         self.fns.enabled = stack.enabled.clone();
         self.fns.below_vanilla = stack.below_vanilla;
         self.pack.additional_data = additional.into();
-        self.save_datapack_settings();
+        self.record_pack_selection();
         self.fns.load_pending = true;
         self.install_world_tables(world);
         self.build_native_commands(&self.level.enabled_features.clone());
@@ -1967,7 +2044,7 @@ mod tests {
     /// `DataPackCommand`'s inserters edit the whole selected list, the
     /// built-in pack included: `first` and `before vanilla` put a pack under
     /// it, where vanilla's own tag still adds its members over the pack's
-    /// `replace`, and the place survives a reload from `datapacks.json`.
+    /// `replace`, and the place survives a reload from the saved selection.
     #[test]
     #[ignore = "daily"]
     fn datapack_enable_places_packs_around_the_vanilla_pack() {
@@ -2000,9 +2077,10 @@ mod tests {
             assert_eq!(game.selected_packs(), ["file/x", "vanilla"]);
             assert_eq!(wool(game), (true, true));
             assert_eq!(
-                datapack::saved_selection(scratch.path()),
-                ["file/x", "vanilla"]
+                game.level.data_packs.as_ref().map(|s| s.0.clone()),
+                Some(["file/x".to_owned(), "vanilla".to_owned()])
             );
+            game.level.write(scratch.path()).unwrap();
             game.reload_datapacks(false, &[]).unwrap();
             assert_eq!(game.selected_packs(), ["file/x", "vanilla"]);
 
@@ -2812,17 +2890,13 @@ mod tests {
                 super::super::native_world_read::block_in_tag(stone, "reload_test:candidate"),
                 old_tag
             );
-            game.save_datapack_settings();
-            let settings = std::fs::read(root.join("datapacks.json")).unwrap();
+            let settings = game.level.data_packs.clone();
             let enabled = game.fns.enabled.clone();
             let context = game.loop_context.clone();
             let generation = game.damage_tag_generation;
             assert!(!game.run_command("datapack disable \"file/candidate\""));
             assert_eq!(game.fns.enabled, enabled);
-            assert_eq!(
-                std::fs::read(root.join("datapacks.json")).unwrap(),
-                settings
-            );
+            assert_eq!(game.level.data_packs, settings);
             assert!(Arc::ptr_eq(&game.loop_context, &context));
             assert_eq!(game.damage_tag_generation, generation);
             assert!(game.items().block_tags["reload_test:candidate"].contains("minecraft:stone"));
@@ -3395,8 +3469,70 @@ mod tests {
         assert_eq!(game.world.game_time, clock);
     }
 
+    /// `MinecraftServer.configurePackRepository` starts from the world's level.dat
+    /// `DataPacks`, and `/datapack` (`reloadResources`' `setDataConfiguration`) puts its
+    /// change, the built-in pack's included, back into the level data the next save writes.
+    #[test]
+    #[ignore = "daily"]
+    fn the_pack_selection_is_level_dats() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::save::{Level, data_pack_selection};
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_owned();
+        let format = horizon_core::version::DATA_PACK_FORMAT;
+        for name in ["a", "b"] {
+            let pack = root.join("datapacks").join(name);
+            std::fs::create_dir_all(&pack).unwrap();
+            let meta = serde_json::json!({"pack": {
+                "description": "fixture",
+                "min_format": [format.0, format.1], "max_format": [format.0, format.1]
+            }});
+            std::fs::write(pack.join("pack.mcmeta"), meta.to_string()).unwrap();
+        }
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        // As vanilla leaves it after `/datapack disable "file/b"`.
+        Level {
+            data_packs: Some((ids(&["vanilla", "file/a"]), ids(&["file/b"]))),
+            ..Level::default()
+        }
+        .write(&root)
+        .unwrap();
+        with_game(|game| {
+            game.world_root = root.clone();
+            game.level = Level::read(&root).unwrap();
+            game.set_allow_commands(true);
+            game.reload_datapacks(false, &[]).unwrap();
+            assert_eq!(game.fns.enabled, ids(&["file/a"]), "file/b stays off");
+            assert!(!game.cmds.vanilla_disabled);
+            assert!(game.run_command("datapack disable \"file/a\""));
+            assert!(game.run_command("datapack enable \"file/b\""));
+            assert!(game.run_command("datapack disable vanilla"));
+            // `getSelectedPacks(repo, true)`: every other available pack is disabled, the
+            // feature packs the world leaves off among them.
+            let selection = (
+                ids(&["file/b"]),
+                ids(&[
+                    "file/a",
+                    "minecart_improvements",
+                    "redstone_experiments",
+                    "trade_rebalance",
+                    "vanilla",
+                ]),
+            );
+            assert_eq!(game.level.data_packs, Some(selection.clone()));
+            game.level.write(&root).unwrap();
+            assert_eq!(data_pack_selection(&root), Some(selection));
+            // The next open: the built-in pack stays off.
+            game.cmds.vanilla_disabled = false;
+            game.level = Level::read(&root).unwrap();
+            game.reload_datapacks(false, &[]).unwrap();
+            assert!(game.cmds.vanilla_disabled);
+            assert_eq!(game.fns.enabled, ids(&["file/b"]));
+        });
+    }
+
     /// Two packs override the same recipe: the later one in the selected
-    /// (`datapacks.json`) order wins, not the later one alphabetically.
+    /// order wins, not the later one alphabetically.
     #[test]
     fn content_overlay_follows_enabled_order() {
         for order in [["file/a", "file/b"], ["file/b", "file/a"]] {

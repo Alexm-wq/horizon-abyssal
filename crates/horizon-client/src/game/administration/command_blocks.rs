@@ -541,31 +541,39 @@ impl Game<'_> {
             let Some(state) = self.block_state_at(pos) else {
                 return false;
             };
-            let source = Source {
-                entity: None,
-                pos: [
-                    f64::from(pos.0) + 0.5,
-                    f64::from(pos.1) + 0.5,
-                    f64::from(pos.2) + 0.5,
-                ],
-                rot: [facing_yaw(state), 0.0],
-                eyes: false,
-                silent: false,
-                store: None,
-                dimension: self.dim,
-                origin_dimension: self.dim,
-                origin_player: false,
-                level: None,
-                block: Some(pos),
-                cart: None,
-            };
             // The mods' `command_block_command`: they may run the line themselves and answer.
             let (run, replies) = self.command_block_command_answer([pos.0, pos.1, pos.2], &command);
             for reply in replies {
                 self.command_block_output(pos, reply);
             }
             let successes = if run {
-                self.run_as_game_master(&command, source)
+                // `BaseCommandBlock.performCommand`: the source is created
+                // inside the guard, and `Name` is only `getName().getString()`.
+                let name = self
+                    .command_block(pos)
+                    .map(|c| Text::plain(&c.name()))
+                    .unwrap_or_default();
+                Self::executing_command_block(name, &command, || {
+                    let source = Source {
+                        entity: None,
+                        pos: [
+                            f64::from(pos.0) + 0.5,
+                            f64::from(pos.1) + 0.5,
+                            f64::from(pos.2) + 0.5,
+                        ],
+                        rot: [facing_yaw(state), 0.0],
+                        eyes: false,
+                        silent: false,
+                        store: None,
+                        dimension: self.dim,
+                        origin_dimension: self.dim,
+                        origin_player: false,
+                        level: None,
+                        block: Some(pos),
+                        cart: None,
+                    };
+                    self.run_as_game_master(&command, source)
+                })
             } else {
                 0
             };
@@ -581,6 +589,32 @@ impl Game<'_> {
             };
         }
         true
+    }
+    /// `BaseCommandBlock.performCommand`'s guard: a command that throws is
+    /// rethrown as a `ReportedException` whose report is titled "Executing
+    /// command block" and carries the block's `Command` and `Name` details
+    /// (`CrashReport.forThrowable`). Horizon's crash flow is its panic hook,
+    /// which snapshots the report details when the panic begins — before
+    /// any `catch_unwind` here can run — so the two details are set before
+    /// the command runs and cleared when it returns normally; on a throw
+    /// they stay for the report the hook already wrote, and the panic
+    /// resumes unchanged. A command that merely fails returns its result
+    /// with no details left behind.
+    pub(super) fn executing_command_block<T>(
+        name: String,
+        command: &str,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        horizon_client::crash::set_detail("Command", command.to_owned());
+        horizon_client::crash::set_detail("Name", name);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(done) => {
+                horizon_client::crash::clear_detail("Command");
+                horizon_client::crash::clear_detail("Name");
+                done
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
     /// `Commands.performPrefixedCommand` for a `BaseCommandBlock`: `command`
     /// from `source` at game master level, and how many of its results
@@ -1296,6 +1330,70 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// `BaseCommandBlock.performCommand`: a command that throws reaches the
+    /// written crash report with `Command` and `Name` (only
+    /// `getName().getString()`) — the panic hook snapshots details when the
+    /// panic begins, so they must be set before the command runs — and the
+    /// throw resumes; a command that merely returns keeps its result and
+    /// clears both details.
+    #[test]
+    fn a_throwing_command_writes_its_name_and_command_to_the_crash_report() {
+        // The detail list is the crash backend's; entering a mod scope is
+        // what installs it outside a running game.
+        let _runtime =
+            mod_platform::content::crash::enter_native_mod(mod_api::content::crash::ModCall {
+                id: "command-block-test",
+                hook: "test",
+                part: None,
+            });
+        horizon_client::crash::clear_detail("Command");
+        horizon_client::crash::clear_detail("Name");
+        let successes = Game::executing_command_block("fine".to_owned(), "say fine", || 3);
+        assert_eq!(successes, 3);
+        let details = mod_platform::content::crash::details();
+        assert!(
+            !details.iter().any(|(k, _)| *k == "Command" || *k == "Name"),
+            "an ordinary result leaves no crash details: {details:?}"
+        );
+        // The installed panic hook, on a server thread, writing its report
+        // to a scratch home: the file the game would deliver.
+        static HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _hook = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().to_path_buf();
+        let previous = std::panic::take_hook();
+        horizon_client::crash::install(home.clone(), "client");
+        let joined = std::thread::Builder::new()
+            .name(horizon_client::crash::INTEGRATED_SERVER_THREAD.into())
+            .spawn(|| {
+                let _runtime = mod_platform::content::crash::enter_native_mod(
+                    mod_api::content::crash::ModCall {
+                        id: "command-block-test",
+                        hook: "test",
+                        part: None,
+                    },
+                );
+                Game::executing_command_block("@".to_owned(), "say boom", || {
+                    panic!("command exploded")
+                })
+            })
+            .unwrap()
+            .join();
+        std::panic::set_hook(previous);
+        assert!(joined.is_err(), "the throw resumes out of the guard");
+        horizon_client::crash::clear_detail("Command");
+        horizon_client::crash::clear_detail("Name");
+        let reports: Vec<_> = std::fs::read_dir(home.join("crash-reports"))
+            .unwrap()
+            .map(|p| p.unwrap().path())
+            .collect();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let text = std::fs::read_to_string(&reports[0]).unwrap();
+        assert!(text.contains("command exploded"), "{text}");
+        assert!(text.contains("\tCommand: say boom"), "{text}");
+        assert!(text.contains("\tName: @"), "{text}");
     }
 
     /// `BaseCommandBlock.sendSystemMessage` stamps the output and calls

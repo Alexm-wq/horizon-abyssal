@@ -89,7 +89,7 @@ PiglinAi.getRandomNearbyPos	inline	crates/horizon-gameplay/src/piglins.rs::finis
 PiglinAi.isPlayerHoldingLovedItem	port	crates/horizon-client/src/mobs/piglin.rs::holds_loved	gold in either hand of the nearest player
 PiglinAi.isNotHoldingLovedItemInOffHand	inline	crates/horizon-gameplay/src/piglins.rs::piglin_wants	the off hand holds no loved item test
 PiglinAi.isZombified	inline	crates/horizon-client/src/mobs/piglin.rs::register_piglin	the zombified piglin and zoglin species list of the avoid goal
-PiglinAi.findNearbyAdultPiglins	inline	crates/horizon-client/src/mobs/piglin.rs::HuntHoglin::start	gap: minor: uses the follow range, not the sensor's nearest living entities list
+PiglinAi.findNearbyAdultPiglins	inline	crates/horizon-client/src/mobs/piglin.rs::HuntHoglin::start	gap: minor: uses the follow range, not the sensor's nearest living entities list; fixed: reads the stored NEARBY_ADULT_PIGLINS sensor list (Memories::nearby_adults)
 AbstractSkeleton.registerGoals	port	crates/horizon-client/src/mobs/undead.rs::register	restrict sun, flee sun, wolf avoid, stroll, look, targets
 AbstractSkeleton.rideTick	port	crates/horizon-client/src/mobs/riders.rs::takes_vehicle_body	the body yaw of a PathfinderMob it steers (getControlledVehicle)
 AbstractSkeleton.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::skeleton	equipment, enchantments, pick-up chance, halloween pumpkin; the weapon goal is re-picked on the next tick

@@ -151,6 +151,12 @@ struct Watchdog {
     next_nanos: AtomicU64,
     tick_nanos: AtomicU64,
     running: AtomicBool,
+    /// The tick loop's last snapshot of the random tick rate and the level
+    /// stats (`ServerWatchdog.run`'s "Performance stats"), taken before the
+    /// tick it is about to run: the watchdog thread cannot ask a stuck
+    /// server thread for them. Seeded with the vanilla default rate until
+    /// the first snapshot lands.
+    stats: Mutex<(String, String)>,
 }
 
 /// Stop monitoring on every exit from the tick loop, including an error or panic.
@@ -176,6 +182,7 @@ impl Watchdog {
             next_nanos: AtomicU64::new(0),
             tick_nanos: AtomicU64::new(50_000_000),
             running: AtomicBool::new(true),
+            stats: Mutex::new(("3".to_owned(), String::new())),
         });
         let shared = watchdog.clone();
         std::thread::Builder::new()
@@ -183,6 +190,11 @@ impl Watchdog {
             .spawn(move || shared.run(max))
             .ok()?;
         Some(watchdog)
+    }
+    /// The tick loop's fresh watchdog snapshot: the random tick rate and the
+    /// level stats, as `ServerWatchdog.run` reads them from the server.
+    fn set_stats(&self, random_tick_rate: String, level_stats: String) {
+        *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = (random_tick_rate, level_stats);
     }
     /// The tick loop is about to run the tick due at `next`.
     fn tick_due(&self, next: Instant, tick: Duration) {
@@ -220,11 +232,17 @@ impl Watchdog {
                 let message = format!(
                     "ServerWatchdog detected that a single server tick took {took} seconds (should be max {should})"
                 );
+                // The snapshot's random_tick_speed and level stats, taken by
+                // the tick loop before it hung.
+                let (random_tick_rate, level_stats) =
+                    self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 match horizon_client::crash::report_watchdog(
                     std::path::Path::new("."),
                     "server",
                     message,
                     stack,
+                    random_tick_rate,
+                    level_stats,
                 ) {
                     Some(path) => log_from(
                         "Server Watchdog",
@@ -246,6 +264,144 @@ impl Watchdog {
             let wait = (next + max).saturating_sub(now).max(1_000_000);
             std::thread::sleep(Duration::from_nanos(wait));
         }
+    }
+}
+
+/// `ServerLevel.getTypeCount`: the five commonest types by count, `id:count`
+/// joined by commas (vanilla's order for equal counts is its hash map's; the
+/// id breaks ties here so a report reads the same from one run to the next).
+fn watchdog_type_counts(counts: &[(String, u32)]) -> String {
+    let mut sorted: Vec<&(String, u32)> = counts.iter().filter(|(_, n)| *n > 0).collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    sorted
+        .iter()
+        .take(5)
+        .map(|(id, n)| format!("{id}:{n}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// One level's watchdog stats line (`ServerLevel.getWatchdogStats`), on
+/// Horizon's counters: vanilla's first entity field and its chunk-source
+/// `E:` are the entity manager's internal counts, which Horizon does not
+/// keep, so the entity total stands in for them. Vanilla counts a level's
+/// players inside that same entity total and type list, so the placed
+/// player count joins the registry counts as `minecraft:player`.
+fn watchdog_level_line(
+    dimension: &str,
+    players: usize,
+    entities: &[(String, u32)],
+    block_entities: &[(String, u32)],
+    block_ticks: usize,
+    fluid_ticks: usize,
+    chunks: u32,
+) -> String {
+    let mut all_entities: Vec<(String, u32)> = entities.to_vec();
+    if players > 0 {
+        all_entities.push(("minecraft:player".to_owned(), players as u32));
+    }
+    let entities_total: u32 = all_entities.iter().map(|(_, n)| *n).sum();
+    let block_entities_total: u32 = block_entities.iter().map(|(_, n)| *n).sum();
+    format!(
+        "{dimension}: players: {players}, entities: {entities_total} [{}], \
+         block_entities: {block_entities_total} [{}], block_ticks: {block_ticks}, \
+         fluid_ticks: {fluid_ticks}, chunk_source: Chunks[S] W: {chunks} E: {entities_total}",
+        watchdog_type_counts(&all_entities),
+        watchdog_type_counts(block_entities),
+    )
+}
+
+impl Game<'_> {
+    /// `ServerWatchdog.run`'s "Performance stats" snapshot: the random tick
+    /// rate (`GameRules.RANDOM_TICK_SPEED`) and every level's stats
+    /// (`MinecraftServer.getAllLevels`, each `dimension: getWatchdogStats`),
+    /// joined by `",\n"` as vanilla joins them.
+    pub(super) fn watchdog_stats(&self) -> (String, String) {
+        let random_tick_rate = self
+            .ui
+            .rules
+            .int_at(horizon_client::gamerules::vanilla::RANDOM_TICK_SPEED)
+            .to_string();
+        let mut ticks: std::collections::HashMap<String, (usize, usize)> =
+            std::collections::HashMap::new();
+        ticks.insert(
+            self.dim.id().to_owned(),
+            (
+                self.block_ticks.blocks.count(),
+                self.block_ticks.fluids.count(),
+            ),
+        );
+        for (dim, blocks, fluids) in self.levels.parked_tick_counts() {
+            ticks.insert(dim.id().to_owned(), (blocks, fluids));
+        }
+        let mut players: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        if let Some(host) = &self.lan {
+            for guest in &host.hub.guests {
+                // Only a placed online guest is one of the level's players
+                // (`Guest::placed_in`, `ServerLevel.players`): a mod's fake
+                // player or an unplaced guest is not counted.
+                if guest.placed_in(&guest.dimension) {
+                    *players.entry(guest.dimension.to_string()).or_default() += 1;
+                }
+            }
+        }
+        let level_stats = self
+            .level_counts()
+            .iter()
+            .map(|level| {
+                let (block_ticks, fluid_ticks) =
+                    ticks.get(&level.dimension).copied().unwrap_or_default();
+                watchdog_level_line(
+                    &level.dimension,
+                    players.get(&level.dimension).copied().unwrap_or_default(),
+                    &level.entities,
+                    &level.block_entities,
+                    block_ticks,
+                    fluid_ticks,
+                    level.chunks,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",\n");
+        (random_tick_rate, level_stats)
+    }
+}
+
+#[cfg(test)]
+mod watchdog_stats_tests {
+    use super::watchdog_level_line;
+
+    /// `ServerLevel.getWatchdogStats`' template with the five commonest
+    /// types (`getTypeCount`): counts descending, ties by id.
+    #[test]
+    fn a_level_stats_line_matches_the_vanilla_template() {
+        let line = watchdog_level_line(
+            "minecraft:overworld",
+            2,
+            &[
+                ("minecraft:pig".into(), 2),
+                ("minecraft:cow".into(), 5),
+                ("minecraft:sheep".into(), 5),
+                ("minecraft:zombie".into(), 1),
+                ("minecraft:chicken".into(), 3),
+                ("minecraft:bat".into(), 4),
+                ("minecraft:slime".into(), 9),
+            ],
+            &[("minecraft:chest".into(), 7)],
+            3,
+            4,
+            9,
+        );
+        // The 2 players join the entity total (29 + 2) as vanilla counts
+        // them inside it, but fall below the five commonest types.
+        assert_eq!(
+            line,
+            "minecraft:overworld: players: 2, entities: 31 \
+             [minecraft:slime:9,minecraft:cow:5,minecraft:sheep:5,minecraft:bat:4,minecraft:chicken:3], \
+             block_entities: 7 [minecraft:chest:7], block_ticks: 3, \
+             fluid_ticks: 4, chunk_source: Chunks[S] W: 9 E: 31"
+        );
     }
 }
 
@@ -1814,7 +1970,7 @@ impl Game<'_> {
         self.finish_open_world(prepared)?;
         // Main.main's `access.saveDataTag`: the packs loaded, so their selection is the world's.
         if let Some(safe_mode) = safe_mode {
-            safe_mode.keep(self.fns.enabled());
+            safe_mode.keep(self);
         }
         // Two mods take over one vanilla root and no `command-override` line picks one.
         let conflicts = self.native_commands.conflicts();
@@ -1899,6 +2055,11 @@ impl Game<'_> {
                  turn on Velocity forwarding (forwarding.secret, docs/velocity-forwarding.md) or turn [transfer] off"
                 .into());
         }
+        // What the server keeps of the far terrain it samples (read before any is).
+        horizon_client::lod_net::configure(horizon_client::lod_net::Caches::from_properties(
+            props.raw.get(horizon_client::lod_net::MEMORY_PROPERTY),
+            props.raw.get(horizon_client::lod_net::DISK_PROPERTY),
+        ));
         let accept_older_clients = props
             .raw
             .get(horizon_client::lan::ACCEPT_OLDER_CLIENTS)
@@ -2158,6 +2319,12 @@ impl Game<'_> {
         let watchdog = Watchdog::start(props.max_tick_time);
         let _stop_watchdog = StopWatchdog(watchdog.clone());
         let mut overload_warned: Option<Instant> = None;
+        // When the watchdog last took its performance-stats snapshot from
+        // this loop; the watchdog thread cannot reach a stuck tick for it.
+        // The snapshot walks every entity and block entity, so it refreshes
+        // every 30 s (the first at once): the watchdog only fires after
+        // `max-tick-time` (60 s by default), so a fresher one buys nothing.
+        let mut watchdog_stats_at: Option<Instant> = None;
         // `/stop`, or a stop signal (the shutdown hook's `halt`): either way the players and levels are
         // saved below, after the wait `[transfer]` may make (transfer.rs).
         while !self.stop_now(&state) {
@@ -2167,6 +2334,11 @@ impl Game<'_> {
             // (`server_prelude` with `server_console`, `server_after`; `tick_other` is the rest).
             let stretch = horizon_client::server_perf::spans::Stretch::start();
             if let Some(watchdog) = &watchdog {
+                if watchdog_stats_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+                    let (random_tick_rate, level_stats) = self.watchdog_stats();
+                    watchdog.set_stats(random_tick_rate, level_stats);
+                    watchdog_stats_at = Some(Instant::now());
+                }
                 watchdog.tick_due(next, self.clock.tick_duration());
             }
             // The console's lines and the control socket run in the tick too
@@ -3587,10 +3759,10 @@ mod tests {
             &world.join("level.dat"),
             horizon_core::nbt::Tag::compound([(
                 "Data",
-                horizon_core::nbt::Tag::compound([(
-                    "DataVersion",
-                    horizon_core::nbt::Tag::Int(4899),
-                )]),
+                horizon_core::nbt::Tag::compound([
+                    ("version", horizon_core::nbt::Tag::Int(19133)),
+                    ("DataVersion", horizon_core::nbt::Tag::Int(4899)),
+                ]),
             )]),
         )
         .unwrap();
@@ -4593,7 +4765,10 @@ mod force_upgrade_tests {
             &dir.join("level.dat"),
             Tag::compound([(
                 "Data",
-                Tag::compound([("DataVersion", Tag::Int(horizon_world::DATA_VERSION))]),
+                Tag::compound([
+                    ("version", Tag::Int(19133)),
+                    ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ]),
             )]),
         )
         .unwrap();

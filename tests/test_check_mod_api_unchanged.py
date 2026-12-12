@@ -28,7 +28,8 @@ class Snapshots:
         folder.mkdir(parents=True, exist_ok=True)
         for name, text in (files or {}).items():
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
-            (folder / name).write_text(text)
+            # Match the Rust generator's bytes on every host.
+            (folder / name).write_text(text, encoding="utf-8", newline="\n")
 
     def run(self, base_files=None, head_files=None, **kwargs):
         self.write(self.base, base_files)
@@ -921,13 +922,15 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in self.store.iterdir()), ["c2", "c3"])
 
     def test_a_pull_request_never_stores(self):
-        self.assertFalse(gate.may_store({"SAVE_BUILD_DISK": "true", "GITHUB_EVENT_NAME": "pull_request"}))
+        pull_request_env = {"SAVE_BUILD_DISK": "true", "GITHUB_EVENT_NAME": "pull_request"}
+        self.assertFalse(gate.may_store(pull_request_env))
         self.assertFalse(gate.may_store({"SAVE_BUILD_DISK": "false", "GITHUB_EVENT_NAME": "workflow_dispatch"}))
         self.assertFalse(gate.may_store({}))
         self.assertTrue(gate.may_store({"SAVE_BUILD_DISK": "true", "GITHUB_EVENT_NAME": "push"}))
         self.assertTrue(gate.may_store({"SAVE_BUILD_DISK": "true", "GITHUB_EVENT_NAME": "merge_group"}))
         built = mock.Mock(side_effect=AssertionError("built"))
-        with mock.patch.dict(os.environ, {"SAVE_BUILD_DISK": "true", "GITHUB_EVENT_NAME": "pull_request"}), \
+        # Restoring the real environment loses inherited empty variables on Windows.
+        with mock.patch.object(gate, "os", mock.Mock(wraps=os, environ=pull_request_env)), \
                 mock.patch.object(gate, "cargo", built), contextlib.redirect_stdout(io.StringIO()):
             status = gate.main(["--store-snapshot", str(self.store)])
         self.assertEqual(status, 2)

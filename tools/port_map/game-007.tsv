@@ -89,7 +89,7 @@ AcquirePoi.findPathToPois	inline	crates/horizon-client/src/mobs/villager_brain.r
 AcquirePoi.JitteredLinearRetry.markAttempt	port	crates/horizon-client/src/mobs/villager_brain.rs::mark
 AcquirePoi.JitteredLinearRetry.isStillValid	inline	crates/horizon-client/src/mobs/villager_brain.rs::try_start	retries.retain(now - previous < 400)
 AnimalMakeLove.checkExtraStartConditions	inline	crates/horizon-client/src/mobs/animal_brain.rs::try_start	in love and a partner from breed_partner
-AnimalMakeLove.canStillUse	inline	crates/horizon-client/src/mobs/animal_brain.rs::tick_or_stop	gap: minor: partner_panicking is stubbed to false, so a partner that starts panicking does not end the pairing
+AnimalMakeLove.canStillUse	inline	crates/horizon-client/src/mobs/animal_brain.rs::tick_or_stop	the remembered partner is retested with can_mate_with, which refuses a panicking partner, so one that starts panicking ends the pairing
 AnimalMakeLove.stop	port	crates/horizon-client/src/mobs/animal_brain.rs::do_stop
 AnimalMakeLove.hasBreedTargetOfRightType	inline	crates/horizon-client/src/mobs/animal_brain.rs::can_mate_with	same-species test on the remembered partner
 AnimalPanic.checkExtraStartConditions	inline	crates/horizon-client/src/mobs/animal_brain.rs::try_start	hurt by a panic cause, or already panicking

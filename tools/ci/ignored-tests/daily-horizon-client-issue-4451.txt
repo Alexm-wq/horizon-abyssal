@@ -99,6 +99,7 @@ horizon-client game::block_use_completion_tests::block_use_nested_originals_and_
 horizon-client game::block_use_completion_tests::block_use_original_shrink_and_damage_values lib daily resources
 horizon-client game::block_use_completion_tests::block_use_registry_guard_final_hand_matches_original lib daily resources
 horizon-client game::block_use_completion_tests::consuming_cancellation_has_one_outer_on_local_and_packet_routes lib daily resources
+horizon-client game::block_use_completion_tests::flint_and_steel_fire_placement_fires_placed_block_but_a_fire_charge_does_not lib daily resources
 horizon-client game::block_use_completion_tests::resource_gated_block_use_order_and_stacks_on_server_and_guest lib daily resources
 horizon-client game::block_use_completion_tests::resource_gated_map_on_banner_fires_once_and_toggles_the_real_marker lib daily resources
 horizon-client game::boarding::tests::retained_passengers_occupy_seats_in_boarding_order lib daily resources
@@ -854,6 +855,7 @@ horizon-client game::lan_actions::boat_holder_movement_tests::boat_tick_uses_sto
 horizon-client game::lan_actions::boat_holder_movement_tests::empty_markers_preserve_actual_walk_and_still_movement_bookkeeping lib daily resources
 horizon-client game::lan_actions::boat_holder_movement_tests::walking_then_still_tick_end_preserves_the_accepted_displacement lib daily resources
 horizon-client game::lan_actions::crack_feedback_tests::crack_packets_follow_start_clock_and_strict_observer_radius lib daily resources
+horizon-client game::lan_actions::discarded_mob_tests::a_fish_scooped_up_this_tick_is_not_scooped_up_again lib daily resources
 horizon-client game::lan_actions::guest_body::tests::accepted_hit_moves_through_teleport_restore_but_not_respawn lib daily resources
 horizon-client game::lan_actions::guest_body::tests::co_located_guests_own_distinct_streams_and_restore_the_saved_body lib daily resources
 horizon-client game::lan_actions::guest_body::tests::fall_reset::a_geyser_caps_only_the_slow_fall_of_a_guest_in_its_column lib daily resources

@@ -14,7 +14,7 @@ use horizon_client::{
     collisions::SceneCollisions,
     first_person::Hand,
     items::ItemStack,
-    mobs::{Damage, equine},
+    mobs::{Damage, Mob, equine},
     spear::{HIT_FEEDBACK_TICKS, Kinetic, REACH},
 };
 use horizon_core::{
@@ -24,6 +24,32 @@ use horizon_core::{
 
 /// The key of this window's own player in `Game::kinetic_feedback`.
 pub(super) const OWN: i32 = i32::MIN;
+
+/// `Entity.getRootVehicle` of the entity `own_id` riding `vehicle`, over
+/// the game's mobs: the bottom of its stack (itself when it rides nothing,
+/// the vehicle itself when no mob in the level is it — a boat, a player).
+fn root_vehicle_of(mobs: &[Mob], own_id: u32, vehicle: Option<u32>) -> u32 {
+    let (mut root, mut next) = (own_id, vehicle);
+    // The bound only guards a broken loop: an acyclic stack over these
+    // mobs is at most as deep as there are mobs.
+    for _ in 0..=mobs.len() {
+        let Some(v) = next else { break };
+        root = v;
+        next = mobs.iter().find(|m| m.id == v).and_then(|m| m.extra.mount);
+    }
+    root
+}
+
+/// `Entity.isPassengerOfSameVehicle`: whether the two entities, each given
+/// by its id and the vehicle it rides, share a root vehicle. The last rule
+/// of `PiercingWeapon.canHitEntity`, for mob and player targets alike.
+pub(super) fn shares_root_vehicle(
+    mobs: &[Mob],
+    a: (u32, Option<u32>),
+    b: (u32, Option<u32>),
+) -> bool {
+    root_vehicle_of(mobs, a.0, a.1) == root_vehicle_of(mobs, b.0, b.1)
+}
 
 /// What a stab reaches along the view: a mob (its index in `mobs`) or
 /// another player (its index in `stab_players`).
@@ -125,11 +151,22 @@ impl Game<'_> {
         .flatten()
     }
 
-    /// The boxes of the mobs a spear can hit: alive, and not the vehicle
-    /// ridden (`PiercingWeapon.canHitEntity`), with their index.
+    /// The boxes of the mobs a spear can hit: alive, and not sharing the
+    /// acting player's root vehicle (`PiercingWeapon.canHitEntity`'s
+    /// `isPassengerOfSameVehicle`: the vehicle ridden and every stack on
+    /// it), with their index.
     pub(super) fn hittable_mob_boxes(&self) -> Vec<(usize, Aabb)> {
+        let own = self.player.as_ref().map_or(0, |p| p.entity_id as u32);
         (self.mobs.iter().enumerate())
-            .filter(|(_, m)| m.alive() && !m.removed && self.riding != Some(m.id))
+            .filter(|(_, m)| {
+                m.alive()
+                    && !m.removed
+                    && !shares_root_vehicle(
+                        &self.mobs,
+                        (own, self.riding),
+                        (m.id, m.extra.mount),
+                    )
+            })
             .map(|(i, m)| (i, m.bounds()))
             .collect()
     }
@@ -310,7 +347,12 @@ impl Game<'_> {
             let source = Damage::spear(from);
             let level = crate::game::entity::damage_level_of!(self, &attack);
             self.mobs[index].knockback_full(level, 0.4, xd, zd, &source, total, false);
-            let (strength, _) = self.extra_knockback(&kind, 0.0);
+            let victim = self.mobs[index].position;
+            let (strength, _) = self.extra_knockback(
+                &kind,
+                Some([victim.x, victim.y, victim.z]),
+                0.0,
+            );
             if strength > 0.0 {
                 let level = crate::game::entity::damage_level_of!(self, &attack);
                 self.mobs[index].knockback_full(

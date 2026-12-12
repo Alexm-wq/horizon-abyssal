@@ -1932,6 +1932,44 @@ def loot_set_name_and_components():
             {'type': 'minecraft:set_name', 'name': {'text': 'Potion of Escape', 'italic': False}}]),
         # A removal patch drops a component the item has by default.
         ('minecraft:apple', {'type': 'minecraft:set_components', 'components': {'!minecraft:food': {}}}),
+        # Strict-invalid rollback: a count of 64 over a lowered max stack
+        # size fails validateStrict, so the whole patch (custom_data
+        # included) reverts; the raised-limit control instead lands.
+        ('minecraft:ender_pearl', [
+            {'type': 'minecraft:set_count', 'count': 64, 'add': False},
+            {'type': 'minecraft:set_components', 'components': {
+                'minecraft:max_stack_size': 16,
+                'minecraft:custom_data': {'kept': 1}}}]),
+        ('minecraft:ender_pearl', [
+            {'type': 'minecraft:set_count', 'count': 64, 'add': False},
+            {'type': 'minecraft:set_components', 'components': {
+                'minecraft:max_stack_size': 99,
+                'minecraft:custom_data': {'kept': 1}}}]),
+        # SetEnchantmentsFunction through /loot: replace clamps to the 255
+        # Mutable.set cap, add sums clamped, zero removes, and a negative
+        # provider counts down (or clamps to removal without add).
+        ('minecraft:diamond_sword', {'type': 'minecraft:set_enchantments',
+         'enchantments': {'minecraft:sharpness': 300}}),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 250}},
+            {'type': 'minecraft:set_enchantments', 'add': True,
+             'enchantments': {'minecraft:sharpness': 10}}]),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 3, 'minecraft:mending': 1}},
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 0}}]),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 3}},
+            {'type': 'minecraft:set_enchantments', 'add': True,
+             'enchantments': {'minecraft:sharpness': -1}}]),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 3}},
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': -3}}]),
     ]
     ops = setup('/setblock 2 220 2 minecraft:chest')
     for item, modifier in cases:

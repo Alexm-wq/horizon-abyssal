@@ -40,6 +40,7 @@ pub fn contact_part(
         attacker: Some(Who::Mob(f.dragon_id)),
         from: Some([f.origin.x, f.origin.y, f.origin.z]),
         attacker_species: None,
+        direct: true,
     };
     if part < 2 {
         if f.wings[part].intersects(bounds) {

@@ -631,6 +631,57 @@ pub(super) fn thrown_projectile(stack: ItemStack, position: Vec3, by_player: boo
     };
     Projectile::new(kind, position, by_player.then_some(Who::Player))
 }
+/// The player's equipment slots in `EquipmentSlot.VALUES` order, for
+/// `EnchantmentHelper.runIterationOnEquipment` (body and saddle hold
+/// nothing a player wears).
+const PLAYER_EQUIPMENT_SLOTS: [&str; 6] = ["mainhand", "offhand", "feet", "legs", "chest", "head"];
+
+/// `EquipmentSlotGroup.test` / `Enchantment.matchingSlot`: whether an
+/// enchantment's slot group `group` covers `slot`.
+fn slot_group_covers(group: &str, slot: &str) -> bool {
+    match group {
+        "any" => true,
+        "hand" => slot == "mainhand" || slot == "offhand",
+        "armor" => matches!(slot, "feet" | "legs" | "chest" | "head" | "body"),
+        _ => group == slot,
+    }
+}
+
+/// Whether any `damage_protection` effect on the equipment reads the
+/// location (a `location_check` anywhere in its requirements): vanilla
+/// recomputes `getDamageProtection` per hit against the live level, so a
+/// cached table would go stale when the player crosses where that check
+/// changes; such equipment bypasses the cache instead.
+pub(super) fn protection_reads_location(
+    equipment: &[Option<ItemStack>],
+    enchantments: &horizon_items::enchant::Enchantments,
+) -> bool {
+    fn reads_location(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Array(a) => a.iter().any(reads_location),
+            serde_json::Value::Object(o) => {
+                o.get("type").and_then(serde_json::Value::as_str)
+                    == Some("minecraft:location_check")
+                    || o.get("condition").and_then(serde_json::Value::as_str)
+                        == Some("minecraft:location_check")
+                    || o.values().any(reads_location)
+            }
+            _ => false,
+        }
+    }
+    equipment.iter().flatten().any(|stack| {
+        stack.all_enchantments().iter().any(|(id, _)| {
+            enchantments.get(id).is_some_and(|def| {
+                def.effects["minecraft:damage_protection"]
+                    .as_array()
+                    .is_some_and(|effects| {
+                        effects.iter().any(|e| reads_location(&e["requirements"]))
+                    })
+            })
+        })
+    })
+}
+
 /// Whether armor protects as the armor its protection was last worked out for: the same
 /// items, counts and components. The damage (wear) is left out: `getDamageProtection`
 /// reads only the enchantments, and every hit wears the armor.
@@ -1697,18 +1748,42 @@ impl Game<'_> {
     /// `EnchantmentHelper.getDamageProtection` after equipment changes. This
     /// does not tick effects or clear absorption while a hit is in progress.
     pub(in crate::game) fn refresh_armor_protection(&mut self) {
-        // EnchantmentHelper.getDamageProtection per damage type, recomputed on armor change: a
-        // change of the enchantments, not the wear every hit puts on the armor.
-        if !self
-            .potions
-            .protection_for
-            .as_ref()
-            .is_some_and(|(generation, cached)| {
-                *generation == self.damage_tag_generation
-                    && same_protection_armor(cached, &self.armor)
-            })
+        // `EnchantmentHelper.runIterationOnEquipment`: every
+        // `EquipmentSlot.VALUES` the player has (mainhand, offhand, feet,
+        // legs, chest, head), each enchantment only in a slot group it
+        // works in (`Enchantment.matchingSlot`) — a protection enchantment
+        // on the held sword counts, and one held out of its slot does not.
+        // Recomputed on an equipment change: a change of the enchantments,
+        // not the wear every hit puts on the armor.
+        let equipment: Vec<Option<ItemStack>> = vec![
+            self.inventory[self.selected].clone(),
+            self.offhand.clone(),
+            self.armor[3].clone(),
+            self.armor[2].clone(),
+            self.armor[1].clone(),
+            self.armor[0].clone(),
+        ];
+        // A location-gated effect reads where the player stands now, so
+        // its table is never served from the cache (see
+        // `protection_reads_location`).
+        let gated = protection_reads_location(&equipment, &self.stations().enchantments);
+        if gated
+            || !self
+                .potions
+                .protection_for
+                .as_ref()
+                .is_some_and(|(generation, cached)| {
+                    *generation == self.damage_tag_generation
+                        && same_protection_armor(cached, &equipment)
+                })
         {
-            let armor: Vec<Option<ItemStack>> = self.armor.to_vec();
+            // `Enchantment.damageContext`: ORIGIN (and its captured place)
+            // is the player's position, so a location-gated protection
+            // effect reads the level it lands in.
+            let place = self
+                .player
+                .as_ref()
+                .map(|p| self.loot_place_at([p.position.x, p.position.y, p.position.z], None));
             let mut table = Vec::new();
             let e = &self.stations().enchantments;
             let mut random = horizon_core::random::LegacyRandom::new(0);
@@ -1717,26 +1792,39 @@ impl Game<'_> {
                     items: Some(self.items()),
                     damage_type: Some(&def.name),
                     this: Some("minecraft:player"),
+                    origin: place.as_ref().and_then(|p| p.origin),
+                    place: place.as_ref(),
                     ..Default::default()
                 };
-                let total: f32 = armor
-                    .iter()
-                    .flatten()
-                    .map(|s| {
-                        e.modify_value(
-                            Some(s),
+                let mut total = 0.0f32;
+                for (stack, slot) in equipment.iter().zip(PLAYER_EQUIPMENT_SLOTS) {
+                    let Some(stack) = stack else { continue };
+                    for (id, level) in stack.all_enchantments().iter() {
+                        let Some(enchantment) = e.get(id) else {
+                            continue;
+                        };
+                        if !enchantment
+                            .slots
+                            .iter()
+                            .any(|group| slot_group_covers(group, slot))
+                        {
+                            continue;
+                        }
+                        total += e.modify_value_with(
+                            id,
+                            *level,
                             "minecraft:damage_protection",
                             &ctx,
                             &mut random,
                             0.0,
-                        )
-                    })
-                    .sum();
+                        );
+                    }
+                }
                 if total > 0.0 {
                     table.push((def.name.clone(), total));
                 }
             }
-            self.potions.protection_for = Some((self.damage_tag_generation, armor));
+            self.potions.protection_for = Some((self.damage_tag_generation, equipment));
             if let Some(p) = self.player.as_mut() {
                 p.status.protection = table;
             }

@@ -687,6 +687,17 @@ impl Game<'_> {
         }
         self.frame_output_changed(pos);
     }
+    /// `ItemFrame.readAdditionalSaveData`: `setItem(stack, false)` on a fresh
+    /// load. The caller already clamped the stack to one with
+    /// `ItemFrame::set_item`, the old stack is empty so `removeFramedMap`
+    /// does nothing, and `false` skips the neighbour update — only the add
+    /// sound for a held item remains, after the clamp.
+    pub(in crate::game) fn play_loaded_frame_add_item(&mut self, f: &ItemFrame) {
+        if f.item.is_some() {
+            self.audio
+                .play(&sound(f, "add_item"), Some(center(f)), 1.0, 1.0);
+        }
+    }
     /// `ItemFrame.setItem` / `setRotation`: `updateNeighbourForOutputSignal`, so
     /// the comparators reading the frame take its new signal.
     pub(in crate::game) fn frame_output_changed(&mut self, pos: [i32; 3]) {

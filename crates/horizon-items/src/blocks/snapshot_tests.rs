@@ -118,6 +118,21 @@ fn snapshot_store_skips_the_write_when_sources_changed_since_the_load() {
 }
 
 #[test]
+fn background_snapshot_is_written_once_writes_are_awaited() {
+    let base = fixture_dir("background");
+    let (root, cache) = (base.0.join("resources"), base.0.join(".horizon-cache"));
+    let (registry, behaviours) = fixture(&root);
+    let registry: &'static BlockRegistry = Box::leak(Box::new(registry));
+    let stamps_before = stamps(&root);
+    let fresh = BlockFacts::load_with_behaviour_json(&root, registry, &behaviours).unwrap();
+
+    store_in_background(&cache, &root, registry, &fresh, &stamps_before).unwrap();
+    wait_for_writes();
+    let restored = load_in(&cache, &root, registry).expect("snapshot hit after waiting");
+    assert_eq!(shown(&restored), shown(&fresh));
+}
+
+#[test]
 fn snapshot_restore_rejects_an_air_that_is_not_the_registrys_air() {
     let base = fixture_dir("air");
     let root = base.0.join("resources");

@@ -1757,7 +1757,7 @@ impl StageKind {
         );
         self.prelude_rays(
             tracing, rays, false, false, false, false, false, false, false, false, false, false,
-            false, false, false, false,
+            false, false, false, false, false,
         )
     }
 
@@ -1774,7 +1774,7 @@ impl StageKind {
     /// `darkness_factor`, for a pack whose files name one of them (`names_full_lightmap`). `jitter`: the frame's `jitter` and `previous_jitter`, for a pack
     /// whose files name one of them (`names_jitter`). `world`: the frame's `WORLD_FIELDS` (the
     /// camera's block, the world's heights, skylight and ceiling), for a pack whose files name
-    /// one of them (`names_world`).
+    /// one of them (`names_world`). `end_flash`: the flash fields, when a file names either one.
     /// `looks`: a terrain hit reads its quad's look (`RAY_LOOKS`), for a stage that
     /// reads one (`check::RAY_LOOK_FIELDS`). With `lights` (the pack's files name the light
     /// functions, `names_lights`) the light sources are there. With `step` (the pack has
@@ -1795,6 +1795,7 @@ impl StageKind {
         full_lightmap: bool,
         jitter: bool,
         world: bool,
+        end_flash: bool,
         lit: bool,
         looks: bool,
         lights: bool,
@@ -1810,13 +1811,14 @@ impl StageKind {
             crate::API,
             crate::reference::PATH
         );
-        out += &Frame::declared_wgsl(
+        out += &Frame::declared_pack_wgsl(
             tracing != Tracing::None,
             kept,
             moon_phase,
             full_lightmap,
             jitter,
             world,
+            end_flash,
         );
         if kept {
             out += &crate::kept::reasons_wgsl();
@@ -2535,6 +2537,7 @@ pub(crate) fn compose_traced(
     let full_lightmap = names_full_lightmap(pack);
     let jitter = names_jitter(pack);
     let world = names_world(pack);
+    let end_flash = files_name(pack, &["end_flash", "end_flash_direction"]);
     let lit = names_lit_tint(pack);
     // Only the stages whose own files name them: a pass that doesn't has no binding 80.
     let lights = rays && lights_on(pack) && names_lights(files.iter().map(source));
@@ -2556,6 +2559,7 @@ pub(crate) fn compose_traced(
         full_lightmap,
         jitter,
         world,
+        end_flash,
         lit,
         looks,
         lights,

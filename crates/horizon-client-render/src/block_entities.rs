@@ -871,6 +871,11 @@ impl BlockEntities {
         self.bump_sign_revision();
         self.map.iter_mut()
     }
+    /// Every block entity, read-only and without the revision bumps `iter_mut`
+    /// makes: the shared state dump enumerates them without waking anything.
+    pub fn entries(&self) -> impl Iterator<Item = (&Pos, &BlockEntity)> {
+        self.map.iter()
+    }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut BlockEntity> {
         self.wake_all();
         self.bump_sign_revision();

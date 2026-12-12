@@ -345,8 +345,8 @@ const fn pack_pos(x: usize, y: usize, z: usize) -> u32 {
 
 struct LightScratch {
     states: Vec<u16>,
-    sky: Vec<u8>,
-    block: Vec<u8>,
+    // Same nibbles as the finished column: sky above block.
+    light: Vec<u8>,
     /// 14 descending level buckets (index `level - 2` for `level` in `2..=15`), reused across
     /// the independent block-light and sky-light passes.
     buckets: [Vec<u32>; 14],
@@ -360,8 +360,7 @@ impl LightScratch {
     fn new() -> Self {
         Self {
             states: Vec::new(),
-            sky: Vec::new(),
-            block: Vec::new(),
+            light: Vec::new(),
             buckets: std::array::from_fn(|_| Vec::new()),
             present: vec![false; W * W],
             lowest: vec![0; W * W],
@@ -400,7 +399,7 @@ impl SectionScratch {
     }
 }
 
-/// Lighting scratch (some 4.4 MB at full height) shared by every thread that lights: a job takes one
+/// Lighting scratch (about 3 MiB at 384 blocks) shared by every thread that lights: a job takes one
 /// (or makes one) and gives it back, and at most [`kept_scratch`] stay allocated between jobs. One per
 /// thread kept that much on every generation worker for good.
 static SCRATCH_POOL: std::sync::Mutex<Vec<LightScratch>> = std::sync::Mutex::new(Vec::new());
@@ -432,7 +431,7 @@ fn give_scratch(scratch: LightScratch) {
 }
 
 /// Frees the pooled scratch, once the streaming workers have had nothing to
-/// do for a while (`jobs::Source::all_idle`): a full pool is some 50 MB on
+/// do for a while (`jobs::Source::all_idle`): a full pool is about 36 MiB on
 /// twelve threads, and a loaded view lights nothing new until the player
 /// moves on. The next job builds one again.
 pub fn release_scratch() {
@@ -577,17 +576,17 @@ impl At<'_> {
 }
 
 /// Copy one section's block states into the region's `states` as the packed
-/// light info `light_chunk` floods over, and seed `buckets` (and `block`) with
-/// the cells that emit light. The values are mapped to that info in one pass
-/// over the section's packed storage into `stage` (index order), then copied a
-/// row of 16 along x at a time: the region's rows are 48 apart, so the two
-/// cannot be one.
+/// light info `light_chunk` floods over, and seed `buckets` (and the block
+/// nibble of `light`) with the cells that emit light. The values are mapped
+/// to that info in one pass over the section's packed storage into `stage`
+/// (index order), then copied a row of 16 along x at a time: the region's
+/// rows are 48 apart, so the two cannot be one.
 fn states_of(
     section: &Section,
     tables: &LightTables,
     at: At,
     states: &mut [u16],
-    block: &mut [u8],
+    light: &mut [u8],
     buckets: &mut [Vec<u32>; 14],
     scratch: &mut SectionScratch,
 ) {
@@ -604,7 +603,7 @@ fn states_of(
                 if info > 0xFFFF {
                     for x in 0..16 {
                         let em = at.emission(info, ly << 8 | lz << 4 | x).min(15);
-                        block[p + x] = em;
+                        light[p + x] = em;
                         if em > 1 {
                             buckets[(em - 2) as usize].push(pack_pos(at.x + x, y, z));
                         }
@@ -649,7 +648,7 @@ fn states_of(
                     states[p + x] = info as u16;
                     if info > 0xFFFF {
                         let em = at.emission(info, i + x).min(15);
-                        block[p + x] = em;
+                        light[p + x] = em;
                         if em > 1 {
                             buckets[(em - 2) as usize].push(pack_pos(at.x + x, y, z));
                         }
@@ -720,17 +719,19 @@ fn light_chunk_with_scratch(
     let total = W * W * h;
     debug_assert!(h <= (1 << (32 - Y_SHIFT)));
 
+    // Heights vary by whole sections. Growing geometrically for one taller
+    // neighbour can leave nearly twice the region in every pooled scratch.
     scratch.states.clear();
+    scratch.states.reserve_exact(total);
     scratch.states.resize(total, 0);
-    scratch.sky.clear();
-    scratch.sky.resize(total, 0);
-    scratch.block.clear();
-    scratch.block.resize(total, 0);
+    scratch.light.clear();
+    scratch.light.reserve_exact(total);
+    scratch.light.resize(total, 0);
     scratch.clear_queues();
 
     {
         let states = &mut scratch.states[..total];
-        let block = &mut scratch.block[..total];
+        let light = &mut scratch.light[..total];
         let buckets = &mut scratch.buckets;
         let section_scratch = &mut scratch.section;
 
@@ -750,7 +751,7 @@ fn light_chunk_with_scratch(
                         z: z_base,
                         dynamic: &chunk.dynamic_emission,
                     };
-                    states_of(section, tables, at, states, block, buckets, section_scratch);
+                    states_of(section, tables, at, states, light, buckets, section_scratch);
                 }
             }
         }
@@ -765,8 +766,7 @@ fn light_chunk_with_scratch(
     }
 
     let states = &scratch.states[..total];
-    let sky = &mut scratch.sky[..total];
-    let block = &mut scratch.block[..total];
+    let light = &mut scratch.light[..total];
     let buckets = &mut scratch.buckets;
     let present = &scratch.present[..W * W];
     let block_masks = &tables.block_masks;
@@ -774,7 +774,7 @@ fn light_chunk_with_scratch(
 
     // 14-bucket descending BFS (levels 15 down to 2): every cell is expanded
     // at most once at its final light level, eliminating FIFO re-visits.
-    let spread = |light: &mut [u8], buckets: &mut [Vec<u32>; 14]| {
+    let spread = |light: &mut [u8], buckets: &mut [Vec<u32>; 14], shift: u32| {
         for b in (0..14).rev() {
             let level = (b + 2) as u8;
             let min_threshold = level - 1;
@@ -785,7 +785,7 @@ fn light_chunk_with_scratch(
                 let y = (entry >> Y_SHIFT) as usize;
                 let col = z * W + x;
                 let p = y * (W * W) + col;
-                if light[p] != level {
+                if light[p] >> shift != level {
                     continue;
                 }
                 let from = states[p];
@@ -796,7 +796,7 @@ fn light_chunk_with_scratch(
                 macro_rules! step_neighbour {
                     ($d:expr, $q:expr, $next_entry:expr) => {{
                         let q = $q;
-                        let cur = light[q];
+                        let cur = light[q] >> shift;
                         if cur < min_threshold {
                             let to = states[q];
                             let damp = (to & 0xF).max(1) as u8;
@@ -805,7 +805,7 @@ fn light_chunk_with_scratch(
                                 if (from | to) < 16
                                     || block_masks[from_row + (to >> 4) as usize] & (1 << $d) == 0
                                 {
-                                    light[q] = new_level;
+                                    light[q] = (light[q] & !(15 << shift)) | (new_level << shift);
                                     if new_level > 1 {
                                         lower[(new_level - 2) as usize].push($next_entry);
                                     }
@@ -837,8 +837,10 @@ fn light_chunk_with_scratch(
         }
     };
 
+    // Flood block light while the high nibble is zero. Sky light then
+    // reuses the same buckets and preserves the completed low nibble.
     if buckets.iter().any(|b| !b.is_empty()) {
-        spread(block, buckets);
+        spread(light, buckets, 0);
     }
 
     if sky_light && h > 0 {
@@ -847,7 +849,9 @@ fn light_chunk_with_scratch(
         let mut max_lowest = 0usize;
         let top_y = (top_section * 16).min(h - 1);
         if all_present {
-            sky[top_y * (W * W)..h * (W * W)].fill(15);
+            for cell in &mut light[top_y * (W * W)..h * (W * W)] {
+                *cell |= 0xF0;
+            }
         }
         for (dz, row) in region.iter().enumerate() {
             let z_base = dz * 16;
@@ -869,7 +873,9 @@ fn light_chunk_with_scratch(
                     let y_off = y * (W * W);
                     for lz in 0..16 {
                         let row_start = y_off + (z_base + lz) * W + x_base;
-                        sky[row_start..row_start + 16].fill(15);
+                        for cell in &mut light[row_start..row_start + 16] {
+                            *cell |= 0xF0;
+                        }
                     }
                 }
                 if start_y == 0 {
@@ -892,7 +898,7 @@ fn light_chunk_with_scratch(
                                 }
                                 y -= 1;
                                 p = next_p;
-                                sky[p] = 15;
+                                light[p] |= 0xF0;
                             }
                             lowest[col] = y as i32;
                             max_lowest = max_lowest.max(y);
@@ -949,25 +955,19 @@ fn light_chunk_with_scratch(
                 }
             }
             if !buckets[13].is_empty() {
-                spread(sky, buckets);
+                spread(light, buckets, 4);
             }
         }
     }
 
-    let result = pack_lighting(sections, h, sky, block, sky_light);
+    let result = pack_lighting(sections, h, light, sky_light);
     scratch.clear_queues();
     result
 }
 
 /// Extract just the centre column's light (`sections` of it); never copy
 /// worker snapshot sections.
-fn pack_lighting(
-    sections: usize,
-    h: usize,
-    sky: &[u8],
-    block: &[u8],
-    sky_light: bool,
-) -> Vec<Light> {
+fn pack_lighting(sections: usize, h: usize, light: &[u8], sky_light: bool) -> Vec<Light> {
     let open = if sky_light { 0xF0 } else { 0x00 };
     let mut data = [open; 4096];
     (0..sections)
@@ -986,15 +986,7 @@ fn pack_lighting(
                 for lz in 0..16 {
                     let p_row = y_offset + (16 + lz) * W + 16;
                     let out_row = (ly << 8) | (lz << 4);
-                    let sky_row = &sky[p_row..p_row + 16];
-                    let block_row = &block[p_row..p_row + 16];
-                    for ((out, &s), &b) in data[out_row..out_row + 16]
-                        .iter_mut()
-                        .zip(sky_row)
-                        .zip(block_row)
-                    {
-                        *out = (s << 4) | b;
-                    }
+                    data[out_row..out_row + 16].copy_from_slice(&light[p_row..p_row + 16]);
                 }
             }
             Light::from_slice(&data)
@@ -2880,10 +2872,11 @@ pub(crate) mod tests {
         let h = HEIGHT as usize;
         let sky: Vec<_> = (0..W * W * h).map(|i| (i % 16) as u8).collect();
         let block: Vec<_> = (0..W * W * h).map(|i| ((i / 16) % 16) as u8).collect();
+        let packed: Vec<_> = sky.iter().zip(&block).map(|(s, b)| s << 4 | b).collect();
         let mut old = fixture.clone();
         let mut new = fixture.clone();
         baseline_apply(&mut old, baseline_pack(&fixture, h, &sky, &block));
-        apply_lighting(&mut new, pack_lighting(SECTIONS, h, &sky, &block, true));
+        apply_lighting(&mut new, pack_lighting(SECTIONS, h, &packed, true));
         for (a, b) in old.sections.iter().zip(&new.sections) {
             for i in 0..4096 {
                 assert_eq!(a.light(i), b.light(i));
@@ -2900,20 +2893,14 @@ pub(crate) mod tests {
                     let mut current = fixture.clone();
                     let held = shared.then(|| current.clone());
                     // Warm up and detach for the uniquely-owned scenario.
-                    apply_lighting(&mut current, pack_lighting(SECTIONS, h, &sky, &block, true));
+                    apply_lighting(&mut current, pack_lighting(SECTIONS, h, &packed, true));
                     let started = Instant::now();
                     for _ in 0..500 {
                         let retained = shared.then(|| current.clone());
                         if optimized {
                             apply_lighting(
                                 black_box(&mut current),
-                                pack_lighting(
-                                    SECTIONS,
-                                    h,
-                                    black_box(&sky),
-                                    black_box(&block),
-                                    true,
-                                ),
+                                pack_lighting(SECTIONS, h, black_box(&packed), true),
                             );
                         } else {
                             baseline_apply(
@@ -3225,7 +3212,8 @@ pub(crate) mod tests {
         };
         spread(&mut sky, &mut sky_queue);
         spread(&mut block, &mut queue);
-        pack_lighting(sections, h, &sky, &block, sky_light)
+        let packed: Vec<_> = sky.iter().zip(&block).map(|(s, b)| s << 4 | b).collect();
+        pack_lighting(sections, h, &packed, sky_light)
     }
 
     /// 600 states of every dampening, the last 300 of them light sources (a

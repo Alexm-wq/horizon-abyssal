@@ -290,6 +290,11 @@ pub struct ItemInfo {
     /// behaviour it has where Horizon follows the template (`ItemInfo::is`).
     /// None for vanilla's items.
     pub template: Option<Arc<str>>,
+    /// `Item.requiredFeatures`: the feature flags the item needs a level to
+    /// enable (`ItemStack.isItemEnabled`). Empty is vanilla's default set,
+    /// `FeatureFlags.VANILLA_SET` (`minecraft:vanilla`), which every item the
+    /// resource tables load declares.
+    pub required_features: Vec<String>,
 }
 impl ItemInfo {
     /// Whether this item is the vanilla item `vanilla`, or a content mod's item
@@ -1183,6 +1188,9 @@ impl Items {
                         .map(|(_, rest)| (*rest).to_owned())
                         .or_else(|| mod_remainders.get(name).cloned()),
                     template: mod_templates.get(name).map(|t| Arc::from(t.as_str())),
+                    // The resource tables record no required features: every
+                    // loaded item declares vanilla's default set when empty.
+                    required_features: Vec::new(),
                     villager_food: c["minecraft:villager_food"]["nutrition"]
                         .as_i64()
                         .map(|n| n as i32),
@@ -2993,7 +3001,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                     stack.data_mut().set_loot_name(&id, &f["name"]);
                     stack.tidy();
                 }
-                "minecraft:set_components" => apply_components(stack, &f["components"]),
+                "minecraft:set_components" => apply_components(stack, &f["components"], self.items),
                 // A mod's own kind: the function hook changes the stack, as it
                 // does in the main loot engine.
                 k if k.contains(':') && !k.starts_with("minecraft:") => {
@@ -3010,15 +3018,16 @@ impl<R: RandomSource> LootContext<'_, R> {
     }
 }
 
-/// `SetComponentsFunction.run`: `ItemStack.applyComponents` with the patch
-/// (`!id` removes a component), read back as a saved stack's components are,
-/// so a modelled one (a potion's contents, a book's pages) lands in its field.
-fn apply_components(stack: &mut ItemStack, patch: &Value) {
+/// `SetComponentsFunction.run`: `ItemStack.applyComponentsAndValidate` with
+/// the patch (`!id` removes a component), so a patch whose result fails
+/// `validateStrict` — count over a lowered max stack size, max damage beside
+/// stackability, an over-size or overweight contained stack — reverts to the
+/// pre-patch stack whole, as vanilla's `restorePatch` does. The validating
+/// port is the one `/item modify` uses; modelled components (a potion's
+/// contents, a book's pages) land in their fields through it too.
+fn apply_components(stack: &mut ItemStack, patch: &Value, items: &Items) {
     use horizon_core::nbt::Tag;
-    let mut saved = match crate::item_data::encode_components(stack) {
-        Some(Tag::Compound(c)) => c,
-        _ => Default::default(),
-    };
+    let mut compound = horizon_core::nbt::Compound::new();
     for (key, value) in patch.as_object().into_iter().flatten() {
         let (removed, id) = key
             .strip_prefix('!')
@@ -3028,22 +3037,15 @@ fn apply_components(stack: &mut ItemStack, patch: &Value) {
         } else {
             format!("minecraft:{id}")
         };
-        saved.remove(&id.as_str().into());
-        saved.remove(&format!("!{id}").as_str().into());
-        if removed {
-            saved.insert(
-                format!("!{id}").as_str().into(),
-                Tag::compound(Vec::<(&str, Tag)>::new()),
-            );
+        let key = if removed { format!("!{id}") } else { id };
+        let value = if removed {
+            Tag::compound(Vec::<(&str, Tag)>::new())
         } else {
-            saved.insert(
-                id.as_str().into(),
-                horizon_client_core::scoreboard::json_to_tag(value),
-            );
-        }
+            horizon_client_core::scoreboard::json_to_tag(value)
+        };
+        compound.insert(key.as_str().into(), value);
     }
-    (stack.damage, stack.extra) = crate::item_data::decode_components(Some(&Tag::Compound(saved)));
-    stack.tidy();
+    crate::item_data::apply_components_and_validate(stack, &compound, items);
 }
 
 /// The items engine's stack as the loot engine's (`LootStack`), for a mod's
@@ -5504,7 +5506,14 @@ mod tests {
     /// set_components reach the stack, as they do in a chest's roll.
     #[test]
     fn set_name_and_set_components_reach_the_rolled_item() {
-        let items = Items::for_tests(HashMap::new());
+        let mut items = Items::for_tests(HashMap::new());
+        // The apple's prototype carries `food`, as the prepared game's does:
+        // a removal marker survives only for a component the prototype has.
+        let (food, _) = horizon_core::nbt::parse_snbt(r#"{"minecraft:food":{}}"#).unwrap();
+        let horizon_core::nbt::Tag::Compound(food) = food else {
+            panic!("a prototype compound");
+        };
+        items.component_defaults = Arc::new(HashMap::from([("minecraft:apple".to_owned(), food)]));
         let props = horizon_world::chunk::BlockProperties::new();
         let effects = json!({"custom_effects":[{"id":"minecraft:absorption","duration":2400}]});
         let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:potion",
@@ -5532,6 +5541,49 @@ mod tests {
         let drops = ctx(&items, None, &props, "").evaluate(&apple, &mut LegacyRandom::new(1));
         let saved = crate::item_data::encode_components(&drops[0]).expect("components");
         assert!(saved.get("!minecraft:food").is_some());
+    }
+
+    /// `SetComponentsFunction`/`applyComponentsAndValidate`: a patch that
+    /// leaves the stack strict-invalid (here a count of 64 over a lowered
+    /// max stack size of 16) reverts whole — the harmless companion entry
+    /// in the same patch goes with it — while a patch that stays valid
+    /// lands.
+    #[test]
+    fn a_strict_invalid_set_components_patch_reverts_whole() {
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let roll = |patch: serde_json::Value| {
+            let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:ender_pearl",
+                "modifier":[
+                    {"type":"minecraft:set_count","count":64,"add":false},
+                    {"type":"minecraft:set_components","components":patch}]}]}]});
+            ctx(&items, None, &props, "")
+                .evaluate(&table, &mut LegacyRandom::new(1))
+                .into_iter()
+                .next()
+                .expect("one drop")
+        };
+        let reverted = roll(json!({
+            "minecraft:max_stack_size": 16,
+            "minecraft:custom_data": {"kept": 1},
+        }));
+        assert_eq!(
+            (&*reverted.item, reverted.count),
+            ("minecraft:ender_pearl", 64)
+        );
+        let saved = crate::item_data::encode_components(&reverted);
+        assert!(saved.is_none(), "the whole patch reverted: {saved:?}");
+        let kept = roll(json!({
+            "minecraft:max_stack_size": 99,
+            "minecraft:custom_data": {"kept": 1},
+        }));
+        let saved = crate::item_data::encode_components(&kept).expect("components");
+        assert_eq!(
+            saved
+                .get("minecraft:custom_data")
+                .and_then(|t| t.get("kept")),
+            Some(&horizon_core::nbt::Tag::Int(1))
+        );
     }
 
     /// `/loot give` and every other table this dispatcher rolls: the two

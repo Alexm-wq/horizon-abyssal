@@ -170,7 +170,8 @@ impl LaunchArguments {
                 | "--server-thread"
                 | "--in-frame"
                 | "--no-server-thread"
-                | "--pregen" => {
+                | "--pregen"
+                | "--warm-cache" => {
                     rest.push(Argument::Switch(arg));
                 }
                 _ => {

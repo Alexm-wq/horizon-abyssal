@@ -661,6 +661,7 @@ pub(super) struct Present {
     pub height: f32,
     pub creative: bool,
     pub spectator: bool,
+    pub adventure: bool,
     pub alive: bool,
     /// Trial Omen, else Bad Omen, among the guest's effects.
     pub omen: Option<horizon_client::mobs::trial_spawner::Omen>,
@@ -690,6 +691,7 @@ impl Game<'_> {
                     height: g.dimensions().height,
                     creative: g.creative(),
                     spectator: g.spectator(),
+                    adventure: g.game_mode == horizon_core::game_mode::GameMode::Adventure.id(),
                     alive: !g.dead,
                     omen: omen_of(effects),
                 }

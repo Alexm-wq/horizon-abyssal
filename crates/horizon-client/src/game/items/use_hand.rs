@@ -997,6 +997,11 @@ impl Game<'_> {
         let ctx = horizon_client::enchant::EffectContext {
             this: Some("minecraft:player"),
             items: Some(world_items!(self)),
+            // `Enchantment.entityContext`: ORIGIN is the player's position.
+            origin: self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
             ..Default::default()
         };
         let enchantments = &world_stations!(self).enchantments;

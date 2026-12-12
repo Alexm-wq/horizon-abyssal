@@ -16,20 +16,23 @@ pub struct UpdateRecipes {
 }
 impl Codec<UpdateRecipes> for UpdateRecipes {
     fn read(r: &mut Reader) -> Result<Self> {
-        let count = r.count(r.remaining())?;
-        let mut properties = Vec::with_capacity(count.min(4096));
-        for _ in 0..count {
+        let sets = r.count(r.remaining())?;
+        let mut properties = r.vec_for(sets)?;
+        for _ in 0..sets {
             let key = r.string(32767)?;
             let count = r.count(r.remaining())?;
-            let mut items = Vec::with_capacity(r.initial_capacity(count));
+            let mut items = r.vec_for(count)?;
             for _ in 0..count {
+                Reader::grow_charged(&mut items, count);
                 items.push(crate::adapter::ids::item(r.varint()?));
             }
+            Reader::grow_charged(&mut properties, sets);
             properties.push((key, items));
         }
         let count = r.count(r.remaining())?;
-        let mut stonecutter = Vec::with_capacity(r.initial_capacity(count));
+        let mut stonecutter = r.vec_for(count)?;
         for _ in 0..count {
+            Reader::grow_charged(&mut stonecutter, count);
             stonecutter.push((HolderSet::read(r)?, SlotDisplay::read(r)?));
         }
         Ok(Self {

@@ -490,12 +490,13 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                 }
             }
             if destroyed {
-                // Level event 1022, once the game has broken a block.
+                // Level event 1022, once the game has broken a block: the
+                // client level-event table plays it at volume 2.0.
                 let start = events.len();
                 events.push(MobEvent::LevelEventSound {
                     sound: "entity.wither.break_block",
                     at: [m.position.x, m.position.y, m.position.z],
-                    volume: 1.0,
+                    volume: 2.0,
                     spread: 0.0,
                 });
                 super::after_break(events, w.asks_living_destroy_block, m.id, start);
@@ -651,11 +652,15 @@ mod tests {
                             ..
                         }
                     )));
+                    // Level event 1022 plays `entity.wither.break_block` at
+                    // volume 2.0 (the client level-event table), so the pushed
+                    // sound carries 2.0, not 1.0.
                     let plain = events.iter().any(|e| {
                         matches!(
                             e,
                             MobEvent::LevelEventSound {
                                 sound: "entity.wither.break_block",
+                                volume: 2.0,
                                 ..
                             }
                         )
@@ -663,7 +668,7 @@ mod tests {
                     let deferred = events.iter().any(|e| matches!(
                         e,
                         MobEvent::IfBroke { mob: 1, effects, .. }
-                            if matches!(effects.as_slice(), [MobEvent::LevelEventSound { sound: "entity.wither.break_block", .. }])
+                            if matches!(effects.as_slice(), [MobEvent::LevelEventSound { sound: "entity.wither.break_block", volume: 2.0, .. }])
                     ));
                     assert_eq!((plain, deferred), (!asks, asks), "asks: {asks}");
                 }

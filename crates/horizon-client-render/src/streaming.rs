@@ -1338,6 +1338,27 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
             Rank::new(class, q.priority)
         })
     }
+    fn queued(&self) -> usize {
+        if self
+            .shared
+            .aborted
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // Only saves run while aborted, one worker per save: reporting
+            // two when two are pending lets the first save's worker wake a
+            // peer instead of running both saves in series.
+            return self
+                .shared
+                .queue
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|q| matches!(q.job, Job::Save(..)))
+                .take(2)
+                .count();
+        }
+        self.shared.queue.lock().unwrap().len()
+    }
     fn run(&self, worker: usize) -> bool {
         let Some(job) = self.shared.queue.lock().unwrap().pop() else {
             return false;
@@ -2376,6 +2397,19 @@ impl Streaming {
         plan: StreamingUpdate,
     ) -> (Vec<((i32, i32, i32), SectionMesh)>, Vec<Arc<Chunk>>) {
         let (commit, protos) = self.prepare_commit(world, plan);
+        self.submit_commit(world, commit, protos)
+    }
+
+    /// Submit a prepared commit's proto saves, then schedule the next round
+    /// of work (`complete_commit`). Splitting `finish_update` here lets the
+    /// caller snapshot the protos between the two: the mod hooks on a proto
+    /// save run before its save job starts.
+    pub fn submit_commit(
+        &mut self,
+        world: &mut World,
+        commit: StreamingCommit,
+        protos: Vec<ProtoSave>,
+    ) -> (Vec<((i32, i32, i32), SectionMesh)>, Vec<Arc<Chunk>>) {
         self.submit_protos(protos);
         self.complete_commit(world, commit)
     }

@@ -719,7 +719,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 b.fluid(state),
             );
             self.set_block(*pos, b.air(), 18);
-            self.game_event(*pos, "minecraft:block_destroy");
+            self.game_event_state(*pos, "minecraft:block_destroy", state);
             to_update.push(state);
         }
         for (i, pos) in to_push.iter().enumerate().rev() {
@@ -851,7 +851,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 volume: 0.5,
                 pitch,
             });
-            self.game_event(pos, "minecraft:block_activate");
+            self.game_event_state(pos, "minecraft:block_activate", extended_state);
         } else if a == 1 || a == 2 {
             self.moving_piston_final_tick(rel(pos, direction));
             let moving = self.moving_piston_state(direction, sticky);
@@ -920,7 +920,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 volume: 0.5,
                 pitch,
             });
-            self.game_event(pos, "minecraft:block_deactivate");
+            self.game_event_state(pos, "minecraft:block_deactivate", moving);
         }
         !refused
     }

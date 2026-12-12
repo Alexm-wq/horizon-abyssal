@@ -15,6 +15,7 @@ members = [
     "crates/horizon-pregen",
 
     "crates/horizon-core",
+    "crates/horizon-simd",
     "crates/horizon-platform",
     "crates/horizon-addresses",
     "crates/horizon-mod-runtime",

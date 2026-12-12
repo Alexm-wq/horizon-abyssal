@@ -260,7 +260,11 @@ impl Game<'_> {
     /// after an EnderDragonPart is successfully hit.
     pub(super) fn post_attack_dragon_burst(&mut self) {
         if let Some(held) = self.held().cloned() {
-            self.post_attack_bursts(&held, "minecraft:ender_dragon");
+            let origin = self
+                .dragon
+                .as_ref()
+                .map(|d| [d.position.x, d.position.y, d.position.z]);
+            self.post_attack_bursts(&held, "minecraft:ender_dragon", origin);
         }
     }
 
@@ -479,6 +483,7 @@ impl Game<'_> {
                     attacker: p.owner,
                     from: Some([p.previous.x, p.previous.y, p.previous.z]),
                     attacker_species: owner_breeze.then_some(Species::Breeze),
+                    direct: true,
                 };
                 let mut hurt = false;
                 if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {

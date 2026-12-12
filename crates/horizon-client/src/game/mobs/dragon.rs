@@ -540,6 +540,11 @@ pub(in crate::game) struct Dragon {
     /// dragon reads its saved `Silent` instead (`Game::dragon_silent`).
     pub(super) silent: bool,
     random: LegacyRandom,
+    /// The client copy's own random (`EnderDragon` on a client is a second
+    /// entity with its own stream): the integrated dragon's client-only
+    /// draws (the dying puff's offsets) come from here, so they never shift
+    /// the server stream's rolls.
+    client_random: LegacyRandom,
 }
 /// A player in the fight: the window's own player, or a guest by
 /// connection (a LAN or server player).
@@ -707,6 +712,7 @@ fn is_fire(kind: DamageKind) -> bool {
         attacker: None,
         from: None,
         attacker_species: None,
+        direct: false,
     };
     source.is_fire()
 }
@@ -779,6 +785,7 @@ impl Dragon {
             no_ai: false,
             silent: false,
             random: LegacyRandom::new(seed),
+            client_random: LegacyRandom::new(seed.wrapping_add(1)),
         }
     }
     /// DragonFlightHistory.record.
@@ -801,6 +808,37 @@ impl Dragon {
     }
     pub fn alive(&self) -> bool {
         self.health > 0.0
+    }
+    /// `LivingEntity.getMaxHealth`: the live `minecraft:max_health` value
+    /// (the type's 200 unless a saved entry or a modifier moved it), not the
+    /// base constant.
+    pub(super) fn max_health(
+        &self,
+        catalog: &std::sync::Arc<horizon_world::attributes::entity::Catalog>,
+    ) -> f32 {
+        const NAME: &str = "minecraft:max_health";
+        // The type's supplier base, as a computed read of an unbuilt map
+        // would give it: a mod's `modify_entity_attributes` addition moved
+        // it in the catalog, so the fast path below must not bypass it with
+        // the constant (only a missing row or attribute falls back to it).
+        let supplier = catalog
+            .id(NAME)
+            .and_then(|id| catalog.default_base("minecraft:ender_dragon", id))
+            .map_or(MAX_HEALTH as f64, |base| {
+                catalog.definition(NAME).map_or(base, |d| d.sanitize(base))
+            }) as f32;
+        if self.live.built().is_none() && !self.live.unbuilt_names(NAME) {
+            return supplier;
+        }
+        self.live
+            .read(
+                catalog,
+                "minecraft:ender_dragon",
+                NAME,
+                horizon_world::attribute_map::ValueKind::Computed,
+                Vec::new,
+            )
+            .map_or(supplier, |v| v as f32)
     }
     /// `EnderDragon.isFlapping`: a wing beat between `oFlapTime` and `flapTime`
     /// (`Mth.cos(t * 6.2831855F)` crossing -0.3 upwards).
@@ -2183,6 +2221,7 @@ impl Game<'_> {
                 attacker: by_player.then_some(Who::Player),
                 from: None,
                 attacker_species: None,
+                direct: false,
             });
             // `damageSources().explosion(crystal, player)`: the crystal is the direct entity.
             if kind == DamageKind::Explosion {
@@ -2784,6 +2823,24 @@ impl Game<'_> {
                 }
             }
             Phase::Dying { target, time } => {
+                // `DragonDeathPhase.doClientTick` on the integrated dragon's
+                // client copy: an explosion puff every 10 ticks through the
+                // whole dying flight, tested on the old time before the
+                // server tick's increment. The remote copy draws the same
+                // puff in `remote_dragon_phase_tick`.
+                if *time % 10 == 0 {
+                    let r = &mut self.dragon.as_mut().expect("dragon").client_random;
+                    let o = [
+                        f64::from((r.next_float() - 0.5) * 8.0),
+                        f64::from((r.next_float() - 0.5) * 4.0),
+                        f64::from((r.next_float() - 0.5) * 8.0),
+                    ];
+                    self.particles.add(
+                        &ParticleOptions::simple(ParticleType::ExplosionEmitter),
+                        [pos.x + o[0], pos.y + 2.0 + o[1], pos.z + o[2]],
+                        [0.0; 3],
+                    );
+                }
                 *time += 1;
                 let t = *target.get_or_insert(Vec3::new(
                     0.5,
@@ -3118,7 +3175,25 @@ impl Game<'_> {
                 .into_iter()
                 .filter(|p| p.alive && !p.creative && !p.spectator)
                 .collect();
-            for p in players {
+            // `Entity.doTeamsAllowDamage` of the dragon against each player,
+            // as the mob loop below asks it: wings still push a protected
+            // teammate, but neither wing nor head damage lands.
+            let dragon_team = self.mob_team(d.id);
+            let allowed: Vec<bool> = players
+                .iter()
+                .map(|p| {
+                    let theirs = match p.who {
+                        FightWho::Host => self.player_team(),
+                        FightWho::Guest(conn) => self
+                            .lan
+                            .as_ref()
+                            .and_then(|h| h.hub.guest(conn))
+                            .and_then(|g| self.score.board.players_team(&g.name)),
+                    };
+                    horizon_client::scoreboard::teams_allow_damage(dragon_team, theirs)
+                })
+                .collect();
+            for (p, &allowed) in players.iter().zip(&allowed) {
                 // knockBack, once for each wing whose zone holds them.
                 for w in wings {
                     let zone = w
@@ -3128,15 +3203,19 @@ impl Game<'_> {
                         let (xd, zd) = (p.position.x - bc, p.position.z - bz);
                         let dd = (xd * xd + zd * zd).max(0.1);
                         let push = Vec3::new(xd / dd * 4.0, f64::from(0.2_f32), zd / dd * 4.0);
-                        self.as_fight_player(p.who, |g| g.dragon_wing_knock_back(push, sitting));
+                        self.as_fight_player(p.who, |g| {
+                            g.dragon_wing_knock_back(push, sitting, allowed)
+                        });
                     }
                 }
                 // hurt: the head and the neck.
-                for h in heads {
-                    if h.inflate(Vec3::new(1.0, 1.0, 1.0)).intersects(p.bounds) {
-                        self.as_fight_player(p.who, |g| {
-                            g.dragon_hurts_player("minecraft:mob_attack", 10.0);
-                        });
+                if allowed {
+                    for h in heads {
+                        if h.inflate(Vec3::new(1.0, 1.0, 1.0)).intersects(p.bounds) {
+                            self.as_fight_player(p.who, |g| {
+                                g.dragon_hurts_player("minecraft:mob_attack", 10.0);
+                            });
+                        }
                     }
                 }
             }
@@ -3507,12 +3586,14 @@ impl Game<'_> {
     }
     /// `EnderDragon.knockBack` on the player in a wing's zone: pushed away
     /// from the body, and hurt for 5 unless the dragon is perched
-    /// (`isSitting`) or a mob hurt the player within the last 2 ticks
-    /// (`getLastHurtByMobTimestamp() < tickCount - 2`).
-    fn dragon_wing_knock_back(&mut self, push: Vec3, sitting: bool) {
+    /// (`isSitting`), their teams forbid the damage
+    /// (`Entity.doTeamsAllowDamage`), or a mob hurt the player within the
+    /// last 2 ticks (`getLastHurtByMobTimestamp() < tickCount - 2`). The
+    /// post-attack effects (Thorns) follow the same gate as the damage.
+    fn dragon_wing_knock_back(&mut self, push: Vec3, sitting: bool, teams_allow: bool) {
         let now = self.world.game_time;
         let hurt_lately = self.player_hurt_by().is_some_and(|(_, at)| at >= now - 2);
-        let hurts = !sitting && !hurt_lately && !self.creative;
+        let hurts = teams_allow && !sitting && !hurt_lately && !self.creative;
         if hurts {
             self.note_dragon_attacker("minecraft:mob_attack");
         }
@@ -3550,12 +3631,16 @@ impl Game<'_> {
         if let Some((velocity, marked)) = before
             && let Some(p) = self.player.as_mut()
         {
-            if !p.health.sync_velocity {
+            // The push is tentative only for a damage refusal the teams
+            // gate did not cause: vanilla pushes before that gate, so a
+            // team-protected player keeps it (a guest's goes out at once).
+            if !p.health.sync_velocity && teams_allow {
                 p.velocity = velocity;
             }
             p.health.sync_velocity |= marked;
         }
-        if !sitting
+        if teams_allow
+            && !sitting
             && !hurt_lately
             && let Some(id) = self.dragon.as_ref().map(|d| d.id)
         {
@@ -3657,11 +3742,9 @@ impl Game<'_> {
         if !near {
             return None;
         }
-        Some(
-            self.dragon
-                .as_ref()
-                .map_or(1.0, |d| (d.health / MAX_HEALTH).clamp(0.0, 1.0)),
-        )
+        Some(self.dragon.as_ref().map_or(1.0, |d| {
+            (d.health / d.max_health(&self.motion.attributes)).clamp(0.0, 1.0)
+        }))
     }
     /// `BossHealthOverlay.shouldPlayMusic`.
     pub(super) fn boss_music(&self) -> bool {
@@ -4149,11 +4232,12 @@ impl Dragon {
         let (position, velocity, yaw) = horizon_client::entity_nbt::boat_from_nbt(tag)?;
         let mut d = Self::new(position, yaw, seed);
         d.velocity = velocity;
+        d.live.load(tag.get("attributes"), |_| true);
         // Vanilla getFloatOr/getIntOr accept any numeric tag type.
-        // LivingEntity.readAdditionalSaveData reads it through setHealth, which
-        // clamps it to the max health.
-        d.health =
-            nbt_value::float(tag.get("Health")).map_or(d.health, |h| (h as f32).min(MAX_HEALTH));
+        // LivingEntity.readAdditionalSaveData reads Health through setHealth,
+        // which clamps it to the live max health: the load in `persist` does
+        // that clamp once the catalog is at hand.
+        d.health = nbt_value::float(tag.get("Health")).map_or(d.health, |h| h as f32);
         d.sitting_damage =
             nbt_value::float(tag.get("sitting_damage_received")).unwrap_or(0.0) as f32;
         if let Some(p) = nbt_value::number(tag.get("DragonPhase")) {
@@ -4166,7 +4250,6 @@ impl Dragon {
         if let Some(equipment) = tag.get("equipment") {
             d.equipment = horizon_items::equipment::Equipment::read(equipment);
         }
-        d.live.load(tag.get("attributes"), |_| true);
         d.no_ai = matches!(tag.get("NoAI"), Some(Tag::Byte(b)) if *b != 0);
         Some(d)
     }

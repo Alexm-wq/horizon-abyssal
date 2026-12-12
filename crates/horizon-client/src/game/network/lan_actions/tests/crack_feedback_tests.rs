@@ -605,3 +605,48 @@ fn a_delayed_destroy_counts_from_its_start_tick_and_holds_the_digs_events() {
         },
     );
 }
+
+/// `ServerLevel.destroyBlockProgress`: a breaker who is not the guest being
+/// dug for (a mob, here id 777) reaches only players strictly within 32
+/// blocks of the block (`distSqr < 1024.0`), never the 64-block radius other
+/// broadcasts use, and never the breaker itself.
+#[test]
+#[ignore = "daily"]
+fn a_mob_breakers_crack_reaches_only_guests_within_32_blocks() {
+    with_dig_game(
+        "host-crack-range",
+        &[
+            ([0.5, 100.0, 0.5], "minecraft:overworld"),
+            ([31.999, 100.0, 0.0], "minecraft:overworld"),
+            ([32.0, 100.0, 0.0], "minecraft:overworld"),
+            ([40.0, 100.0, 0.0], "minecraft:overworld"),
+        ],
+        |game, receivers, pos, _| {
+            game.server_destroy_block_progress(777, pos, 5);
+            assert_eq!(cracks(&receivers[0]), [(777, pos, 5)]);
+            assert_eq!(
+                cracks(&receivers[1]),
+                [(777, pos, 5)],
+                "31.999 blocks is within 32"
+            );
+            assert!(
+                cracks(&receivers[2]).is_empty(),
+                "exactly 32 blocks is out: the test is strict (< 1024.0)"
+            );
+            assert!(
+                cracks(&receivers[3]).is_empty(),
+                "40 blocks is out, though a 64-block broadcast would reach it"
+            );
+            // The breaker (guest conn 1, entity id 1) is left out, as
+            // `ServerLevel.destroyBlockProgress` leaves out `id` itself.
+            game.server_destroy_block_progress(1, pos, 6);
+            assert!(
+                cracks(&receivers[0]).is_empty(),
+                "the breaker gets no crack of its own"
+            );
+            assert_eq!(cracks(&receivers[1]), [(1, pos, 6)]);
+            assert!(cracks(&receivers[2]).is_empty());
+            assert!(cracks(&receivers[3]).is_empty());
+        },
+    );
+}

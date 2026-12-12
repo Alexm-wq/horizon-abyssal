@@ -40,6 +40,7 @@ impl Game<'_> {
             return;
         }
         let params = EntityLootParams {
+            origin: Some([m.position.x, m.position.y, m.position.z]),
             this: self.mob_loot_entity(m),
             ..EntityLootParams::default()
         };

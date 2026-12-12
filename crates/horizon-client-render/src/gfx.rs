@@ -1847,14 +1847,16 @@ pub struct Renderer {
     visbuf: Option<visbuffer::Visbuffer>,
     /// Hardware task+mesh solid terrain (`mesh_shader`, `HORIZON_MESH_SHADER=1`).
     mesh_terrain: Option<surface_setup::mesh_shader::MeshTerrain>,
-    /// Reusable per-frame scratch of `(page, solid_base, fading)` for visible Phase 1 mesh sections.
-    mesh_visible_scratch: Vec<(u32, u32, bool)>,
+    /// Remaining frames to fall back to the legacy solid path after a mesh page-buffer OOM.
+    mesh_oom_fallback_frames: u32,
     /// `flat` draws this frame's sections (off: the per-section draws).
     flat_on: bool,
     /// Occlusion culling of solid section draws, where the GPU's instance
     /// counts reach a multi-draw's entries (Vulkan, Metal).
     cull: Option<cull::Cull>,
     cull_on: bool,
+    /// Explicit non-Hi-Z occlusion override (`HORIZON_GPU_CULL=shader|early`).
+    cull_non_hiz_override: bool,
     /// Solid quads facing away from the eye are left out (`mesher::Sides`).
     sides_on: bool,
     /// The near solid sections culled and drawn on the GPU (`gpu_culling`): its pass,
@@ -1970,6 +1972,7 @@ pub struct Renderer {
     celestial_after_solid_globals: wgpu::Buffer,
     celestial_after_solid_group: wgpu::BindGroup,
     celestial_buffer: wgpu::Buffer,
+    celestial_scratch: Vec<Vertex>,
     mod_celestial: Option<mod_celestial::Layer>,
     end_sky: end_sky::EndSky,
     stars: stars::Stars,
@@ -2177,6 +2180,8 @@ pub struct Renderer {
     /// built, and their pages.
     phase2_draws: Vec<[u32; 5]>,
     phase2_pages: Vec<(u32, Option<u32>)>,
+    /// Camera-relative section tops for water-mirror occlusion culling, reused across frames.
+    water_tops_scratch: Vec<f32>,
     /// Each section's solid draws, to group them by arena page.
     solid_runs: page_runs::PageRuns,
     phase2_runs: page_runs::PageRuns,
@@ -2626,7 +2631,7 @@ fn filtering_uniform(texture_filtering: u32, sprite_width: u32, mipmaps: u32) ->
 }
 /// terrain.wgsl's group 0.
 #[allow(clippy::too_many_arguments)]
-fn terrain_group(
+pub(in crate::gfx) fn terrain_group(
     device: &wgpu::Device,
     label: &str,
     layout: &wgpu::BindGroupLayout,
@@ -5101,17 +5106,6 @@ impl Renderer {
                     &sprite_constants,
                 )
             });
-        let mesh_terrain = flat.as_ref().and_then(|f| {
-            surface_setup::mesh_shader::MeshTerrain::new(
-                &device,
-                &bindings,
-                &f.draw_layout,
-                (frame_format, linear_light),
-                &sprite_constants,
-                hdr_output.is_some(),
-            )
-        });
-        crate::mesher::meshlet::pack_meshlets(mesh_terrain.is_some());
         let multi_draw = device
             .features()
             .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
@@ -5197,6 +5191,7 @@ impl Renderer {
         // the fragment shader (`InShader`), `early` forces early-depth box
         // rasterization (`Early`), `compute` forces Hi-Z compute (`Compute`).
         let cull_env = std::env::var("HORIZON_GPU_CULL");
+        let cull_non_hiz_override = matches!(cull_env.as_deref(), Ok("shader" | "early"));
         let adapter_info = adapter.get_info();
         let cull = cull::Cull::supported(&adapter, &device)
             .filter(|_| occlusion_culling_requested(&adapter_info, cull_env.as_deref().ok()))
@@ -5222,6 +5217,20 @@ impl Renderer {
                 }
                 Some(cull)
             });
+        let mesh_terrain = flat.as_ref().and_then(|f| {
+            surface_setup::mesh_shader::MeshTerrain::new_autotuned(
+                &device,
+                &queue,
+                &adapter_info,
+                &bindings,
+                &f.draw_layout,
+                cull.as_ref().and_then(|c| c.hiz_read_layout()),
+                (frame_format, linear_light),
+                &sprite_constants,
+                hdr_output.is_some(),
+            )
+        });
+        crate::mesher::meshlet::pack_meshlets(mesh_terrain.is_some());
         let depth = Self::depth(&device, &config);
         let world_post = world_post::Post::new(&device, frame_format);
         let uploads = upload::Uploads::new(&device);
@@ -5317,10 +5326,11 @@ impl Renderer {
             #[cfg(debug_assertions)]
             gpu_checks: 0,
             cull,
+            cull_non_hiz_override,
             flat,
             visbuf,
             mesh_terrain,
-            mesh_visible_scratch: Vec::new(),
+            mesh_oom_fallback_frames: 0,
             sky,
             sky_base,
             sky_base_after_solid,
@@ -5387,6 +5397,7 @@ impl Renderer {
             celestial_after_solid_globals,
             celestial_after_solid_group,
             celestial_buffer,
+            celestial_scratch: Vec::new(),
             mod_celestial,
             end_sky: end_sky::EndSky::default(),
             stars,
@@ -5510,6 +5521,7 @@ impl Renderer {
             draw_pages: Vec::new(),
             phase2_draws: Vec::new(),
             phase2_pages: Vec::new(),
+            water_tops_scratch: Vec::new(),
             solid_runs: page_runs::PageRuns::default(),
             phase2_runs: page_runs::PageRuns::default(),
             shadow_runs: page_runs::PageRuns::default(),
@@ -6319,7 +6331,14 @@ impl Renderer {
         if let (Some(mesh_terrain), Some(s)) = (&mut self.mesh_terrain, section.as_ref())
             && s.solid > 0
         {
-            mesh_terrain.insert_section_mesh(s.page, s.solid_base(), s.packed, &s.sides, mesh);
+            mesh_terrain.insert_section_mesh(
+                s.page,
+                s.solid_base(),
+                [key.0, key.1, key.2],
+                s.packed,
+                &s.sides,
+                mesh,
+            );
         }
         let drawn = section.is_some() || facts.empty;
         if drawn {
@@ -6999,6 +7018,8 @@ impl Renderer {
         self.phase2_draws.shrink_to_fit();
         self.phase2_pages.clear();
         self.phase2_pages.shrink_to_fit();
+        self.water_tops_scratch.clear();
+        self.water_tops_scratch.shrink_to_fit();
         self.solid_runs.shrink_to_fit();
         self.phase2_runs.shrink_to_fit();
         self.shadow_runs.shrink_to_fit();
@@ -10168,26 +10189,14 @@ impl Renderer {
         // the frame has draws enough goes by the last one's.
         // A shader pack drawing terrain draws all of it: occlusion culling reads the depth of
         // Horizon's own terrain draw.
-        let mut cull = self
-            .cull
-            .as_mut()
-            .filter(|c| {
-                // Its test boxes are drawn flat: a warped world would hide what it draws bent.
-                self.cull_on
-                    && frame.world_warp.is_none()
-                    && !msaa_on
-                    && !frame.title
-                    && !pack_terrain
-                    && self.multi_draw
-                    // Occlusion is found from the camera, not the mirror's eye: the water
-                    // mirror draws phase 2's sections whole, untested (`Flat::mirror_calls`,
-                    // and the instance counts `indirect_upload` is given).
-                    // It tests the CPU's lists, which leave out GPU culling's sections.
-                    && !gpu_frame
-                    && visible.len() >= c.min_sections
-            })
-            .and_then(|cull| cull.begin(&self.device).then_some(cull));
+        let mesh_oom_backing_off = if self.mesh_oom_fallback_frames > 0 {
+            self.mesh_oom_fallback_frames -= 1;
+            true
+        } else {
+            false
+        };
         let mesh_frame = self.mesh_terrain.is_some()
+            && !mesh_oom_backing_off
             && self.flat.is_some()
             && (self.visbuf.is_none()
                 || self
@@ -10204,8 +10213,31 @@ impl Renderer {
             && self.external.is_none()
             && shadow_view.is_none()
             && self.lods.is_empty()
+            // Honor explicit non-Hi-Z occlusion A/B modes (`HORIZON_GPU_CULL=shader|early`)
+            // by routing them through the legacy terrain path rather than skipping occlusion,
+            // while still allowing single-pass Mesh on automatic raster fallback.
+            && !(self.cull_on && self.cull_non_hiz_override)
             && !self.own_timing.as_ref().is_some_and(|t| t.counters_frame());
-        self.mesh_visible_scratch.clear();
+        let mut cull = self
+            .cull
+            .as_mut()
+            .filter(|c| {
+                // Its test boxes are drawn flat: a warped world would hide what it draws bent.
+                self.cull_on
+                    && frame.world_warp.is_none()
+                    && !msaa_on
+                    && !frame.title
+                    && !pack_terrain
+                    && self.multi_draw
+                    // Occlusion is found from the camera, not the mirror's eye: the water
+                    // mirror draws phase 2's sections whole, untested (`Flat::mirror_calls`,
+                    // and the instance counts `indirect_upload` is given).
+                    // It tests the CPU's lists, which leave out GPU culling's and mesh frames' sections.
+                    && !gpu_frame
+                    && !mesh_frame
+                    && visible.len() >= c.min_sections
+            })
+            .and_then(|cull| cull.begin(&self.device).then_some(cull));
         self.phase2_draws.clear();
         self.phase2_pages.clear();
         self.solid_runs.clear();
@@ -10236,60 +10268,90 @@ impl Renderer {
         // Listed sections whose solid quads the pass draws: it counts them among the
         // sections it kept.
         let mut gpu_solid = 0;
-        for (i, v) in visible.iter().enumerate() {
-            let s = self.sections.get(v.slot);
-            if gpu_frame
-                && s.gpu_draws_solid(crate::streaming::in_view_distance(
-                    from, radius, v.key.0, v.key.2,
-                ))
-            {
-                gpu_solid += 1;
-                continue;
-            }
-            let first_phase = cull.as_ref().is_none_or(|c| c.first(v.slot));
-            if mesh_frame && first_phase {
-                if s.solid > 0 {
-                    let fading = fade_code(s, &v.key) != 0;
-                    self.mesh_visible_scratch
-                        .push((s.page, s.solid_base(), fading));
-                    if let Some(c) = &mut cull {
-                        c.drawn(
+        if !mesh_frame {
+            for (i, v) in visible.iter().enumerate() {
+                let s = self.sections.get(v.slot);
+                if gpu_frame
+                    && s.gpu_draws_solid(crate::streaming::in_view_distance(
+                        from, radius, v.key.0, v.key.2,
+                    ))
+                {
+                    gpu_solid += 1;
+                    continue;
+                }
+                let first_phase = cull.as_ref().is_none_or(|c| c.first(v.slot));
+                let (draws, pages) = if first_phase {
+                    (&mut self.draws, &mut self.draw_pages)
+                } else {
+                    (&mut self.phase2_draws, &mut self.phase2_pages)
+                };
+                let instances = u32::from(first_phase);
+                let mut indices = 0;
+                if !split_solid {
+                    let start = draws.len();
+                    facing_runs_from(
+                        &s.sides,
+                        eye,
+                        mirror_low,
+                        v.origin,
+                        Quads::All,
+                        |first, quads| {
+                            indices += quads * 6;
+                            let base = s.solid_base() + first * 4;
+                            draws.push([quads * 6, instances, 0, base, i as u32]);
+                            pages.push((s.page, None));
+                        },
+                    );
+                    let len = draws.len() - start;
+                    if first_phase {
+                        opaque_draws += len;
+                        self.solid_runs
+                            .push_in(0, v.distance, s.page, start, len, [0; 3]);
+                        if let Some(c) = &mut cull {
+                            c.drawn(
+                                i,
+                                v.slot,
+                                indices,
+                                cull::section_box(self.sections.bounds(v.slot)),
+                            );
+                        }
+                    } else if let Some(c) = &mut cull
+                        && let Some(test) = c.deferred(
                             i,
                             v.slot,
-                            s.solid * 6,
+                            len,
+                            indices,
                             cull::section_box(self.sections.bounds(v.slot)),
-                        );
+                        )
+                    {
+                        phase2_opaque += len;
+                        self.phase2_runs
+                            .push_in(0, v.distance, s.page, start, len, [test, 0, 0]);
                     }
+                    continue;
                 }
-                continue;
-            }
-            let (draws, pages) = if first_phase {
-                (&mut self.draws, &mut self.draw_pages)
-            } else {
-                (&mut self.phase2_draws, &mut self.phase2_pages)
-            };
-            let instances = u32::from(first_phase);
-            let mut indices = 0;
-            if !split_solid {
-                let start = draws.len();
-                facing_runs_from(
-                    &s.sides,
-                    eye,
-                    mirror_low,
-                    v.origin,
-                    Quads::All,
-                    |first, quads| {
+                let parts = parts(fade_code(s, &v.key) != 0);
+                // Each part's (group, first draw, draws).
+                let mut runs = [(0, 0, 0); 2];
+                for (run, &(group, part)) in runs.iter_mut().zip(parts) {
+                    let start = draws.len();
+                    facing_runs_from(&s.sides, eye, mirror_low, v.origin, part, |first, quads| {
                         indices += quads * 6;
                         let base = s.solid_base() + first * 4;
                         draws.push([quads * 6, instances, 0, base, i as u32]);
                         pages.push((s.page, None));
-                    },
-                );
-                let len = draws.len() - start;
+                    });
+                    *run = (group, start, draws.len() - start);
+                }
+                let runs = &runs[..parts.len()];
                 if first_phase {
-                    opaque_draws += len;
-                    self.solid_runs
-                        .push_in(0, v.distance, s.page, start, len, [0; 3]);
+                    for &(group, start, len) in runs {
+                        if group == 0 {
+                            opaque_draws += len;
+                        }
+                        self.solid_runs
+                            .push_in(group, v.distance, s.page, start, len, [0; 3]);
+                    }
                     if let Some(c) = &mut cull {
                         c.drawn(
                             i,
@@ -10298,68 +10360,24 @@ impl Renderer {
                             cull::section_box(self.sections.bounds(v.slot)),
                         );
                     }
-                } else if let Some(c) = &mut cull
-                    && let Some(test) = c.deferred(
+                } else if let Some(c) = &mut cull {
+                    // One test sees the section's draws in both passes.
+                    let total: usize = runs.iter().map(|r| r.2).sum();
+                    if let Some(test) = c.deferred(
                         i,
                         v.slot,
-                        len,
+                        total,
                         indices,
                         cull::section_box(self.sections.bounds(v.slot)),
-                    )
-                {
-                    phase2_opaque += len;
-                    self.phase2_runs
-                        .push_in(0, v.distance, s.page, start, len, [test, 0, 0]);
-                }
-                continue;
-            }
-            let parts = parts(fade_code(s, &v.key) != 0);
-            // Each part's (group, first draw, draws).
-            let mut runs = [(0, 0, 0); 2];
-            for (run, &(group, part)) in runs.iter_mut().zip(parts) {
-                let start = draws.len();
-                facing_runs_from(&s.sides, eye, mirror_low, v.origin, part, |first, quads| {
-                    indices += quads * 6;
-                    let base = s.solid_base() + first * 4;
-                    draws.push([quads * 6, instances, 0, base, i as u32]);
-                    pages.push((s.page, None));
-                });
-                *run = (group, start, draws.len() - start);
-            }
-            let runs = &runs[..parts.len()];
-            if first_phase {
-                for &(group, start, len) in runs {
-                    if group == 0 {
-                        opaque_draws += len;
-                    }
-                    self.solid_runs
-                        .push_in(group, v.distance, s.page, start, len, [0; 3]);
-                }
-                if let Some(c) = &mut cull {
-                    c.drawn(
-                        i,
-                        v.slot,
-                        indices,
-                        cull::section_box(self.sections.bounds(v.slot)),
-                    );
-                }
-            } else if let Some(c) = &mut cull {
-                // One test sees the section's draws in both passes.
-                let total: usize = runs.iter().map(|r| r.2).sum();
-                if let Some(test) = c.deferred(
-                    i,
-                    v.slot,
-                    total,
-                    indices,
-                    cull::section_box(self.sections.bounds(v.slot)),
-                ) {
-                    for &(group, start, len) in runs {
-                        if group == 0 {
-                            phase2_opaque += len;
+                    ) {
+                        for &(group, start, len) in runs {
+                            if group == 0 {
+                                phase2_opaque += len;
+                            }
+                            let tag = [test, u32::from(group), 0];
+                            self.phase2_runs
+                                .push_in(group, v.distance, s.page, start, len, tag);
                         }
-                        let tag = [test, u32::from(group), 0];
-                        self.phase2_runs
-                            .push_in(group, v.distance, s.page, start, len, tag);
                     }
                 }
             }
@@ -10454,18 +10472,17 @@ impl Renderer {
         let water = mirror_plane.map(|p| p - camera.y as f32);
         // Each visible section's top, camera-relative, read now: the sections change below.
         // Only occlusion culling's draws ask, so only then (none: every section is kept).
-        let tops: Vec<f32> = match water.filter(|_| culling) {
-            Some(_) => (visible.iter())
-                .map(|v| {
-                    let top = self
-                        .sections
-                        .bounds(v.slot)
-                        .map_or(f32::INFINITY, |b| b[1].y);
-                    v.origin[1] + top
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let mut tops = std::mem::take(&mut self.water_tops_scratch);
+        tops.clear();
+        if water.is_some() && culling {
+            tops.extend(visible.iter().map(|v| {
+                let top = self
+                    .sections
+                    .bounds(v.slot)
+                    .map_or(f32::INFINITY, |b| b[1].y);
+                v.origin[1] + top
+            }));
+        }
         let above_water =
             |index: u32| water.is_none_or(|w| tops.get(index as usize).is_none_or(|&top| top >= w));
         let solid_draws = self.draws.len() as u32;
@@ -11574,12 +11591,14 @@ impl Renderer {
             self.end_sky.prepare(&self.device, frame.end_sky_sprite);
         }
         if celestial_vertices > 0 {
-            self.uploads.buffer(
-                &mut encoder,
-                &self.celestial_buffer,
-                0,
-                &native_pack::celestial_bytes(pack_tilt, frame, celestial_vertices),
+            let bytes = native_pack::celestial_bytes(
+                pack_tilt,
+                frame,
+                celestial_vertices,
+                &mut self.celestial_scratch,
             );
+            self.uploads
+                .buffer(&mut encoder, &self.celestial_buffer, 0, bytes);
         }
         if defer_sky && (celestial_vertices > 0 || frame.end_sky) {
             let sky_celestial_globals = Globals {
@@ -11790,15 +11809,11 @@ impl Renderer {
             && let Some(flat) = &mut self.flat
         {
             let sections = &self.sections;
-            let cull_ref = self.cull.as_ref().filter(|_| culling);
             let written = flat.write_origins(
                 &self.device,
                 &mut encoder,
                 &mut self.uploads,
                 visible.iter().filter_map(|v| {
-                    if cull_ref.is_some_and(|c| !c.first(v.slot)) {
-                        return None;
-                    }
                     let section = sections.get(v.slot);
                     let code = fade_code(section, &v.key);
                     Some((
@@ -11840,6 +11855,7 @@ impl Renderer {
                 d[1] = u32::from(above_water(d[4]));
             }
         }
+        self.water_tops_scratch = tops;
         let shadow = shadow_indirect.then(|| shadow_solid_draws.clone());
         if let Some((offset, range)) =
             indirect_upload(&mut self.draws, flat_frame, shadow, self.multi_draw)
@@ -11867,19 +11883,52 @@ impl Renderer {
                 bytemuck::cast_slice(&self.draws[range]),
             );
         }
+        let mesh_occluding = mesh_frame
+            && self.cull_on
+            && mirror.is_none()
+            && self.mesh_terrain.as_ref().is_some_and(|m| m.uses_hiz())
+            && self
+                .cull
+                .as_ref()
+                .is_some_and(|c| c.hiz_read_layout().is_some());
         if mesh_frame && let (Some(mesh_terrain), Some(flat)) = (&mut self.mesh_terrain, &self.flat)
         {
             let eye_xyz = eye.map_or([0.0; 3], |e| e.to_array());
             let low_y = mirror_low.unwrap_or(eye_xyz[1]).min(eye_xyz[1]);
-            let mesh_calls = mesh_terrain.prepare_gpu_cull_frame(
+            let depth_size = match &scaled {
+                Some((_, depth)) => depth.texture().size(),
+                None => self.depth.as_ref().expect(WINDOW_DEPTH).texture().size(),
+            };
+            let Some(mesh_calls) = mesh_terrain.prepare_gpu_cull_frame(
                 &self.device,
                 &mut self.uploads,
                 &mut encoder,
                 flat,
+                camera,
                 view.planes.map(|p| p.to_array()),
+                jittered.to_cols_array_2d(),
                 [eye_xyz[0], eye_xyz[1], eye_xyz[2], low_y],
+                [depth_size.width as f32, depth_size.height as f32],
                 eye.is_none(),
-            );
+                mesh_occluding,
+                self.own_timing.as_mut(),
+            ) else {
+                // Out of GPU memory growing a mesh page's buffers: legacy solid draws were
+                // already skipped for this frame, so abandon it instead of presenting with a
+                // missing page, and back off to the legacy solid path so redraws continue
+                // without hitting the consecutive-abandon panic threshold.
+                self.mesh_oom_fallback_frames = 120;
+                return self.abandon_frame(frame_targets::Abandoned::grown(
+                    encoder,
+                    copies,
+                    surface_frame,
+                    fg_frames,
+                    backstop,
+                ));
+            };
+            // When two-phase mesh Hi-Z is active, both the color and visbuffer ID paths issue a
+            // second pair of indirect mesh commands per active page (opaque + cutout).
+            let phase2_mesh_calls = if mesh_occluding { mesh_calls } else { 0 };
             let translucent_calls = if flat_frame {
                 self.flat
                     .as_ref()
@@ -11893,7 +11942,7 @@ impl Renderer {
             } else {
                 translucent_draws as usize
             };
-            section_draw_calls = mesh_calls + translucent_calls;
+            section_draw_calls = mesh_calls + phase2_mesh_calls + translucent_calls;
         }
         // The frame draws into whatever `target_texture` gave: the surface's image,
         // a readback stand-in in the frame's format (a 0.2 pack's float frame, with
@@ -11972,9 +12021,9 @@ impl Renderer {
             Some((color, depth)) => (color, depth),
             None => (&view_target, self.depth.as_ref().expect(WINDOW_DEPTH)),
         };
-        // GPU culling's occlusion test splits the world pass and shares `cull`'s Hi-Z pyramid.
+        // GPU culling and mesh occlusion share `cull`'s Hi-Z pyramid.
         let gpu_occluding = gpu_frame && self.gpu_culling.as_ref().is_some_and(|g| g.occluding());
-        if (culling || gpu_occluding)
+        if (culling || gpu_occluding || mesh_occluding)
             && let Some(cull) = &mut self.cull
         {
             cull.bind_depth(&self.device, world_depth);
@@ -12000,10 +12049,7 @@ impl Renderer {
             );
         }
         let oit = self.oit.as_ref().filter(|_| oit_on);
-        let cull = self
-            .cull
-            .as_ref()
-            .filter(|_| culling && (solid_draws > 0 || (mesh_frame && !visible.is_empty())));
+        let cull = self.cull.as_ref().filter(|_| culling && solid_draws > 0);
         let pack_sky_clear = pack_draws_sky
             .then(|| self.pack_post.as_ref().and_then(|p| p.1.as_ref()))
             .flatten()
@@ -12318,7 +12364,7 @@ impl Renderer {
                 vis.fit_pages(
                     &self.device,
                     [depth.width(), depth.height()],
-                    &mesh_terrain.active_pages(),
+                    mesh_terrain.active_pages(),
                 )
             } else {
                 vis.fit(&self.device, [depth.width(), depth.height()], flat)
@@ -12372,7 +12418,12 @@ impl Renderer {
                         load: wgpu::LoadOp::Clear(0.0),
                         // The visibility buffer's passes, and those after an occlusion test,
                         // draw on after it.
-                        store: if cull.is_some() || gpu_occluding || keep_depth || vis_frame {
+                        store: if cull.is_some()
+                            || gpu_occluding
+                            || mesh_occluding
+                            || keep_depth
+                            || vis_frame
+                        {
                             wgpu::StoreOp::Store
                         } else {
                             wgpu::StoreOp::Discard
@@ -12572,29 +12623,45 @@ impl Renderer {
                         None
                     };
                     drop(ids);
-                    if let Some(cull) = cull {
+                    if mesh_frame && mesh_occluding {
+                        if let Some(cull) = self.cull.as_ref() {
+                            cull.build_hiz(&mut encoder, self.own_timing.as_mut());
+                            if let Some(hiz) = cull.hiz_read_group() {
+                                let mesh_terrain =
+                                    self.mesh_terrain.as_ref().expect("a mesh shader frame");
+                                mesh_terrain.run_phase2_hiz(
+                                    &mut encoder,
+                                    flat,
+                                    hiz,
+                                    self.own_timing.as_mut(),
+                                );
+                                let vis = self.visbuf.as_ref().expect("a visibility buffer frame");
+                                let mut ids = vis.id_pass(
+                                    &mut encoder,
+                                    world_depth,
+                                    false,
+                                    self.own_timing.as_mut(),
+                                );
+                                ids.set_bind_group(0, &self.group, &[]);
+                                mesh_terrain.draw_vis_ids(&mut ids, flat);
+                            }
+                        }
+                    } else if let Some(cull) = cull {
                         if cull.early() {
                             // The test's pipeline draws into the world's colour.
                             let mut test = plain_pass(&mut encoder);
                             cull.test(&mut test);
                         }
                         cull.test_pass(&mut encoder, self.own_timing.as_mut());
-                        if !mesh_frame {
-                            let vertices =
-                                flat_vertices(&self.arena, self.translucent_arena.as_ref());
-                            flat.flatten_phase2(&mut encoder, self.own_timing.as_mut());
-                            let mut ids = vis.id_pass(
-                                &mut encoder,
-                                world_depth,
-                                false,
-                                self.own_timing.as_mut(),
-                            );
-                            ids.set_bind_group(0, &self.group, &[]);
-                            vis.draw_ids_phase2(&mut ids, flat, vertices);
-                        }
+                        let vertices = flat_vertices(&self.arena, self.translucent_arena.as_ref());
+                        flat.flatten_phase2(&mut encoder, self.own_timing.as_mut());
+                        let mut ids =
+                            vis.id_pass(&mut encoder, world_depth, false, self.own_timing.as_mut());
+                        ids.set_bind_group(0, &self.group, &[]);
+                        vis.draw_ids_phase2(&mut ids, flat, vertices);
                     }
                     let vis = self.visbuf.as_mut().expect("a visibility buffer frame");
-                    if let Some(pages) = &mesh_pages {
+                    if let Some(pages) = mesh_pages {
                         vis.resolve_pages(
                             &self.device,
                             &mut encoder,
@@ -12628,60 +12695,22 @@ impl Renderer {
                     pass.set_bind_group(0, &self.group, &[]);
                     pack_frame(&mut pass);
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    if mesh_frame
-                        && let Some(cull) = cull
-                        && solid_draws > phase1_draws
-                    {
-                        pass.set_vertex_buffer(1, self.instances.slice(..));
-                        pass.stage(self.own_timing.as_mut(), "solid terrain phase 2");
-                        if split_solid {
-                            pass.set_pipeline(self.solid_opaque.get(hdr));
-                            self.draw_sections_from(
-                                &mut pass,
-                                &cull.phase2,
-                                phase1_draws,
-                                phase1_draws,
-                                phase2_cutout - phase1_draws,
-                                true,
-                            );
-                            pass.set_pipeline(self.solid_cutout.get(hdr));
-                            self.draw_sections_from(
-                                &mut pass,
-                                &cull.phase2,
-                                phase1_draws,
-                                phase2_cutout,
-                                solid_draws - phase2_cutout,
-                                true,
-                            );
-                        } else {
-                            pass.set_pipeline(solid_pipeline);
-                            self.draw_sections_from(
-                                &mut pass,
-                                &cull.phase2,
-                                phase1_draws,
-                                phase1_draws,
-                                solid_draws - phase1_draws,
-                                true,
-                            );
-                        }
-                    }
                 }
                 Some(flat) if mesh_frame => {
                     let mesh_terrain = self.mesh_terrain.as_ref().expect("a mesh shader frame");
                     pass.stage(self.own_timing.as_mut(), "solid terrain");
                     mesh_terrain.draw_solid(&mut pass, flat, hdr);
-                    if let Some(cull) = cull {
-                        if cull.early() {
-                            if surface.is_some() {
-                                drop(pass);
-                                pass = plain_pass(&mut encoder);
-                            }
-                            pass.split(self.own_timing.as_mut(), "occlusion boxes");
-                            pass.stage(self.own_timing.as_mut(), "occlusion boxes");
-                            cull.test(&mut pass);
-                        }
+                    if mesh_occluding && let Some(cull) = self.cull.as_ref() {
                         drop(pass);
-                        cull.test_pass(&mut encoder, self.own_timing.as_mut());
+                        cull.build_hiz(&mut encoder, self.own_timing.as_mut());
+                        if let Some(hiz) = cull.hiz_read_group() {
+                            mesh_terrain.run_phase2_hiz(
+                                &mut encoder,
+                                flat,
+                                hiz,
+                                self.own_timing.as_mut(),
+                            );
+                        }
                         pass = match &surface {
                             Some(surface) => terrain_pass(
                                 &mut encoder,
@@ -12702,44 +12731,8 @@ impl Renderer {
                         };
                         pass.set_bind_group(0, &self.group, &[]);
                         pack_frame(&mut pass);
-                        if solid_draws > phase1_draws {
-                            pass.set_index_buffer(
-                                self.indices.slice(..),
-                                wgpu::IndexFormat::Uint32,
-                            );
-                            pass.set_vertex_buffer(1, self.instances.slice(..));
-                            pass.stage(self.own_timing.as_mut(), "solid terrain phase 2");
-                            if split_solid {
-                                pass.set_pipeline(self.solid_opaque.get(hdr));
-                                self.draw_sections_from(
-                                    &mut pass,
-                                    &cull.phase2,
-                                    phase1_draws,
-                                    phase1_draws,
-                                    phase2_cutout - phase1_draws,
-                                    true,
-                                );
-                                pass.set_pipeline(self.solid_cutout.get(hdr));
-                                self.draw_sections_from(
-                                    &mut pass,
-                                    &cull.phase2,
-                                    phase1_draws,
-                                    phase2_cutout,
-                                    solid_draws - phase2_cutout,
-                                    true,
-                                );
-                            } else {
-                                pass.set_pipeline(solid_pipeline);
-                                self.draw_sections_from(
-                                    &mut pass,
-                                    &cull.phase2,
-                                    phase1_draws,
-                                    phase1_draws,
-                                    solid_draws - phase1_draws,
-                                    true,
-                                );
-                            }
-                        }
+                        pass.stage(self.own_timing.as_mut(), "solid terrain phase 2");
+                        mesh_terrain.draw_solid(&mut pass, flat, hdr);
                     }
                     pass.set_bind_group(0, &self.group, &[]);
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -13910,7 +13903,8 @@ impl Renderer {
                 |rp: &mut wgpu::RenderPass<'_>,
                  list: pack_post::TerrainList,
                  page: &dyn Fn(&mut wgpu::RenderPass<'_>, u32),
-                 geometry: Option<(u32, &wgpu::BindGroupLayout)>| {
+                 geometry: Option<(u32, &wgpu::BindGroupLayout)>,
+                 geometry_indices: &mut pack_post::GeometryIndicesCache| {
                     use pack_post::TerrainList as L;
                     let shadow = matches!(list, L::ShadowSolid | L::ShadowTranslucent);
                     if !(if shadow {
@@ -13959,16 +13953,12 @@ impl Renderer {
                             };
                             match geometry {
                                 Some((instances, layout)) => {
-                                    let indices =
-                                        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                                            label: Some("Shader pack geometry indices"),
-                                            layout,
-                                            entries: &[wgpu::BindGroupEntry {
-                                                binding: 0,
-                                                resource: flat.indices.as_entire_binding(),
-                                            }],
-                                        });
-                                    rp.set_bind_group(5, &indices, &[]);
+                                    let indices = geometry_indices.get_or_create(
+                                        &self.device,
+                                        &flat.indices,
+                                        layout,
+                                    );
+                                    rp.set_bind_group(5, indices, &[]);
                                     let vertices =
                                         flat_vertices(&self.arena, self.translucent_arena.as_ref());
                                     flat.draw_geometry(rp, calls, vertices, page, instances);
@@ -14796,22 +14786,28 @@ impl Renderer {
         // GameRenderer.render3dHud: the debug crosshair after the hand and
         // the screen effects.
         if overlay.crosshair > 0 {
-            let mut attachments = vec![Some(wgpu::RenderPassColorAttachment {
-                view: hud_target,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })];
-            if let Some(view) = &coverage {
-                attachments.push(Some(hud_coverage::attachment(view)));
-            }
+            let mut attachments: [Option<wgpu::RenderPassColorAttachment<'_>>; 2] = [
+                Some(wgpu::RenderPassColorAttachment {
+                    view: hud_target,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                None,
+            ];
+            let attachment_len = if let Some(view) = &coverage {
+                attachments[1] = Some(hud_coverage::attachment(view));
+                2
+            } else {
+                1
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("3d crosshair"),
                 timestamp_writes: timing.as_mut().and_then(|t| t.writes("Crosshair")),
-                color_attachments: &attachments,
+                color_attachments: &attachments[..attachment_len],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: self.depth.as_ref().expect(WINDOW_DEPTH),
                     depth_ops: Some(wgpu::Operations {

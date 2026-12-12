@@ -189,7 +189,10 @@ fn a_server_falls_back_to_level_dat_old_and_restores_it() {
     let level = |name: &str| {
         Tag::compound([(
             "Data",
-            Tag::compound([("LevelName", Tag::String(name.into()))]),
+            Tag::compound([
+                ("LevelName", Tag::String(name.into())),
+                ("version", Tag::Int(19133)),
+            ]),
         )])
     };
     // Both files broken, or only level.dat_old there: nothing to fall back to.
@@ -213,6 +216,79 @@ fn a_server_falls_back_to_level_dat_old_and_restores_it() {
     assert_eq!(kept, 1);
     // A readable level.dat is left alone.
     assert!(!fall_back_to_level_dat_old(&world));
+    let _ = fs::remove_dir_all(&world);
+}
+
+/// `LevelStorageSource.collectIssues`/`makeLevelSummary`: `Data.version` is
+/// 19132 (Region) or 19133 (Anvil) only — `LevelVersion.parse` reads a
+/// missing or non-numeric one as 0 — so a level.dat outside that set is an
+/// issue for the recovery screen, has no summary for the world list, and
+/// falls back to a good level.dat_old like any other unreadable file.
+#[test]
+fn a_level_dat_with_an_unknown_data_version_is_an_issue() {
+    let world = std::env::temp_dir().join(format!("horizon-dat-version-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&world);
+    fs::create_dir_all(&world).unwrap();
+    let write = |version: Option<Tag>| {
+        let mut data = vec![("LevelName", Tag::String("World".into()))];
+        if let Some(version) = version {
+            data.push(("version", version));
+        }
+        write_dat(
+            &world.join("level.dat"),
+            Tag::compound([("Data", Tag::compound(data))]),
+        )
+        .unwrap();
+    };
+    for version in [19132, 19133] {
+        write(Some(Tag::Int(version)));
+        assert_eq!(level_dat_issue(&world, false), None, "{version}");
+        assert_eq!(level_data_needs_recovery(&world), None, "{version}");
+        assert_eq!(
+            Level::read_summary(&world).unwrap().name,
+            "World",
+            "{version}"
+        );
+    }
+    // 19131 is a version before Anvil that no format vanilla accepts, and a
+    // missing or mistyped `version` reads as 0 there (`LevelVersion.parse`).
+    write(Some(Tag::Int(19131)));
+    assert_eq!(
+        level_dat_issue(&world, false),
+        Some(DatIssue::Unreadable("Unknown data version: 4abb".into()))
+    );
+    assert!(level_data_needs_recovery(&world).is_some());
+    assert!(Level::read_summary(&world).is_none());
+    for version in [None, Some(Tag::String("19133".into()))] {
+        write(version.clone());
+        assert_eq!(
+            level_dat_issue(&world, false),
+            Some(DatIssue::Unreadable("Unknown data version: 0".into())),
+            "{version:?}"
+        );
+        assert!(level_data_needs_recovery(&world).is_some(), "{version:?}");
+        assert!(Level::read_summary(&world).is_none(), "{version:?}");
+    }
+    write(Some(Tag::String("19133".into())));
+    assert_eq!(
+        level_dat_issue(&world, false),
+        Some(DatIssue::Unreadable("Unknown data version: 0".into()))
+    );
+    // A bad version falls back to a good level.dat_old, kept aside.
+    write(Some(Tag::Int(19131)));
+    write_dat(
+        &world.join("level.dat_old"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String("Old".into())),
+                ("version", Tag::Int(19133)),
+            ]),
+        )]),
+    )
+    .unwrap();
+    assert!(fall_back_to_level_dat_old(&world));
+    assert_eq!(Level::read_summary(&world).unwrap().name, "Old");
     let _ = fs::remove_dir_all(&world);
 }
 
@@ -2461,6 +2537,62 @@ fn a_loot_chest_keeps_the_components_and_lock_it_was_loaded_with() {
     assert_eq!(full.get("CustomName"), Some(&name));
     assert!(full.get("keepPacked").is_none());
 }
+/// `SerializableChunkData.postLoadChunk` keeps a `keepPacked` entity packed,
+/// and `LevelChunk.getBlockEntityNbtForSaving` resaves its tag as saved
+/// (with `keepPacked` true): load-only fields (`hit_direction`, which
+/// `BrushableBlockEntity.saveAdditional` never writes) and fields no model
+/// holds survive a load-save that never touched the entity. Once the game
+/// changes it, the save is the decoded form, as an unpacked entity's is.
+#[test]
+fn a_packed_block_entity_resaves_the_tag_it_was_loaded_with() {
+    let saved = horizon_core::nbt::parse_snbt(
+        r#"{id:"minecraft:brushable_block",x:1,y:64,z:2,keepPacked:1b,hit_direction:3,held_field:{future:42}}"#,
+    )
+    .unwrap()
+    .0;
+    let (pos, mut entity) = decode_block_entity(&saved).expect("brushable");
+    let packed = saved_block_entity(
+        pos,
+        &entity,
+        "minecraft:suspicious_sand",
+        None,
+        Some(&saved),
+    );
+    assert_eq!(packed.get("keepPacked"), Some(&Tag::Byte(1)));
+    assert_eq!(packed.get("hit_direction"), Some(&Tag::Int(3)));
+    assert_eq!(packed.get("held_field"), saved.get("held_field"));
+    // Brushing sets `hit_direction` on the model, a field the encode never
+    // writes: the encoded tags still match, but the entity was unpacked by
+    // the brush, so it saves decoded (vanilla's live branch), with no
+    // `hit_direction` and `keepPacked` false.
+    if let crate::containers::BlockEntity::Brushable(b) = &mut entity {
+        b.hit_direction = Some(5);
+    }
+    let brushed = saved_block_entity(
+        pos,
+        &entity,
+        "minecraft:suspicious_sand",
+        None,
+        Some(&saved),
+    );
+    assert_eq!(brushed.get("keepPacked"), Some(&Tag::Byte(0)));
+    assert!(brushed.get("hit_direction").is_none());
+    assert!(brushed.get("held_field").is_none());
+    if let crate::containers::BlockEntity::Brushable(b) = &mut entity {
+        b.item = Some(crate::items::ItemStack::new("minecraft:sand", 1));
+    }
+    let decoded = saved_block_entity(
+        pos,
+        &entity,
+        "minecraft:suspicious_sand",
+        None,
+        Some(&saved),
+    );
+    assert_eq!(decoded.get("keepPacked"), Some(&Tag::Byte(0)));
+    assert!(decoded.get("hit_direction").is_none());
+    assert!(decoded.get("held_field").is_none());
+    assert!(decoded.get("item").is_some());
+}
 #[test]
 fn trial_spawner_save_overlay_uses_normalized_inline_configs() {
     let saved = horizon_core::nbt::parse_snbt(
@@ -4346,6 +4478,68 @@ fn world_stem_compatibility_flags_unstable_and_customized_worlds() {
         }
     });
     assert!(is_old_customized_world(&dir));
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// `MinecraftServer.configurePackRepository`: a world opens with the packs its level.dat
+/// `DataPacks` enables, in that order, then the new ones `Disabled` does not name; the built-in
+/// pack is off when `Disabled` names it and something else is on. A changed selection replaces
+/// the file's when the level is written again.
+#[test]
+fn level_dat_data_packs_select_the_worlds_packs() {
+    let dir = gen_world("level-dat-packs");
+    for name in ["a", "b", "c", "d"] {
+        let pack = dir.join("datapacks").join(name);
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"description":"fixture"}}"#,
+        )
+        .unwrap();
+    }
+    let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    let mut level = Level {
+        data_packs: Some((
+            ids(&["vanilla", "file/c", "file/a", "file/gone"]),
+            ids(&["file/b"]),
+        )),
+        ..Level::default()
+    };
+    level.write(&dir).unwrap();
+    let packs = crate::datapack::discover(&dir);
+    let saved = data_pack_selection(&dir);
+    let enabled = crate::datapack::enabled_ids(saved.as_ref(), &packs, &[]);
+    assert_eq!(enabled, ["file/c", "file/a", "file/d"]);
+    assert!(crate::datapack::vanilla_selected(
+        saved.as_ref(),
+        &enabled,
+        &packs
+    ));
+    level.data_packs = Some((
+        ids(&["file/d"]),
+        ids(&["file/a", "file/b", "file/c", "vanilla"]),
+    ));
+    level.write(&dir).unwrap();
+    let saved = data_pack_selection(&dir);
+    assert_eq!(saved, level.data_packs);
+    let enabled = crate::datapack::enabled_ids(saved.as_ref(), &packs, &[]);
+    assert_eq!(enabled, ["file/d"]);
+    assert!(!crate::datapack::vanilla_selected(
+        saved.as_ref(),
+        &enabled,
+        &packs
+    ));
+    // An older Horizon's `datapacks.json`, while it is there, stands for level.dat's
+    // `DataPacks` (the migration the PR body describes).
+    fs::write(
+        dir.join("datapacks.json"),
+        r#"{"enabled":["file/a"],"disabled":["file/d"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        data_pack_selection(&dir),
+        Some((ids(&["file/a"]), ids(&["file/d"])))
+    );
     let _ = fs::remove_dir_all(dir);
 }
 

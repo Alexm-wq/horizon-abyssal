@@ -31,6 +31,7 @@ impl Fixture {
                     "Data",
                     Tag::compound([
                         ("LevelName", Tag::String(name.into())),
+                        ("version", Tag::Int(19133)),
                         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
                         ("GameType", Tag::Int(1)),
                         ("allowCommands", Tag::Byte(1)),
@@ -1867,6 +1868,7 @@ fn world_list_names_every_game_mode_and_hardcore_in_red() {
                 "Data",
                 Tag::compound([
                     ("LevelName", Tag::String(folder.into())),
+                    ("version", Tag::Int(19133)),
                     ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
                     ("GameType", Tag::Int(game_type)),
                     (
@@ -1915,6 +1917,7 @@ fn a_world_from_before_difficulty_settings_still_shows_hardcore() {
             "Data",
             Tag::compound([
                 ("LevelName", Tag::String("Legacy".into())),
+                ("version", Tag::Int(19133)),
                 ("DataVersion", Tag::Int(3955)),
                 ("GameType", Tag::Int(0)),
                 ("Difficulty", Tag::Byte(3)),

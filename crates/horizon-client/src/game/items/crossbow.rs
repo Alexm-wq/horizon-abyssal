@@ -315,11 +315,17 @@ impl Game<'_> {
             let Some(ammo) = self.get_projectile(stack) else {
                 return;
             };
+            // `Enchantment.entityContext`: ORIGIN is the player's position.
+            let origin = self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]);
             let Some(player) = self.player.as_mut() else {
                 return;
             };
             let ctx = EffectContext {
                 this: Some("minecraft:player"),
+                origin,
                 ..Default::default()
             };
             let shots = enchantments.modify_entity_value(
@@ -371,11 +377,17 @@ impl Game<'_> {
         bow.tidy();
         let weapon = bow.clone();
         let enchantments = self.item_enchantments().clone();
+        // `Enchantment.entityContext`: ORIGIN is the player's position.
+        let origin = self
+            .player
+            .as_ref()
+            .map(|p| [p.position.x, p.position.y, p.position.z]);
         let Some(player) = self.player.as_mut() else {
             return;
         };
         let ctx = EffectContext {
             this: Some("minecraft:player"),
+            origin,
             ..Default::default()
         };
         let spread = enchantments

@@ -822,6 +822,8 @@ pub struct PackPost {
     images: Vec<pack_images::PackImage>,
     /// Set 5 of programs with a geometry stage.
     indices: Option<wgpu::BindGroupLayout>,
+    /// Cached set-5 index bindings for geometry-stage terrain draws.
+    geometry_indices: GeometryIndicesCache,
     shadow_culling: horizon_shaders::ShadowCulling,
     gpu: Gpu,
     /// Zeros to clear images by copying, where the device has no `clear_texture`.
@@ -1289,6 +1291,40 @@ impl TerrainList {
     }
 }
 
+/// The cached group 5 binding for a geometry-stage terrain pass.
+#[derive(Default)]
+pub(super) struct GeometryIndicesCache {
+    group: Option<((wgpu::Buffer, wgpu::BindGroupLayout), wgpu::BindGroup)>,
+}
+
+impl GeometryIndicesCache {
+    pub(super) fn get_or_create<'a>(
+        &'a mut self,
+        device: &wgpu::Device,
+        buffer: &wgpu::Buffer,
+        layout: &wgpu::BindGroupLayout,
+    ) -> &'a wgpu::BindGroup {
+        let matches = self
+            .group
+            .as_ref()
+            .is_some_and(|((old_buffer, old_layout), _)| {
+                old_buffer == buffer && old_layout == layout
+            });
+        if !matches {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Shader pack geometry indices"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            self.group = Some(((buffer.clone(), layout.clone()), group));
+        }
+        &self.group.as_ref().unwrap().1
+    }
+}
+
 /// Draws the game's terrain of one list into a pass; calls its third argument with each arena
 /// page before drawing from it.
 /// Draws a list's terrain: indexed, or for a program with a geometry stage, without indices and
@@ -1298,6 +1334,7 @@ pub(super) type TerrainDraw<'a> = dyn FnMut(
         TerrainList,
         &dyn Fn(&mut wgpu::RenderPass<'_>, u32),
         Option<(u32, &wgpu::BindGroupLayout)>,
+        &mut GeometryIndicesCache,
     ) + 'a;
 
 /// An arena page's key, native vertices and optional per-quad source records.
@@ -3583,6 +3620,7 @@ impl PackPost {
             },
             buffers,
             indices,
+            geometry_indices: GeometryIndicesCache::default(),
             shadow_culling: post.shadow_culling,
             gpu,
             zeros: None,
@@ -4225,7 +4263,7 @@ impl PackPost {
                 .as_ref()
                 .filter(|_| pass.geometry > 0)
                 .map(|indices| (pass.geometry, indices));
-            draw(&mut rp, list, &page, geometry);
+            draw(&mut rp, list, &page, geometry, &mut self.geometry_indices);
         }
         if !pass.group.shadow() {
             self.mips_valid &= !pass.written;

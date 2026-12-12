@@ -1958,6 +1958,12 @@ pub fn frame_inputs(
         world_height: pack.height,
         logical_height: pack.logical_height,
         world_padding: [0; 1],
+        end_flash_direction: if pack.end_flash > 0.0 {
+            pack.end_flash_direction.normalize_or_zero().to_array()
+        } else {
+            [0.0; 3]
+        },
+        end_flash: pack.end_flash,
     }
 }
 
@@ -2238,6 +2244,26 @@ mod tests {
         assert_eq!(inputs.logical_height, 256);
         assert_eq!(inputs.has_skylight, 1);
         assert_eq!(inputs.has_ceiling, 0);
+    }
+
+    #[test]
+    fn end_flash_frame_inputs_are_world_space_and_clear_between_flashes() {
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        frame.yaw = 45.0;
+        frame.pack.end_flash_direction = Vec3::new(60.0, 80.0, 0.0);
+        frame.pack.end_flash = 0.5;
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.end_flash, 0.5);
+        assert!(
+            Vec3::from_array(inputs.end_flash_direction)
+                .abs_diff_eq(Vec3::new(0.6, 0.8, 0.0), 1e-6)
+        );
+
+        frame.pack.end_flash = 0.0;
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.end_flash, 0.0);
+        assert_eq!(inputs.end_flash_direction, [0.0; 3]);
     }
 
     #[test]
@@ -3296,6 +3322,57 @@ api = \"0.2\"
         (0..size as usize)
             .flat_map(|y| mapped[y * row..y * row + size as usize * 4].to_vec())
             .collect()
+    }
+
+    #[test]
+    fn end_flash_is_read_by_a_native_pack_on_the_gpu() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device(true) else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let tonemap = "
+fn tonemap(input: TonemapInput) -> vec3<f32> {
+    let normal = select(vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), input.uv.x < 0.5);
+    let facing = max(0.0, dot(normal, frame.end_flash_direction));
+    return vec3<f32>(facing * frame.end_flash);
+}";
+        let (mut post, native) = tonemap_pack(&device, &queue, format, tonemap);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let world = texture(&device, format, usage).create_view(&Default::default());
+        let depth = texture(&device, wgpu::TextureFormat::Depth32Float, usage)
+            .create_view(&Default::default());
+        let screen = texture(&device, format, usage | wgpu::TextureUsages::COPY_SRC);
+        let view = screen.create_view(&Default::default());
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        frame.pack.end_flash_direction = Vec3::X * 100.0;
+        for intensity in [0.0, 1.0] {
+            frame.pack.end_flash = intensity;
+            let mut inputs =
+                super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+            inputs.headroom = 1.0;
+            queue.write_buffer(&native.buffer, 0, bytemuck::bytes_of(&inputs));
+            let mut encoder = device.create_command_encoder(&Default::default());
+            post.run(
+                &device,
+                &mut encoder,
+                (&world, &depth, &native.surface_view),
+                &view,
+                [4, 4],
+                None,
+                None,
+            );
+            let pixels = read_screen(&device, &queue, encoder, &screen, 4);
+            let lit = if intensity > 0.0 { 255 } else { 0 };
+            let (rows, remainder) = pixels.as_chunks::<16>();
+            assert!(remainder.is_empty());
+            assert_eq!(rows.len(), 4);
+            for row in rows {
+                assert_eq!(&row[..4], &[lit, lit, lit, 255]);
+                assert_eq!(&row[12..], &[0, 0, 0, 255]);
+            }
+        }
     }
 
     /// A pack without `[[post]]` shows the player's FXAA when the renderer hands it the world

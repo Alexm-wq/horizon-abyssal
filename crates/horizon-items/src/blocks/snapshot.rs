@@ -14,7 +14,12 @@ use horizon_world::{
     registry::{BlockRegistry, BlockStateId},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, io, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    path::Path,
+    sync::{Arc, Condvar, Mutex},
+};
 
 const MAGIC: &[u8; 8] = b"HZFACTS\0";
 const VERSION: u32 = 1;
@@ -338,15 +343,66 @@ pub(super) fn store_in_background(
 ) -> io::Result<()> {
     let snapshot = capture(registry, facts)?;
     let (dir, root, stamps_before) = (dir.to_owned(), root.to_owned(), stamps_before.clone());
-    std::thread::Builder::new()
+    let pending = horizon_core::background_writes::begin();
+    note_write_started();
+    let spawned = std::thread::Builder::new()
         .name("block-facts-snapshot".into())
         .spawn(move || {
+            let (_pending, _local_pending) = (pending, PendingWrite);
             let written = write_checked(&dir, &root, registry, &snapshot, &stamps_before);
             if let Err(error) = written {
                 log::debug!("block facts snapshot not written: {error}");
             }
-        })?;
-    Ok(())
+        });
+    match spawned {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            note_write_finished();
+            Err(error)
+        }
+    }
+}
+
+/// Block until every background snapshot write started so far has finished
+/// (successfully or not). Short-lived tools that warm the cache use this so
+/// exiting the process cannot abandon a write the next run would miss.
+pub(super) fn wait_for_writes() {
+    let mut pending = lock_pending();
+    while *pending > 0 {
+        pending = PENDING_DONE
+            .wait(pending)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+static PENDING_WRITES: Mutex<u32> = Mutex::new(0);
+static PENDING_DONE: Condvar = Condvar::new();
+
+fn lock_pending() -> std::sync::MutexGuard<'static, u32> {
+    PENDING_WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn note_write_started() {
+    *lock_pending() += 1;
+}
+
+fn note_write_finished() {
+    let mut pending = lock_pending();
+    *pending = pending.saturating_sub(1);
+    if *pending == 0 {
+        PENDING_DONE.notify_all();
+    }
+}
+
+/// One background write in flight; dropping it (also on a panic) releases
+/// [`wait_for_writes`] waiters.
+struct PendingWrite;
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        note_write_finished();
+    }
 }
 
 /// Write `snapshot` under its key, unless the block sources changed since

@@ -343,6 +343,14 @@ impl BlockFacts {
         }
     }
 
+    /// Block until every background snapshot write from [`Self::store_snapshot`]
+    /// has finished. The game never needs this (a later start either finds the
+    /// snapshot or loads from the sources); a short-lived tool warming the
+    /// cache does, so its exit cannot abandon the write.
+    pub fn wait_for_snapshot_writes() {
+        snapshot::wait_for_writes();
+    }
+
     /// Load both tables from one resource root, sharing each JSON decode.
     /// No data is cached across calls: changes to prepared packs or mods are read again.
     pub fn load_pair(root: &Path, registry: &BlockRegistry) -> Result<(Self, Behaviours)> {

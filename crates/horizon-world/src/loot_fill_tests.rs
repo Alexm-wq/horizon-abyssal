@@ -213,6 +213,38 @@ fn container_location_check_reads_the_place() {
         )
         .unwrap();
     assert!(without_place.is_empty());
+    // The opening player is THIS_ENTITY, not the origin: standing inside
+    // the checked range satisfies nothing without a place there, and a
+    // place outside the range fails however the player stands.
+    let mut player = LootEntity::new("minecraft:player");
+    player.position = Some([15.5, 64.0, -5.0]);
+    let player_only = data
+        .roll_container_with(
+            "test:placed",
+            &mut LegacyRandom::new(37),
+            ContainerLootContext {
+                entity: Some(&player),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(player_only.is_empty());
+    let elsewhere = LootPlace {
+        origin: Some([5.5, 64.0, -5.0]),
+        ..Default::default()
+    };
+    let outside = data
+        .roll_container_with(
+            "test:placed",
+            &mut LegacyRandom::new(37),
+            ContainerLootContext {
+                entity: Some(&player),
+                place: Some(&elsewhere),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(outside.is_empty());
 }
 
 #[test]

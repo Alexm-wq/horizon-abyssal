@@ -105,6 +105,42 @@ vanilla biome source or one a native mod registered: a chunk generator and a bio
 and `register_chunk_generator` and `register_biome_source` are native only, as is
 `register_density_function_type`.
 
+## Starting the spawn search on an island
+
+A native mod can choose where the server starts looking for a spawn in its
+own world preset. Register a `PresetSpawnCenter` once in `Hooks::register`.
+Use the world preset id as the name.
+
+```rust
+use mod_api::{Compound, PresetSpawnCenter, Registrar};
+
+struct Island;
+
+impl PresetSpawnCenter for Island {
+    fn center(&self, seed: i64, _overworld: &Compound) -> Option<[i32; 2]> {
+        let x = if seed & 1 == 0 { -4104 } else { 4104 };
+        Some([x, 120])
+    }
+}
+
+fn register_island(registrar: &mut dyn Registrar) {
+    registrar.register_preset_spawn_center("islands", Island);
+}
+```
+
+For a mod named `example`, only a world saved with preset `example:islands`
+uses this provider. It receives the level seed and that world's saved
+`minecraft:overworld` stem, including any edits to the generator. Use the
+stem when two worlds with the same seed can have different settings.
+
+Return an absolute block column `[x, z]`. The normal search starts at the
+chunk containing that column. Horizon still picks the actual spawn position
+and checks space for the player. Returning `None` or a point outside the
+border keeps the generator's usual origin. Flat worlds keep their flat
+spawn rules. A cancelled `create_spawn_position` supplies the whole position
+before the search starts. Loading a world with an existing spawn does not
+move it.
+
 ## Sending a player to a dimension
 
 There is no portal to a registered level. A mod sends an entity there with

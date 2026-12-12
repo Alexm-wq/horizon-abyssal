@@ -4989,8 +4989,9 @@ impl Game<'_> {
         };
         let known: Vec<String> = ingredient
             .order
-            .into_iter()
+            .iter()
             .filter(|item| items.get(item).is_some())
+            .cloned()
             .collect();
         Ok((ingredient.items.is_empty() || !known.is_empty()).then(|| Ingredient::of(known)))
     }

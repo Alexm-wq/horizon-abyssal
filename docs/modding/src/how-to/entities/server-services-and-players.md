@@ -352,6 +352,7 @@ Reads accept `Host`; writes accept `ServerHost`.
 
 | Method | Behavior |
 |---|---|
+| `may_interact(host, pos)` | Checks spawn protection and the world border for the player. Returns `None` if the player is unavailable or in another level. Check applicable build and item rules before a write as well. |
 | `may_use_item_at(host, pos, face, stack)` | Applies `Player.mayUseItemAt`: builders may use the item; adventure and spectator players need matching `can_place_on`. |
 | `can_harm(host, other)` | Applies `ServerPlayer.canHarmPlayer`, including the `pvp` rule and teams. |
 | `respawn_config(host)` | Reads the respawn point; `Some(None)` means no point is set. |

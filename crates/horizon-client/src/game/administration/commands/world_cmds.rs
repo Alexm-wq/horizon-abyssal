@@ -326,6 +326,9 @@ impl Game<'_> {
                     attacker,
                     from,
                     attacker_species,
+                    // The command's cause/by entities are its causing and
+                    // direct entities.
+                    direct: cause.is_some() || by.is_some(),
                 };
                 // `Shulker.hurtServer`: damage tagged `is_projectile` whose direct entity is a shulker
                 // bullet is a hit by one, whatever sent it.
@@ -1823,13 +1826,16 @@ impl Game<'_> {
         if let Some(vehicle) = self.mob_object_mut(v) {
             vehicle.extra.rider = remaining;
         }
-        let at = if let Some(y) = removed_y {
+        let setdown = if let Some(y) = removed_y {
             self.mob_object(rider).map(|mob| {
-                self.removed_vehicle_dismount_point(
-                    mob.position,
-                    f64::from(mob.width()),
-                    f64::from(mob.height()),
-                    y,
+                (
+                    self.removed_vehicle_dismount_point(
+                        mob.position,
+                        f64::from(mob.width()),
+                        f64::from(mob.height()),
+                        y,
+                    ),
+                    None,
                 )
             })
         } else {
@@ -1837,8 +1843,12 @@ impl Game<'_> {
                 Some(cart) => self
                     .mob_object(rider)
                     .and_then(|rider| self.cart_dismount_point_from(cart, rider)),
-                None => self.mob_dismount_point(v, rider),
+                None => self.mob_dismount_setdown(v, rider),
             }
+        };
+        let (at, pose) = match setdown {
+            Some((at, pose)) => (Some(at), pose),
+            None => (None, None),
         };
         let Some(m) = self.mob_object_mut(rider) else {
             return;
@@ -1848,6 +1858,10 @@ impl Game<'_> {
         m.extra.boarding_cooldown = super::super::boat_passengers::BOARDING_COOLDOWN;
         m.position = at;
         m.previous = at;
+        // `setPose`: the dismount pose the vehicle's search fit.
+        if let Some(pose) = pose {
+            horizon_client::mobs::riders::apply_dismount_pose(m, pose.into());
+        }
         self.snap_mob_passengers(rider);
         self.release_removed_vehicle(v);
     }
@@ -1858,13 +1872,28 @@ impl Game<'_> {
         v: u32,
         rider: u32,
     ) -> Option<horizon_core::geometry::Vec3> {
+        self.mob_dismount_setdown(v, rider).map(|(at, _)| at)
+    }
+
+    /// The same setdown with the pose the rider takes there (`setPose`):
+    /// each vehicle's own search — a boat's, a cart's, a mob vehicle's
+    /// (a strider's lava-avoiding search, a horse's sides, an animal's
+    /// blocks, else on top) — standing only for a mob.
+    pub(in crate::game) fn mob_dismount_setdown(
+        &self,
+        v: u32,
+        rider: u32,
+    ) -> Option<(horizon_core::geometry::Vec3, Option<crate::pose::Pose>)> {
         let mob = self.mob_object(rider)?;
         if let Some(vehicle) = self.mob_object(v).filter(|vehicle| vehicle.removed) {
-            return Some(self.removed_vehicle_dismount_point(
-                mob.position,
-                f64::from(mob.width()),
-                f64::from(mob.height()),
-                vehicle.position.y,
+            return Some((
+                self.removed_vehicle_dismount_point(
+                    mob.position,
+                    f64::from(mob.width()),
+                    f64::from(mob.height()),
+                    vehicle.position.y,
+                ),
+                None,
             ));
         }
         let removed_y = self
@@ -1888,23 +1917,24 @@ impl Game<'_> {
                     })
             });
         if let Some(y) = removed_y {
-            return Some(self.removed_vehicle_dismount_point(
-                mob.position,
-                f64::from(mob.width()),
-                f64::from(mob.height()),
-                y,
+            return Some((
+                self.removed_vehicle_dismount_point(
+                    mob.position,
+                    f64::from(mob.width()),
+                    f64::from(mob.height()),
+                    y,
+                ),
+                None,
             ));
         }
         if let Some(b) = self.boat_object(v) {
-            return Some(self.boat_mob_dismount(b, mob));
+            return Some(self.boat_mob_dismount_full(b, mob));
         }
-        self.horse_dismount_point(v, rider)
-            .or_else(|| self.cart_dismount_point(v, rider))
-            .or_else(|| {
-                // Entity.getDismountLocationForPassenger: on top of the vehicle.
-                let vehicle = self.mob_object(v)?;
-                Some(super::super::mounts::on_top(vehicle))
-            })
+        if let Some(cart) = self.cart_object(v) {
+            return self.cart_dismount_point_from(cart, mob);
+        }
+        let vehicle = self.mob_object(v)?;
+        Some(self.mount_mob_dismount(vehicle, mob))
     }
 
     // ---- /spreadplayers -----------------------------------------------------------------------

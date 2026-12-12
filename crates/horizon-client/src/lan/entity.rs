@@ -1061,6 +1061,11 @@ struct Probe {
     id: i32,
     uuid: u128,
     range: i32,
+    /// The type's tracking range is 0 chunks and no mod range replaces it:
+    /// `ChunkMap.addEntity` skips such an entity (`range != 0`), so it is
+    /// never paired however near a client stands (a marker; its own
+    /// `getAddEntityPacket` throws).
+    never: bool,
     chunk: u32,
     spectator: bool,
     watching: bool,
@@ -1293,6 +1298,7 @@ impl Entities {
                 id: e.id,
                 uuid: e.uuid,
                 range: self.range_percent.map_or(range, |p| p * range / 100),
+                never: s.range == 0 && s.range_override.is_none(),
                 chunk: 0,
                 spectator: e.spectator,
                 watching: e.watching,
@@ -1519,6 +1525,7 @@ impl Entities {
                 range: self
                     .range_percent
                     .map_or(s.range_blocks(), |p| p * s.range_blocks() / 100),
+                never: s.range == 0 && s.range_override.is_none(),
                 chunk,
                 spectator: e.spectator,
                 watching: e.watching,
@@ -3222,6 +3229,24 @@ mod tests {
         e.tracking_range = None;
         c.tick(&mut level, &[&me, &e]);
         assert!(c.trackers[0].is_tracking(7), "the type's range again");
+    }
+
+    /// `ChunkMap.addEntity` registers only range-bearing types: a marker
+    /// (tracking range 0) is never paired, even by a client standing exactly
+    /// on it, where a 0-range distance test would pass. Its passengers are
+    /// tracked on their own ranges, as before.
+    #[test]
+    fn a_marker_is_never_paired_even_under_the_client() {
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let mut marker = state(0.0);
+        marker.kind = "minecraft:marker".into();
+        c.tick(&mut level, &[&marker]);
+        assert!(!c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
+        assert!(c.out[0].is_empty() && c.out[1].is_empty(), "{:?}", c.out);
+        // Not paired on a later tick either.
+        c.tick(&mut level, &[&marker]);
+        assert!(!c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
     }
 
     /// The blocks a range rounds to: up, none for a range that cannot be used, capped.

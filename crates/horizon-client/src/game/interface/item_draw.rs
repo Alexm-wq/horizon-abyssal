@@ -505,7 +505,7 @@ impl Game<'_> {
         if let (Some((slot, ticks)), Some(stack)) = (self.using, stack)
             && self.stack_in(slot) == Some(stack)
         {
-            let view = item_render::stack_view(stack);
+            let view = item_render::stack_view_shared(stack);
             let mut duration = use_duration(self.pack.item_renderer.models.components_view(&view));
             self.native_use_duration(stack, &mut duration);
             owner.using_this_item = true;
@@ -595,7 +595,7 @@ impl Game<'_> {
                     .glint(stack, hand, max_damage, self.has_foil(stack)),
             )
         });
-        let stack_view = item_render::stack_view(stack);
+        let stack_view = item_render::stack_view_shared(stack);
         let env = self.item_env();
         let mut state = self.with_item_level(|level| {
             renderer.resolve_with_rule_into(

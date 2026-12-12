@@ -20,6 +20,7 @@ mod animate;
 mod atlas_32x_tests;
 pub mod cit_glint;
 mod clip_corner;
+pub mod decode_cache;
 pub mod dynamic_textures;
 mod gui_sprite;
 #[cfg(test)]
@@ -540,7 +541,7 @@ fn walk(source: &ResourceSource, directory: &str, out: &mut Vec<String>) {
     );
 }
 fn decode_resource(source: &ResourceSource, name: &str) -> Result<(u32, u32, Vec<u8>)> {
-    decode_bytes(&source.read(name)?)
+    decode_cache::decode_cached(&source.read(name)?)
 }
 fn is_gui_sprite(name: &str) -> bool {
     name.split_once(':')

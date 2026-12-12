@@ -24,8 +24,8 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZBEHAV\0";
-const VERSION: u32 = 3;
-const FILE_NAME: &str = "behaviours-v3.bin";
+const VERSION: u32 = 4;
+const FILE_NAME: &str = "behaviours-v4.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
 const REGISTRY_VERSION: u32 = 1;
 const REGISTRY_FILE_NAME: &str = "registry-v1.bin";
@@ -51,6 +51,7 @@ struct Snapshot {
     fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<Block>,
     items: HashMap<String, Item>,
+    item_tags: HashMap<String, Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -238,6 +239,26 @@ fn source_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
         .collect::<io::Result<_>>()?;
     fluids.sort();
     paths.extend(fluids);
+    // The item tags the loader resolves (nested tag files included), like
+    // the fluid ones. A root without them resolves none, so a missing
+    // folder contributes no files instead of failing the digest.
+    let item_dir = root.join("data/minecraft/tags/item");
+    if item_dir.is_dir() {
+        let mut items = Vec::new();
+        let mut pending = vec![item_dir];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    items.push(path);
+                }
+            }
+        }
+        items.sort();
+        paths.extend(items);
+    }
     Ok(paths)
 }
 
@@ -284,7 +305,14 @@ fn hash_file(hasher: &mut Sha256, root: &Path, path: &Path) -> io::Result<()> {
     let relative = path
         .strip_prefix(root)
         .map_err(|e| invalid(e.to_string()))?;
-    hash_str(hasher, &relative.to_string_lossy());
+    hash_str(
+        hasher,
+        &relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    );
     let bytes = fs::read(path)?;
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(hash_contents(&bytes));
@@ -610,6 +638,16 @@ impl Snapshot {
                 )
             })
             .collect();
+        let item_tags = behaviours
+            .item_tags
+            .iter()
+            .map(|(name, members)| {
+                (
+                    name.clone(),
+                    members.iter().cloned().collect::<Vec<String>>(),
+                )
+            })
+            .collect();
         Self {
             tags,
             facts,
@@ -619,6 +657,7 @@ impl Snapshot {
             fluid_definitions: behaviours.fluid_definitions.clone(),
             blocks,
             items,
+            item_tags,
         }
     }
 
@@ -799,6 +838,11 @@ impl Snapshot {
             fluid_definitions: self.fluid_definitions,
             blocks,
             items,
+            item_tags: self
+                .item_tags
+                .into_iter()
+                .map(|(name, members)| (name, members.into_iter().collect()))
+                .collect(),
             potted_by_content,
             liquid_blocks,
             dynamic,
@@ -1142,7 +1186,27 @@ mod tests {
                 .unwrap();
             }
         }
+        copy_tree(
+            &source.join("data/minecraft/tags/item"),
+            &dir.join("data/minecraft/tags/item"),
+        );
         Some(FixtureDir(dir))
+    }
+
+    /// Copy a tag folder tree (nested tag files included) into the fixture.
+    fn copy_tree(source: &Path, dest: &Path) {
+        if !source.is_dir() {
+            return;
+        }
+        fs::create_dir_all(dest).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &dest.join(entry.file_name()));
+            } else {
+                fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1252,6 +1316,22 @@ mod tests {
         fs::write(&tags, bytes).unwrap();
         assert_ne!(sources_digest(&root.0).unwrap(), first);
         assert_eq!(entries(), 2);
+    }
+
+    /// An item tag file is a resolved source: changing one (here at the same
+    /// length) changes the digest, so a tag-only bundle update cannot serve
+    /// a stale snapshot.
+    #[test]
+    fn an_item_tag_change_changes_the_sources_digest() {
+        let Some(root) = fixture() else {
+            return;
+        };
+        let axes = root.0.join("data/minecraft/tags/item/axes.json");
+        let first = sources_digest(&root.0).unwrap();
+        let mut bytes = fs::read(&axes).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&axes, &bytes).unwrap();
+        assert_ne!(sources_digest(&root.0).unwrap(), first);
     }
 
     #[test]

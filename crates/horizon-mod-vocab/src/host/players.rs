@@ -607,6 +607,14 @@ pub trait PlayersBackend {
         stack: &ItemStack,
     ) -> Option<bool>;
     /// Side: server.
+    /// `ServerLevel.mayInteract(player, pos)`: whether spawn protection and the
+    /// world border permit interaction at this block. This is one check to use
+    /// before a player-directed write, alongside any applicable build and item
+    /// rules. None for a stale or unavailable player or one in another level
+    /// than the one in place.
+    #[access(WorldOnly)]
+    fn player_may_interact(&self, player: PlayerRef, pos: [i32; 3]) -> Option<bool>;
+    /// Side: server.
     /// `ServerPlayer.canHarmPlayer(other)`: whether `player` may hurt `other`: the `pvp` game
     /// rule is on, and their teams allow it (allies on a team without friendly fire cannot,
     /// `Player.canHarmPlayer`). Attacks, arrows and tridents ask the same. None when either
@@ -1742,6 +1750,8 @@ pub trait PlayersBackendMut {
     /// (not the level in place, where the player is), `UnknownState`, `OutOfWorld`, `NotLoaded`
     /// and `Unchanged` (that state already stands there, or the write was refused as
     /// `level_set_block` returns false).
+    /// Before calling this for a player-directed action, use `PlayerRef::may_interact`
+    /// to check spawn protection and the world border.
     #[access(WorldOnly)]
     fn player_place_block(
         &mut self,

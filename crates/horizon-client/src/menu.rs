@@ -5551,10 +5551,28 @@ pub(crate) mod tests {
 
     /// `RecipeCraftingHolder.setRecipeUsed`: special recipes bypass the `known_recipes` check
     /// (`recipe.value().isSpecial()`) and craft even when limited crafting is enabled.
+    /// A transmuting recipe is a normal crafting recipe (`TransmuteRecipe`
+    /// extends `NormalCraftingRecipe`, with a book display), so limited
+    /// crafting gates it like any other recipe until it is known.
     #[test]
     fn limited_crafting_enabled_allows_special_recipe() {
         use crate::crafting::{Ingredient, Recipe, Special, Template};
         let mut recipes = Recipes::empty();
+        recipes.crafting.push((
+            "firework_rocket".into(),
+            Recipe::Special(Special::FireworkRocket {
+                shell: Ingredient::of(vec!["minecraft:paper".into()]),
+                fuel: Ingredient::of(vec!["minecraft:gunpowder".into()]),
+                star: Ingredient::of(vec!["minecraft:firework_star".into()]),
+                result: Template {
+                    item: Some("minecraft:firework_rocket".into()),
+                    count: 3,
+                    damage: 0,
+                    extra: None,
+                    components: None,
+                },
+            }),
+        ));
         recipes.crafting.push((
             "dye_shulker_box".into(),
             Recipe::Special(Special::Transmute {
@@ -5602,12 +5620,22 @@ pub(crate) mod tests {
         };
 
         let mut menu = Menu::new(Kind::Inventory);
+        menu.set_slot(&env, 1, stack("paper", 1));
+        menu.set_slot(&env, 2, stack("gunpowder", 1));
+        assert_eq!(
+            menu.slot(0).map(|s| (&*s.item, s.count)),
+            Some(("minecraft:firework_rocket", 3)),
+            "special recipe must craft with limited_crafting: true without being in known_recipes"
+        );
+
+        // The transmuting recipe is not special: unknown, it does not craft.
+        let mut menu = Menu::new(Kind::Inventory);
         menu.set_slot(&env, 1, stack("shulker_box", 1));
         menu.set_slot(&env, 2, stack("red_dye", 1));
         assert_eq!(
             menu.slot(0).map(|s| (&*s.item, s.count)),
-            Some(("minecraft:red_shulker_box", 1)),
-            "special recipe must craft with limited_crafting: true without being in known_recipes"
+            None,
+            "an unknown transmuting recipe must not craft with limited_crafting: true"
         );
     }
 

@@ -309,14 +309,9 @@ impl PositionPath {
 impl Codec<PositionPath> for PositionPath {
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(match r.varint()? {
-            1 => {
-                let n = r.count(r.remaining() / 25)?;
-                Self::Stepped(
-                    (0..n)
-                        .map(|_| Ok((Vec3d::read(r)?, r.varint()?)))
-                        .collect::<Result<_>>()?,
-                )
-            }
+            1 => Self::Stepped(
+                r.collect(r.remaining() / 25, |r| Ok((Vec3d::read(r)?, r.varint()?)))?,
+            ),
             _ => Self::Linear(Vec3d::read(r)?),
         })
     }
@@ -629,6 +624,11 @@ packet!(
     DeleteChat { signature: (i32, Option<Vec<u8>>) => PackedSignature }
 );
 packet!(PlayerCombatKill { id: i32 => VarInt, message: Tag => Nbt });
+packet!(
+    /// ClientboundPlayerCombatEndPacket: how long the fight it ends lasted,
+    /// in ticks (`CombatTracker.getCombatDuration`), one VarInt.
+    PlayerCombatEnd { duration: i32 => VarInt }
+);
 packet!(PlayerPosition {
     teleport: i32 => VarInt,
     position: [f64; 3] => Vec3d,
@@ -1034,12 +1034,9 @@ packet!(
 pub struct StatList;
 impl Codec<Vec<(i32, i32, i32)>> for StatList {
     fn read(r: &mut Reader) -> Result<Vec<(i32, i32, i32)>> {
-        let n = r.count(r.remaining())?;
-        let mut stats = Vec::with_capacity(r.initial_capacity(n));
-        for _ in 0..n {
-            stats.push((r.varint()?, r.varint()?, r.varint()?));
-        }
-        Ok(stats)
+        r.collect(r.remaining(), |r| {
+            Ok((r.varint()?, r.varint()?, r.varint()?))
+        })
     }
     fn write(v: &Vec<(i32, i32, i32)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -1112,6 +1109,9 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     PongResponse(crate::packets::status::Ping) = PONG_RESPONSE,
     PlayerAbilities(PlayerAbilities) = PLAYER_ABILITIES,
     PlayerChat(PlayerChat) = PLAYER_CHAT,
+    // ClientboundPlayerCombatEnterPacket: a unit codec (`StreamCodec.unit`).
+    PlayerCombatEnter(Empty) = PLAYER_COMBAT_ENTER,
+    PlayerCombatEnd(PlayerCombatEnd) = PLAYER_COMBAT_END,
     PlayerCombatKill(PlayerCombatKill) = PLAYER_COMBAT_KILL,
     PlayerInfoRemove(PlayerInfoRemove) = PLAYER_INFO_REMOVE,
     PlayerInfoUpdate(PlayerInfoUpdate) = PLAYER_INFO_UPDATE,
@@ -1234,10 +1234,7 @@ packet!(ChatAck { offset: i32 => VarInt });
 pub struct ArgumentSignatures;
 impl Codec<Vec<(String, Vec<u8>)>> for ArgumentSignatures {
     fn read(r: &mut Reader) -> Result<Vec<(String, Vec<u8>)>> {
-        let n = r.count(8)?;
-        (0..n)
-            .map(|_| Ok((r.string(16)?, r.bytes(256)?.to_vec())))
-            .collect()
+        r.collect(8, |r| Ok((r.string(16)?, r.bytes(256)?.to_vec())))
     }
     fn write(v: &Vec<(String, Vec<u8>)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -1280,10 +1277,7 @@ pub const MAX_CHANGED_SLOTS: usize = 128;
 pub struct ChangedSlots;
 impl Codec<Vec<(i16, Option<Hashed>)>> for ChangedSlots {
     fn read(r: &mut Reader) -> Result<Vec<(i16, Option<Hashed>)>> {
-        let n = r.count(MAX_CHANGED_SLOTS)?;
-        (0..n)
-            .map(|_| Ok((r.i16()?, HashedSlot::read(r)?)))
-            .collect()
+        r.collect(MAX_CHANGED_SLOTS, |r| Ok((r.i16()?, HashedSlot::read(r)?)))
     }
     fn write(v: &Vec<(i16, Option<Hashed>)>, w: &mut Writer) {
         w.varint(v.len() as i32);

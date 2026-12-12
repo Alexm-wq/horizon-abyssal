@@ -2015,7 +2015,16 @@ impl Game<'_> {
             )
         {
             let gray = rgba(170, 170, 170, 255);
-            match block_entity_item::spawner_entity(stack) {
+            // `EntityType.CODEC` against the registry: the prepared entity
+            // types (loaded on the first block-entity tick), a content
+            // type in the mob registry, and — until the registry loads —
+            // any well-formed id, as vanilla's always-present registry
+            // would answer for the types it knows.
+            match block_entity_item::spawner_entity(stack, |id| {
+                !self.entity_types_loaded()
+                    || self.entity_type_exists(id)
+                    || self.res.mob_types().get(id).is_some()
+            }) {
                 Some(id) => {
                     let key = format!("entity.{}", id.replacen(':', ".", 1));
                     push(&mut lines, self.translate_with_fallback(&key, &id), gray);

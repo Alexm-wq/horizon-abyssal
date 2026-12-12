@@ -1117,10 +1117,8 @@ mod tests {
                 }))
                 .unwrap(),
             );
-            std::sync::Arc::make_mut(&mut models.prototypes).insert(
-                item.into(),
-                [("minecraft:item_model".into(), json!(item))].into(),
-            );
+            std::sync::Arc::make_mut(&mut models.prototypes)
+                .insert(item.into(), json!({"minecraft:item_model": item}));
         }
         let spear = StackView::new("minecraft:spear", 1);
         let sword = StackView::new("minecraft:sword", 1);

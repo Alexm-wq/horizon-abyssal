@@ -620,8 +620,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             state,
             kind: "push_entities_up",
         });
-        self.set_block_and_update(pos, b.default_of(base));
-        self.game_event(pos, "minecraft:block_change");
+        let next = b.default_of(base);
+        self.set_block_and_update(pos, next);
+        self.game_event_state(pos, "minecraft:block_change", next);
     }
     /// `FallingBlock.isFree`.
     pub(crate) fn is_free(&self, state: BlockStateId) -> bool {

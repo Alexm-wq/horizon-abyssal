@@ -306,7 +306,12 @@ impl ThrownTrident {
         enchantments: &horizon_client::enchant::Enchantments,
         random: &mut horizon_core::random::LegacyRandom,
     ) {
-        self.loyalty = loyalty_from_item(enchantments, &self.stack, random);
+        self.loyalty = loyalty_from_item(
+            enchantments,
+            &self.stack,
+            Some([self.position.x, self.position.y, self.position.z]),
+            random,
+        );
     }
     /// `ThrownTrident.tick`'s Loyalty return: pulled up and towards the
     /// owner's eye.
@@ -392,11 +397,14 @@ impl ThrownTrident {
 pub fn trident_return_acceleration(
     enchantments: &horizon_client::enchant::Enchantments,
     stack: &ItemStack,
+    origin: Option<[f64; 3]>,
     random: &mut horizon_core::random::LegacyRandom,
 ) -> i32 {
-    // `Enchantment.entityContext`: the trident is `this`.
+    // `Enchantment.entityContext(trident, trident.position())`: the trident
+    // is `this`, and ORIGIN is its position.
     let ctx = horizon_client::enchant::EffectContext {
         this: Some("minecraft:trident"),
+        origin,
         ..Default::default()
     };
     let acceleration = enchantments.modify_value(
@@ -414,9 +422,10 @@ pub fn trident_return_acceleration(
 pub fn loyalty_from_item(
     enchantments: &horizon_client::enchant::Enchantments,
     stack: &ItemStack,
+    origin: Option<[f64; 3]>,
     random: &mut horizon_core::random::LegacyRandom,
 ) -> u32 {
-    trident_return_acceleration(enchantments, stack, random).clamp(0, 127) as u32
+    trident_return_acceleration(enchantments, stack, origin, random).clamp(0, 127) as u32
 }
 pub const HALF: f64 = 0.25;
 /// `Breeze.PROJECTILE_DEFLECTION`: `ProjectileDeflection.REVERSE` at power
@@ -515,18 +524,24 @@ mod tests {
         stack.enchant("test:strong", 1);
         let strong = loyalty("test:strong", 200.0);
         assert_eq!(
-            super::trident_return_acceleration(&strong, &stack, &mut random),
+            super::trident_return_acceleration(&strong, &stack, None, &mut random),
             200
         );
-        assert_eq!(super::loyalty_from_item(&strong, &stack, &mut random), 127);
+        assert_eq!(
+            super::loyalty_from_item(&strong, &stack, None, &mut random),
+            127
+        );
         let mut stack = ItemStack::new("minecraft:trident", 1);
         stack.enchant("test:weak", 1);
         let weak = loyalty("test:weak", -3.0);
         assert_eq!(
-            super::trident_return_acceleration(&weak, &stack, &mut random),
+            super::trident_return_acceleration(&weak, &stack, None, &mut random),
             0
         );
-        assert_eq!(super::loyalty_from_item(&weak, &stack, &mut random), 0);
+        assert_eq!(
+            super::loyalty_from_item(&weak, &stack, None, &mut random),
+            0
+        );
     }
 
     struct Air;

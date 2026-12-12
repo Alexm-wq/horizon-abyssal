@@ -18,6 +18,7 @@ mod body;
 pub mod border;
 pub mod box_memo;
 pub mod brake;
+pub mod chunk_cache;
 pub mod chunk_watch;
 pub mod chunks;
 pub mod code_of_conduct;
@@ -74,7 +75,7 @@ use horizon_protocol::{
     text::translatable,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -132,8 +133,11 @@ pub(crate) fn event_channel() -> (
     crate::net::ingress::Producer<NetEvent>,
     crate::net::ingress::Consumer<NetEvent>,
 ) {
-    crate::net::ingress::channel(96 << 20, NetEvent::ingress_charge)
-        .expect("positive incoming byte budget")
+    crate::net::ingress::channel(
+        horizon_protocol::buf::MAX_PACKET_HEAP,
+        NetEvent::ingress_charge,
+    )
+    .expect("positive incoming byte budget")
 }
 #[cfg(test)]
 pub(crate) fn event_channel_with_capacity(
@@ -497,6 +501,12 @@ pub struct Shared {
     /// PlayerList.players in join order: profile id, name, and `ServerPlayer.allowsListing`
     /// (the client's "Allow Server Listings", true until its client information says otherwise).
     online: Mutex<Vec<(u128, String, bool)>>,
+    /// Profiles in `online` whose login reached play (`conn::play` queued their `Joined`):
+    /// vanilla's `PlayerList.players`, as against a login that only holds a place so far
+    /// (still configuring). A duplicate login kicks the former; against the latter it is
+    /// refused at once, as `ServerConfigurationPacketListenerImpl.handleConfigurationFinished`
+    /// refuses a profile already in.
+    playing: Mutex<HashSet<u128>>,
     next: AtomicU32,
     stop: AtomicBool,
     random: Mutex<u64>,
@@ -640,9 +650,14 @@ impl Shared {
         }
         let bypass = self.config.bypasses_limit.as_ref().is_some_and(|b| b(uuid));
         // The full check, the duplicate check and taking the place happen under one lock, so
-        // two logins as one profile (or two waiting for its old session to go) can't both get
-        // in: the first takes the place, and the other waits for it as for any duplicate.
-        let mut deadline = None;
+        // two logins as one profile can't both get in. What a duplicate login does with the
+        // holder follows vanilla's two stages. At login, `disconnectAllPlayersWithProfile`
+        // kicks a profile already playing and the new login waits for its place; a profile
+        // only holding a place so far (a concurrent login still configuring) is no player to
+        // kick, and `handleConfigurationFinished` refuses the duplicate login at once instead.
+        // Kicking the latter could disconnect the login that just won, once it reached play.
+        let mut deadline: Option<std::time::Instant> = None;
+        let mut kicked = false;
         loop {
             {
                 let mut online = self.online.lock().unwrap();
@@ -656,12 +671,22 @@ impl Shared {
                     online.push((uuid, name.to_owned(), true));
                     return None;
                 }
+                if deadline.is_none() {
+                    if !self.playing.lock().unwrap().contains(&uuid) {
+                        return Some(translatable("multiplayer.disconnect.duplicate_login", &[]));
+                    }
+                    deadline = Some(std::time::Instant::now() + Duration::from_secs(30));
+                }
             }
-            let deadline = *deadline.get_or_insert_with(|| {
-                let _ = self.events.send_over_budget(NetEvent::Duplicate(uuid));
-                Instant::now() + Duration::from_secs(30)
-            });
-            if Instant::now() > deadline {
+            if !kicked {
+                // Only a kick the hub received counts: a dropped one is retried until the
+                // deadline, never assumed sent.
+                kicked = self
+                    .events
+                    .send_over_budget(NetEvent::Duplicate(uuid))
+                    .is_ok();
+            }
+            if std::time::Instant::now() > deadline.unwrap() {
                 return Some(translatable("multiplayer.disconnect.slow_login", &[]));
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -708,6 +733,13 @@ impl Shared {
     }
     pub fn release(&self, uuid: u128) {
         self.online.lock().unwrap().retain(|(u, _, _)| *u != uuid);
+        self.playing.lock().unwrap().remove(&uuid);
+    }
+    /// The login of `uuid` reached play: a duplicate login may now kick it (see `playing`).
+    /// Marked after its `Joined` is queued, so a kick sent from here on is queued behind it
+    /// and the hub finds the guest to kick.
+    fn mark_playing(&self, uuid: u128) {
+        self.playing.lock().unwrap().insert(uuid);
     }
     /// `ServerPlayer.updateOptions`: whether the player's client allows server listings, which
     /// `MinecraftServer.buildPlayerStatus` reads for the status sample.
@@ -954,6 +986,7 @@ impl Lan {
             enable_status: AtomicBool::new(enable_status),
             accepts_transfers: AtomicBool::new(config.accepts_transfers),
             online: Mutex::new(Vec::new()),
+            playing: Mutex::new(HashSet::new()),
             next: AtomicU32::new(1),
             stop: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
@@ -1561,9 +1594,18 @@ pub fn available_port() -> u16 {
     } else {
         "0.0.0.0"
     };
-    TcpListener::bind((bind, 0))
+    available_port_on(bind)
+}
+
+fn available_port_on(bind: &str) -> u16 {
+    available_port_from(TcpListener::bind((bind, 0)))
+}
+
+fn available_port_from(bound: std::io::Result<TcpListener>) -> u16 {
+    bound
         .and_then(|l| l.local_addr())
-        .map_or(25565, |a| a.port())
+        // HttpUtil.getAvailablePort's fallback when binding port 0 fails.
+        .map_or(25564, |a| a.port())
 }
 
 /// Same-machine harnesses opt in; real LAN runs keep the normal network interfaces.
@@ -1592,6 +1634,27 @@ mod tests {
         );
         drop(local);
     }
+
+    /// `HttpUtil.getAvailablePort`: when binding port 0 fails the fallback is
+    /// 25564, not the server's usual 25565; a successful bind returns the
+    /// bound port itself.
+    #[test]
+    #[ignore = "daily"]
+    fn a_failed_port_bind_falls_back_to_25564() {
+        assert_eq!(super::available_port_on("256.256.256.256"), 25564);
+        assert_eq!(
+            super::available_port_from(Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "controlled bind failure",
+            ))),
+            25564,
+        );
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let expected = listener.local_addr().unwrap().port();
+        assert_ne!(expected, 0);
+        assert_eq!(super::available_port_from(Ok(listener)), expected);
+    }
+
     use super::conn::MEMORY_ADDRESS;
     use super::*;
     use std::{io::Read, time::Instant};
@@ -1758,6 +1821,9 @@ mod tests {
         let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
         let shared = lan.shared.clone();
         assert!(shared.try_admit(MEMORY_ADDRESS, 7, "Twin").is_none());
+        // The old session is playing, so a duplicate login kicks it and waits (vanilla's
+        // login stage); a merely configuring holder would refuse them instead.
+        shared.mark_playing(7);
         let (done, finished) = std::sync::mpsc::channel();
         for _ in 0..2 {
             let (shared, done) = (shared.clone(), done.clone());
@@ -1800,7 +1866,7 @@ mod tests {
         for uuid in 1..=PROFILES {
             for _ in 0..EACH {
                 let (shared, start, done) = (lan.shared.clone(), start.clone(), done.clone());
-                // The losers wait for the winner's session to go, for up to 30 s: left running.
+                // The losers are refused as duplicates of the configuring winner at once.
                 std::thread::spawn(move || {
                     start.wait();
                     if shared.try_admit(MEMORY_ADDRESS, uuid, "Burst").is_none() {
@@ -1859,6 +1925,63 @@ mod tests {
         let lan = Lan::start_with(Arc::new(data::SyncData::empty()), dedicated).unwrap();
         assert!(lan.shared.try_admit(MEMORY_ADDRESS, 1, "Owner").is_none());
         assert!(lan.shared.try_admit(MEMORY_ADDRESS, 2, "oWNER").is_none());
+    }
+
+    /// Logins run on their own threads, and vanilla lets one profile in once
+    /// (`ServerConfigurationPacketListenerImpl.handleConfigurationFinished` checks
+    /// `getPlayer(profile.id())` just before the player spawns): logins of one profile that
+    /// arrive together admit exactly one of them, never two at a time (or both would load
+    /// the same saved inventory), and the rest are refused as duplicates at once. No kick is
+    /// queued against the admitted login: with no session playing yet there is nobody for a
+    /// `Duplicate` to kick, and the hub would disconnect the winner once it reached play.
+    #[test]
+    fn logins_of_one_profile_take_its_place_one_at_a_time() {
+        const LOGINS: usize = 8;
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "One profile".into(), 64)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let refused = Some(translatable("multiplayer.disconnect.duplicate_login", &[]));
+        for _ in 0..10 {
+            let start = Arc::new(std::sync::Barrier::new(LOGINS));
+            let logins: Vec<_> = (0..LOGINS)
+                .map(|_| {
+                    let (shared, start) = (lan.shared.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        let admitted = shared.try_admit(MEMORY_ADDRESS, 7, "Player");
+                        (admitted, shared.online())
+                    })
+                })
+                .collect();
+            let results: Vec<_> = logins
+                .into_iter()
+                .map(|login| login.join().unwrap())
+                .collect();
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|(admitted, _)| admitted.is_none())
+                    .count(),
+                1,
+                "two logins of one profile were in at once: {results:?}"
+            );
+            for (admitted, places) in &results {
+                assert_eq!(*places, 1, "one place for the profile");
+                if admitted.is_some() {
+                    assert_eq!(*admitted, refused);
+                }
+            }
+            while let Ok(receipt) = lan.events.try_recv_owned() {
+                assert!(
+                    !matches!(receipt.into_parts().0, NetEvent::Duplicate(7)),
+                    "a concurrent login queued a kick against the admitted one"
+                );
+            }
+            lan.shared.release(7);
+        }
     }
 
     #[test]

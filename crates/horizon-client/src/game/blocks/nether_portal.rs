@@ -59,17 +59,28 @@ pub(super) struct Plan {
     width: f32,
     height: f32,
     /// Through an End portal: `approximate` is the End's spawn point, or the
-    /// Overworld's shared spawn.
+    /// shared spawn in its own level.
     pub(super) end: bool,
+    /// Into the End from elsewhere (`from != End`): the arrival builds the
+    /// platform at the End's spawn point and faces west. Out of the End,
+    /// even back into it when the shared spawn is there, vanilla builds no
+    /// platform and lands the entity by `adjustSpawnLocation`.
+    end_entry: bool,
 }
 
 impl Plan {
     /// `EndPortalBlock.getPortalDestination` for an entity other than a
     /// player in `from`: the End's spawn point, or out of the End the
-    /// Overworld's shared spawn `world_spawn`.
-    fn end_portal(from: Dim, world_spawn: BlockPos, width: f32, height: f32) -> Self {
+    /// shared spawn's level (`respawnData.dimension()`) at `world_spawn`.
+    fn end_portal(
+        from: Dim,
+        spawn_dim: Dim,
+        world_spawn: BlockPos,
+        width: f32,
+        height: f32,
+    ) -> Self {
         let (dim, approximate) = if from == Dim::End {
-            (Dim::Overworld, world_spawn)
+            (spawn_dim, world_spawn)
         } else {
             let [x, y, z] = super::end::END_SPAWN;
             (Dim::End, BlockPos::new(x, y, z))
@@ -82,6 +93,7 @@ impl Plan {
             width,
             height,
             end: true,
+            end_entry: from != Dim::End,
         }
     }
 }
@@ -249,11 +261,12 @@ fn touches_end_portal_box(from: Vec3, to: Vec3, start: Aabb, pos: BlockPos) -> b
     start.collided_along_vector(to.subtract(from), &[shape])
 }
 /// `PositionMoveRotation.calculateAbsolute` for an End portal's transition
-/// of an entity facing `[yaw, pitch]`: into the End it faces west and keeps
-/// its pitch (`Relative.X_ROT`); out of it both turn by the world spawn's
-/// angles (`Relative.ROTATION`). The pitch stays within ±90.
-fn end_portal_rotation(into_end: bool, [yaw, pitch]: [f32; 2], spawn: [f32; 2]) -> [f32; 2] {
-    let (yaw, pitch) = if into_end {
+/// of an entity facing `[yaw, pitch]`: into the End from elsewhere it faces
+/// west and keeps its pitch (`Relative.X_ROT`); out of it (the departure
+/// branch, even back into the End) both turn by the world spawn's angles
+/// (`Relative.ROTATION`). The pitch stays within ±90.
+fn end_portal_rotation(entry: bool, [yaw, pitch]: [f32; 2], spawn: [f32; 2]) -> [f32; 2] {
+    let (yaw, pitch) = if entry {
         // Direction.WEST.toYRot().
         (90.0, pitch)
     } else {
@@ -299,6 +312,7 @@ fn arrival_tag(a: &Arrival) -> Tag {
         ("width", Tag::Float(p.width.to_bits())),
         ("height", Tag::Float(p.height.to_bits())),
         ("end", Tag::Int(i32::from(p.end))),
+        ("end_entry", Tag::Int(i32::from(p.end_entry))),
         ("entity", a.tag.clone()),
     ])
 }
@@ -321,6 +335,13 @@ fn arrival_from_tag(a: &Tag) -> Option<Arrival> {
     else {
         return None;
     };
+    let end = int("end").unwrap_or(0) != 0;
+    // Archives written before `end_entry` existed only reached the End as
+    // entries, at its spawn point.
+    let [ex, ey, ez] = super::end::END_SPAWN;
+    let end_entry = int("end_entry")
+        .map(|v| v != 0)
+        .unwrap_or(end && dim == Dim::End && (x, y, z) == (ex, ey, ez));
     Some(Arrival {
         tnt_used_portal: false,
         transferred: None,
@@ -335,7 +356,8 @@ fn arrival_from_tag(a: &Tag) -> Option<Arrival> {
             ),
             width: float("width").unwrap_or(0.25),
             height: float("height").unwrap_or(0.25),
-            end: int("end").unwrap_or(0) != 0,
+            end,
+            end_entry,
         },
         tag: tag.clone(),
     })
@@ -510,6 +532,7 @@ impl Game<'_> {
             width,
             height,
             end: false,
+            end_entry: false,
         }
     }
     /// Whether entity `id` may take `plan`'s portal: the rule on entering its
@@ -542,6 +565,7 @@ impl Game<'_> {
         });
         Plan::end_portal(
             self.dim,
+            Dim::from_id(self.level.spawn_dimension()),
             BlockPos::new(spawn[0], spawn[1], spawn[2]),
             width,
             height,
@@ -551,15 +575,17 @@ impl Game<'_> {
         &*self.res.facts().get(state).name == "minecraft:end_portal"
     }
     /// Where an item or mob through an End portal lands once `plan`'s level
-    /// has loaded around it: the bottom centre of the End's spawn point,
-    /// above the platform built below it (`EndPlatformFeature.createEndPlatform`);
-    /// out of the End, the top of the shared spawn's column
-    /// (`Entity.adjustSpawnLocation`).
+    /// has loaded around it: into the End, the bottom centre of its spawn
+    /// point, above the platform built below it
+    /// (`EndPlatformFeature.createEndPlatform`); out of the End, the top of
+    /// the shared spawn's column (`Entity.adjustSpawnLocation`). A shared
+    /// spawn in the End itself is still a departure: no platform is built
+    /// there, so the column top is the landing, as vanilla's is.
     fn end_portal_exit(&mut self, plan: &Plan) -> Vec3 {
         let p = plan.approximate;
         let centre = Vec3::new(f64::from(p.x) + 0.5, f64::from(p.y), f64::from(p.z) + 0.5);
-        if plan.dim == Dim::End {
-            // In the End the arrival only builds the platform: no spawn search.
+        if plan.dim == Dim::End && plan.end_entry {
+            // Into the End the arrival only builds the platform: no spawn search.
             if let Err(e) = self.end_arrival(centre, &mut None) {
                 log::error!("End platform: {e}");
             }
@@ -1847,9 +1873,11 @@ impl Game<'_> {
                 let at = self.end_portal_exit(&plan);
                 // EndPortalBlock.getPortalDestination: PLACE_PORTAL_TICKET.
                 self.place_portal_ticket(Self::chunk_of(at));
-                let into_end = plan.dim == Dim::End;
-                let turn =
-                    end_portal_rotation(into_end, [yaw, pitch], self.level.world_spawn_angle);
+                let turn = end_portal_rotation(
+                    plan.end_entry,
+                    [yaw, pitch],
+                    self.level.world_spawn_angle,
+                );
                 (at, motion, turn)
             } else {
                 let exit =
@@ -2187,8 +2215,13 @@ mod tests {
             assert!(game.mob_object(child).is_none());
             assert!(game.mob_object(leaf).is_none());
             // Land the queued payload through the real arrival transform/adoption path.
-            game.portals.arrivals[0].plan =
-                Plan::end_portal(Dim::Overworld, BlockPos::new(0, 64, 0), 0.9, 0.9);
+            game.portals.arrivals[0].plan = Plan::end_portal(
+                Dim::Overworld,
+                Dim::Overworld,
+                BlockPos::new(0, 64, 0),
+                0.9,
+                0.9,
+            );
             assert_eq!(game.dim, Dim::Overworld);
             game.enter_level(Dim::End).unwrap();
             assert_eq!(game.dim, Dim::End);
@@ -2642,7 +2675,13 @@ mod tests {
     #[test]
     fn portal_transfer_pending_arrival_does_not_save_transient_tnt_immunity() {
         let arrival = Arrival {
-            plan: Plan::end_portal(Dim::End, BlockPos::new(0, 64, 0), 0.98, 0.98),
+            plan: Plan::end_portal(
+                Dim::End,
+                Dim::Overworld,
+                BlockPos::new(0, 64, 0),
+                0.98,
+                0.98,
+            ),
             tag: Tag::compound([("id", Tag::String("minecraft:tnt".into()))]),
             tnt_used_portal: true,
             transferred: None,
@@ -2658,14 +2697,73 @@ mod tests {
     fn end_portals_lead_to_the_end_spawn_and_back_to_the_world_spawn() {
         let spawn = BlockPos::new(-7, 70, 12);
         for from in [Dim::Overworld, Dim::Nether] {
-            let plan = Plan::end_portal(from, spawn, 0.9, 1.4);
+            let plan = Plan::end_portal(from, Dim::Overworld, spawn, 0.9, 1.4);
             assert_eq!(plan.dim, Dim::End);
             assert_eq!(plan.approximate, BlockPos::new(100, 50, 0));
             assert!(plan.end);
+            assert!(plan.end_entry);
         }
-        let plan = Plan::end_portal(Dim::End, spawn, 0.25, 0.25);
+        let plan = Plan::end_portal(Dim::End, Dim::Overworld, spawn, 0.25, 0.25);
         assert_eq!(plan.dim, Dim::Overworld);
         assert_eq!(plan.approximate, spawn);
+        assert!(!plan.end_entry);
+        // Out of the End the destination is the shared spawn's own level.
+        let plan = Plan::end_portal(Dim::End, Dim::Nether, spawn, 0.25, 0.25);
+        assert_eq!(plan.dim, Dim::Nether);
+        assert_eq!(plan.approximate, spawn);
+        assert!(!plan.end_entry);
+        // A shared spawn in the End is still a departure: the destination
+        // is that spawn in the End, but entry-only platform/rotation
+        // handling must not apply to it.
+        let plan = Plan::end_portal(Dim::End, Dim::End, spawn, 0.25, 0.25);
+        assert_eq!(plan.dim, Dim::End);
+        assert_eq!(plan.approximate, spawn);
+        assert!(plan.end);
+        assert!(!plan.end_entry);
+    }
+
+    /// `entity_plan` reads the shared spawn's configured level itself:
+    /// a Nether (or End) shared spawn must reach the plan, and the default
+    /// (no configured level) stays the Overworld.
+    #[test]
+    #[ignore = "daily"]
+    fn an_end_portal_plan_reads_the_shared_spawns_dimension() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.build_registries();
+            let entry = BlockPos::new(0, 64, 0);
+            game.world.chunks.insert(
+                (0, 0),
+                Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let portal = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:end_portal")
+                .unwrap();
+            game.world.set(entry.x, entry.y, entry.z, portal).unwrap();
+            game.dim = Dim::End;
+            game.level.world_spawn = Some([-7, 70, 12]);
+            let at = Vec3::new(0.5, 64.5, 0.5);
+            for (configured, dim, entry_plan) in [
+                (Some("minecraft:the_nether"), Dim::Nether, false),
+                (Some("minecraft:the_end"), Dim::End, false),
+                (None, Dim::Overworld, false),
+            ] {
+                game.level.world_spawn_dimension = configured.map(str::to_owned);
+                let plan = game.entity_plan(entry, at, 0.25, 0.25, false);
+                assert_eq!(plan.dim, dim, "configured spawn {configured:?}");
+                assert_eq!(plan.approximate, BlockPos::new(-7, 70, 12));
+                assert!(plan.end);
+                assert_eq!(plan.end_entry, entry_plan);
+            }
+            // From outside the End the destination is its spawn, as an entry.
+            game.dim = Dim::Overworld;
+            let plan = game.entity_plan(entry, at, 0.25, 0.25, false);
+            assert_eq!(plan.dim, Dim::End);
+            assert_eq!(plan.approximate, BlockPos::new(100, 50, 0));
+            assert!(plan.end_entry);
+        });
     }
 
     #[test]
@@ -2751,7 +2849,13 @@ mod tests {
             preserve_arrival_cooldown(&mut tag);
             let arrival = Arrival {
                 transferred: None,
-                plan: Plan::end_portal(Dim::Overworld, BlockPos::new(0, 64, 0), 1.375, 0.5625),
+                plan: Plan::end_portal(
+                    Dim::Overworld,
+                    Dim::Overworld,
+                    BlockPos::new(0, 64, 0),
+                    1.375,
+                    0.5625,
+                ),
                 tag,
                 tnt_used_portal: false,
             };
@@ -2771,7 +2875,7 @@ mod tests {
             let arrival = Arrival {
                 tnt_used_portal: false,
                 transferred: None,
-                plan: Plan::end_portal(from, BlockPos::new(3, 64, -5), 0.9, 1.4),
+                plan: Plan::end_portal(from, Dim::Overworld, BlockPos::new(3, 64, -5), 0.9, 1.4),
                 tag: tag.clone(),
             };
             let back = arrival_from_tag(&arrival_tag(&arrival)).unwrap();
@@ -2780,17 +2884,63 @@ mod tests {
             assert!(back.plan.end);
             assert_eq!(back.tag, tag);
         }
+        // A departure back into the End (shared spawn there) keeps its
+        // non-entry destination when saved.
+        let arrival = Arrival {
+            tnt_used_portal: false,
+            transferred: None,
+            plan: Plan::end_portal(
+                Dim::End,
+                Dim::End,
+                BlockPos::new(3, 64, -5),
+                0.9,
+                1.4,
+            ),
+            tag: tag.clone(),
+        };
+        let back = arrival_from_tag(&arrival_tag(&arrival)).unwrap();
+        assert_eq!(back.plan.dim, Dim::End);
+        assert_eq!(back.plan.approximate, arrival.plan.approximate);
+        assert!(back.plan.end);
+        assert!(!back.plan.end_entry);
         // Arrivals saved before End portals were Nether portal plans.
         let mut old = arrival_tag(&Arrival {
             tnt_used_portal: false,
             transferred: None,
-            plan: Plan::end_portal(Dim::End, BlockPos::new(0, 64, 0), 0.25, 0.25),
+            plan: Plan::end_portal(
+                Dim::End,
+                Dim::Overworld,
+                BlockPos::new(0, 64, 0),
+                0.25,
+                0.25,
+            ),
             tag,
         });
         if let Tag::Compound(c) = &mut old {
             c.remove(&"end".into());
+            c.remove(&"end_entry".into());
         }
         assert!(!arrival_from_tag(&old).unwrap().plan.end);
+        // An End entry saved before `end_entry` existed defaults back to
+        // entry handling at the End's spawn point.
+        let mut old_entry = arrival_tag(&Arrival {
+            tnt_used_portal: false,
+            transferred: None,
+            plan: Plan::end_portal(
+                Dim::Overworld,
+                Dim::Overworld,
+                BlockPos::new(0, 64, 0),
+                0.25,
+                0.25,
+            ),
+            tag: Tag::compound([("id", Tag::String("minecraft:cow".into()))]),
+        });
+        if let Tag::Compound(c) = &mut old_entry {
+            c.remove(&"end_entry".into());
+        }
+        let restored = arrival_from_tag(&old_entry).unwrap();
+        assert!(restored.plan.end);
+        assert!(restored.plan.end_entry);
     }
 }
 

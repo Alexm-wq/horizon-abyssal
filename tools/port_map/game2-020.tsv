@@ -35,7 +35,7 @@ EnderDragonFight.updateCrystalCount	port	crates/horizon-client/src/game/mobs/dra
 EnderDragonFight.spawnNewGateway	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::dragon_killed	gap: minor: pops the next gateway and its position; placing it is place_gateway_at (end.rs)
 EnderDragonFight.spawnExitPortal	port	crates/horizon-client/src/game/world/end.rs::Game::activate_exit_portal	gap: minor: places the active podium only; try_respawn places the inactive one
 EnderDragonFight.createNewDragon	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_fight	creates the dragon over the podium with a random yaw; Dragon::new builds it
-EnderDragonFight.updateDragon	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::dragon_boss_progress	gap: minor: returns the health fraction for the bar; the dragon's custom name is not used
+EnderDragonFight.updateDragon	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::dragon_boss_progress	returns the health fraction for the bar; the dragon's custom name is applied by Game::update_dragon_bar_name
 EnderDragonFight.abortRespawnSequence	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::abort_respawn	clears the respawn, resets the spike crystals and reactivates the portal
 EnderDragonFight.respawnDragon	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::try_respawn	turns the portal bedrock back to end stone, takes the crystals and starts the respawn
 EnderDragonFight.resetSpikeCrystals	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::reset_spike_crystals	makes spike crystals vulnerable again and clears their beams

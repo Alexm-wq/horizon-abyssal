@@ -12,6 +12,11 @@ pub(super) fn read(kind: i32, r: &mut Reader) -> Result<Option<Vec<u8>>> {
 }
 
 pub(super) fn write(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
+    if kind == component::BLOCKS_ATTACKS
+        && matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.blocks_attacks_bypass_is_tag)
+    {
+        return super::skip::blocks_attacks_bypass(bytes, false).ok();
+    }
     if matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.components_before_1_21_6) {
         rewrite(kind, &mut Reader::new(bytes), false).ok().flatten()
     } else {
@@ -76,6 +81,7 @@ fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Option<Vec<u8>>> {
                     }
                     let mut entities = Vec::with_capacity(r.initial_capacity(count));
                     for _ in 0..count {
+                        Reader::grow_charged(&mut entities, count);
                         entities.push(ids::entity_type(r.varint()?));
                     }
                     let entities: Vec<_> = entities.into_iter().filter(|id| *id >= 0).collect();
@@ -174,6 +180,42 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_shield_bypass_is_a_bare_tag_for_1_21_8_and_a_holder_set_in_the_pinned_layout() {
+        // BlocksAttacks of a shield: 0.25 s, cooldown scale 1.0, no damage reductions, item damage
+        // 1.0 / 0.0 / 1.0, bypassedBy #minecraft:bypasses_shield (a named HolderSet: 0, then the tag),
+        // no block or disable sound.
+        let pinned = bytes(concat!(
+            "3e800000",
+            "3f800000",
+            "00",
+            "3f800000",
+            "00000000",
+            "3f800000",
+            "01",
+            "00",
+            "19",
+            "6d696e6563726166743a62797061737365735f736869656c64",
+            "00",
+            "00",
+        ));
+        let older = bytes(concat!(
+            "3e800000",
+            "3f800000",
+            "00",
+            "3f800000",
+            "00000000",
+            "3f800000",
+            "01",
+            "19",
+            "6d696e6563726166743a62797061737365735f736869656c64",
+            "00",
+            "00",
+        ));
+        assert_eq!(skip::blocks_attacks_bypass(&pinned, false).unwrap(), older);
+        assert_eq!(skip::blocks_attacks_bypass(&older, true).unwrap(), pinned);
     }
 
     #[test]

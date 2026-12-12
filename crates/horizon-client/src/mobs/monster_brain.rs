@@ -361,16 +361,23 @@ fn targetable(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
     }
 }
 /// `LivingEntity.canAttack` with the species' own rule (`Breeze.canAttack`:
-/// players and iron golems only).
+/// players and iron golems only). The target side is
+/// `LivingEntity.canBeSeenAsEnemy` (`Player` adds the abilities'
+/// invulnerable flag; the entity flag/window is `PlayerView`'s / `Seen`'s
+/// `invulnerable`), and `Mob.asValidTarget` never stores a ghast: the
+/// sensor's `forCombat` test and the `ATTACK_TARGET` retention ask this,
+/// as the goal path's `valid_target` already does.
 fn can_attack(m: &Mob, w: &MobWorld, who: Who) -> bool {
     match who {
         Who::Player => w
             .selected_player()
-            .is_some_and(|p| p.alive && !p.creative && !p.spectator),
+            .is_some_and(|p| p.alive && !p.invulnerable && !p.creative && !p.spectator),
         Who::Mob(id) => {
             let Some(s) = w.seen(id) else { return false };
             s.alive
                 && !s.playing_dead
+                && !s.invulnerable
+                && s.species != Species::Ghast
                 && (m.species() != Species::Breeze || s.species == Species::IronGolem)
         }
     }
@@ -981,12 +988,13 @@ impl B {
                     self.do_stop(m, cx);
                     return;
                 }
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                let has_nav_path = m.ai.nav.path.is_some();
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
+                if has_nav_path
                     && let Some(last) = *last_target
                     && let Some(walk) = mem(m).walk_target.value()
                     && let Some(now_target) = walk.target.block(cx.w)

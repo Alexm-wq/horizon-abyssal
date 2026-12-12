@@ -716,12 +716,14 @@ impl Enchantments {
             {
                 let e = &effect["effect"];
                 let is_ignite = matches!(e["type"].as_str(), Some("minecraft:ignite" | "ignite"));
+                let mut scoped = *ctx;
+                scoped.enchantment_level = *level;
                 if !is_ignite
                     || effect["enchanted"] != "attacker"
                     || effect["affected"] != "victim"
                     || !effect
                         .get("requirements")
-                        .is_none_or(|r| self.condition(r, *level, ctx, random))
+                        .is_none_or(|r| self.condition(r, *level, &scoped, random))
                 {
                     continue;
                 }
@@ -1188,11 +1190,15 @@ impl Enchantments {
         mut value: f32,
     ) -> f32 {
         for effect in effects.as_array().into_iter().flatten() {
+            // Each effect is evaluated with its own enchantment's level as
+            // `ENCHANTMENT_LEVEL`, as vanilla builds the loot context.
+            let mut scoped = *ctx;
+            scoped.enchantment_level = level;
             if let Some(req) = effect.get("requirements")
                 && !self.condition(
                     req,
                     level,
-                    ctx,
+                    &scoped,
                     requirement_random.as_deref_mut().unwrap_or(&mut *random),
                 )
             {
@@ -1259,9 +1265,11 @@ impl Enchantments {
                 .flatten()
                 .zip(nodes)
             {
+                let mut scoped = *ctx;
+                scoped.enchantment_level = *level;
                 if entry
                     .get("requirements")
-                    .is_none_or(|req| self.condition(req, *level, ctx, random))
+                    .is_none_or(|req| self.condition(req, *level, &scoped, random))
                 {
                     value = node.apply(*level, random, value, custom);
                 }
@@ -1371,6 +1379,13 @@ impl Enchantments {
         ctx: &EffectContext<'_>,
         random: &mut LegacyRandom,
     ) -> bool {
+        // The level the evaluated effect belongs to: the context's when a
+        // value-effect loop scoped one in, else the caller's.
+        let level = if ctx.enchantment_level != 0 {
+            ctx.enchantment_level
+        } else {
+            level
+        };
         match c["type"].as_str().or(c["condition"].as_str()).unwrap_or("") {
             "minecraft:inverted" => !self.condition(&c["term"], level, ctx, random),
             "minecraft:all_of" => c["terms"]
@@ -1443,8 +1458,56 @@ impl Enchantments {
                 };
                 random.next_float() < chance
             }
+            // `LocationCheck.test`: the predicate at ORIGIN (the entity's
+            // position, or the captured place's origin). Without either the
+            // check fails, as a loot roll's does.
+            "minecraft:location_check" => {
+                let mut owned = horizon_world::loot::LootPlace::default();
+                let place = match ctx.place {
+                    Some(p) => Some(p),
+                    None => ctx.origin.map(|origin| {
+                        owned = horizon_world::loot::LootPlace {
+                            origin: Some(origin),
+                            ..Default::default()
+                        };
+                        &owned
+                    }),
+                };
+                let items = ctx.items;
+                horizon_world::loot::evaluate_location_check(c, place, None, &|registry, value| {
+                    location_holder_set(items, registry, value)
+                })
+            }
             _ => false,
         }
+    }
+}
+
+/// A `location_check`'s HolderSet (the block, fluid, biome and structure
+/// sets a `LocationPredicate` names) against the item tables the context
+/// carries: block and fluid tags resolve there. A biome or structure tag
+/// has no table here and resolves to nothing, so the check fails on it, as
+/// an unknown tag does; a bare id or list still names its entries.
+fn location_holder_set(items: Option<&Items>, registry: &str, value: &Value) -> Vec<String> {
+    let members = |tag: &str| -> Vec<String> {
+        let tags = match registry {
+            "block" => items.map(|i| &i.block_tag_order),
+            "fluid" => items.map(|i| &i.fluid_tag_order),
+            _ => None,
+        };
+        tags.and_then(|t| t.get(tag.trim_start_matches('#')))
+            .cloned()
+            .unwrap_or_default()
+    };
+    match value {
+        Value::String(s) if s.starts_with('#') => members(s),
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
     }
 }
 /// What enchantment requirement predicates can see.
@@ -1463,6 +1526,21 @@ pub struct EffectContext<'a> {
     /// The direct attacker's fall distance and whether it flies (elytra or
     /// abilities), for `movement` and `flags` predicates.
     pub direct_motion: Option<(f64, bool)>,
+    /// `LootContextParams.ORIGIN`: the entity's position, which
+    /// `Enchantment.entityContext` and `Enchantment.damageContext` set to
+    /// `entity.position()` (and `blockHitContext` to the hit block's centre).
+    pub origin: Option<[f64; 3]>,
+    /// The facts captured at [`Self::origin`] for a `location_check`
+    /// (dimension, biome, block, light, fluid, sky, structures), when the
+    /// caller could read them from its level. Without one, a `condition`'s
+    /// `location_check` tests the position alone, and a field it cannot
+    /// answer fails, as a loot roll without a captured place does.
+    pub place: Option<&'a horizon_world::loot::LootPlace>,
+    /// `LootContextParams.ENCHANTMENT_LEVEL`: the level of the enchantment
+    /// whose effect is being evaluated, as the value-effect loops set it
+    /// per effect. 0 outside one, where the level a caller passes to
+    /// [`Enchantments::condition`] stands.
+    pub enchantment_level: u32,
 }
 /// The fall distance and flying flag known for an `entity_properties` role.
 fn role_state(c: &Value, ctx: &EffectContext<'_>) -> Option<(f64, bool)> {
@@ -2487,6 +2565,114 @@ pub mod tests {
             .map(|_| e.modify_value(Some(&tool), "minecraft:item_damage", &ctx, &mut r, 1.0))
             .sum();
         assert!((800.0..1200.0).contains(&kept), "{kept}");
+    }
+
+    /// `LocationCheck.test` in enchantment requirements tests the predicate
+    /// at ORIGIN (the entity's position): a position bound holds inside it
+    /// and fails outside, an offset shifts the tested point, and no origin
+    /// fails. A field the place did not capture (here: dimension) fails.
+    #[test]
+    fn location_check_tests_against_the_context_origin() {
+        let e = sample();
+        let mut r = LegacyRandom::new(1);
+        let check = |offset_x: i64| {
+            json!({"type":"minecraft:location_check","offsetX":offset_x,
+                   "predicate":{"position":{"x":{"min":10.0,"max":20.0}}}})
+        };
+        let at = |origin: Option<[f64; 3]>| EffectContext {
+            origin,
+            ..Default::default()
+        };
+        assert!(e.condition(&check(0), 1, &at(Some([15.0, 64.0, 0.0])), &mut r));
+        assert!(!e.condition(&check(0), 1, &at(Some([25.0, 64.0, 0.0])), &mut r));
+        // The offset moves the tested point off the origin.
+        assert!(e.condition(&check(15), 1, &at(Some([5.0, 64.0, 0.0])), &mut r));
+        assert!(!e.condition(&check(0), 1, &at(None), &mut r));
+        let dimension = json!({"type":"minecraft:location_check",
+            "predicate":{"dimension":"minecraft:overworld"}});
+        assert!(!e.condition(&dimension, 1, &at(Some([15.0, 64.0, 0.0])), &mut r));
+        // An origin-only context captured no fluid: a fluid predicate
+        // naming the empty fluid fails there (uncaptured is not empty),
+        // while a place that captured the empty fluid matches it.
+        let empty_fluid = json!({"type":"minecraft:location_check",
+            "predicate":{"fluid":{"fluids":"minecraft:empty"}}});
+        assert!(
+            !e.condition(&empty_fluid, 1, &at(Some([15.0, 64.0, 0.0])), &mut r),
+            "origin-only context must not match the empty fluid"
+        );
+        let captured_empty = horizon_world::loot::LootPlace {
+            origin: Some([15.0, 64.0, 0.0]),
+            fluid: Some("minecraft:empty".to_owned()),
+            fluid_captured: true,
+            ..Default::default()
+        };
+        let in_place = EffectContext {
+            origin: Some([15.0, 64.0, 0.0]),
+            place: Some(&captured_empty),
+            ..Default::default()
+        };
+        assert!(e.condition(&empty_fluid, 1, &in_place, &mut r));
+    }
+
+    /// A `damage_protection` effect gated on `location_check` fires only
+    /// where the wearer's ORIGIN satisfies it: the entity-filtered value
+    /// path carries the origin through to the requirement.
+    #[test]
+    fn entity_filtered_effects_fire_at_their_origin() {
+        let def = json!({
+            "description":{"translate":"enchantment.minecraft.protection"},
+            "effects":{"minecraft:damage_protection":[{
+                "effect":{"type":"minecraft:add","value":3},
+                "requirements":{"type":"minecraft:location_check",
+                    "predicate":{"position":{"y":{"min":60.0}}}}
+            }]},
+            "slots":["armor"],"supported_items":"#minecraft:enchantable/armor"
+        });
+        let e = Enchantments::default()
+            .with_entries([("minecraft:protection", &def)])
+            .unwrap()
+            .unwrap();
+        let mut boots = ItemStack::new("minecraft:iron_boots", 1);
+        boots.enchant("minecraft:protection", 1);
+        let mut r = LegacyRandom::new(1);
+        let high = EffectContext {
+            origin: Some([0.0, 64.0, 0.0]),
+            ..Default::default()
+        };
+        let low = EffectContext {
+            origin: Some([0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
+        assert_eq!(
+            e.modify_value(
+                Some(&boots),
+                "minecraft:damage_protection",
+                &high,
+                &mut r,
+                0.0
+            ),
+            3.0
+        );
+        assert_eq!(
+            e.modify_value(
+                Some(&boots),
+                "minecraft:damage_protection",
+                &low,
+                &mut r,
+                0.0
+            ),
+            0.0
+        );
+        assert_eq!(
+            e.modify_value(
+                Some(&boots),
+                "minecraft:damage_protection",
+                &EffectContext::default(),
+                &mut r,
+                0.0
+            ),
+            0.0
+        );
     }
 
     #[test]

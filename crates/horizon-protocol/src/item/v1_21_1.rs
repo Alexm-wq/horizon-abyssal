@@ -128,7 +128,7 @@ fn read_potion(r: &mut Reader) -> Result<Component> {
         rest: if n == 0 { Vec::new() } else { tail.data },
     })
 }
-fn write_potion(value: &Component, w: &mut Writer) -> Result<()> {
+pub(super) fn write_potion(value: &Component, w: &mut Writer) -> Result<()> {
     let Component::Potion {
         potion,
         color,
@@ -395,10 +395,11 @@ fn write_food(stack: &Stack, value: &Component) -> Result<Vec<u8>> {
             match r.varint()? {
                 0 => {
                     let n = r.count(65536)?;
-                    let mut group = Vec::with_capacity(r.initial_capacity(n));
+                    let mut group = r.vec_for(n)?;
                     for _ in 0..n {
                         let mut value = Writer::new();
                         effect(&mut r, &mut value, false)?;
+                        Reader::grow_charged(&mut group, n);
                         group.push(value.data);
                     }
                     let probability = r.f32()?;

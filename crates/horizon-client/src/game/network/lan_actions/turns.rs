@@ -76,8 +76,7 @@ impl Game<'_> {
                     .as_ref()
                     .is_some_and(|host| host.hub.guest(conn).is_some_and(|g| g.placed))
             });
-            let dimension = (game.serving.is_some() || game.options.dedicated.is_some())
-                .then_some(game.dim.id());
+            let dimension = game.is_logical_server().then_some(game.dim.id());
             let result = horizon_client::block_contact::in_level(dimension, || match player {
                 Some(uuid) => horizon_world::level::change_cause::scope(
                     || horizon_world::level::change_cause::ChangeCause::Player(uuid),

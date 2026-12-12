@@ -1618,6 +1618,10 @@ impl<'a> ArmorWorld for Environment<'a> {
             attacker: Some(&weapon.attacker),
             direct_attacker: Some(&weapon.attacker),
             direct_motion: None,
+            // `Enchantment.damageContext`: ORIGIN is the victim's (the
+            // player's) position.
+            origin: Some(self.victim.position),
+            ..Default::default()
         };
         Ok(weapon.enchantments.modify_value(
             Some(&weapon.stack),
@@ -2526,6 +2530,7 @@ mod tests {
             attacker: None,
             from: Some([3.0, 0.0, 0.0]),
             attacker_species: None,
+            direct: false,
         };
         // Canceled: no damage, cooldown, sound or knockback.
         let mut kept = mob(9001);

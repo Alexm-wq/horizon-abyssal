@@ -116,7 +116,9 @@ fn read_optional_bundle(
 /// prepared ones. A tag naming what is not there fails on its own, as
 /// vanilla's TagLoader leaves it out. Without packs the prepared tags must
 /// all resolve; with them (a pack's tag can also break a prepared tag that
-/// includes it), each failed tag goes into `dropped` for the log.
+/// includes it), each failed tag goes into `dropped` for the log. A pack
+/// layer that does not decode is likewise skipped into `dropped`, naming
+/// its pack and tag, instead of aborting the build.
 pub(super) fn build_tags(
     raw: &Bundle,
     overrides: &WorldgenOverrides,
@@ -128,15 +130,20 @@ pub(super) fn build_tags(
     for (name, json) in raw {
         definitions.apply_json(name, "vanilla", json)?;
     }
+    let mut has_pack_layers = false;
     for (id, pack, json) in overrides.tags(name) {
-        definitions
-            .apply_json(id, pack, json)
-            .map_err(|e| resource(format!("{pack}: tag {id}: {e}")))?;
+        has_pack_layers = true;
+        // A malformed layer is skipped, not fatal. `apply_json` decodes the
+        // file before applying it, so a skipped `replace` layer cannot
+        // clear entries earlier layers contributed.
+        if let Err(e) = definitions.apply_json(id, pack, json) {
+            dropped.push(format!("{name}: pack {pack} tag {id} skipped: {e}"));
+        }
     }
     let built = definitions
         .build(|id, _| known(id).then(|| id.to_owned()))
         .map_err(|e| resource(format!("tags: {e:?}")))?;
-    if overrides.tags(name).next().is_none() && !built.missing.is_empty() {
+    if !has_pack_layers && !built.missing.is_empty() {
         return Err(resource(format!(
             "unresolved tag entries in {:?}",
             built.missing.keys().collect::<Vec<_>>()
@@ -190,14 +197,7 @@ impl GeneratorData {
         )?;
         let fluid_tags = match read_optional_bundle(dir, ov, "fluid_tags")? {
             Some(raw) => build_tags(&raw, ov, "fluid_tags", &mut warnings, |id| {
-                matches!(
-                    id,
-                    "minecraft:water"
-                        | "minecraft:flowing_water"
-                        | "minecraft:lava"
-                        | "minecraft:flowing_lava"
-                        | "minecraft:empty"
-                )
+                crate::fluid::FluidKind::from_name(id).is_some()
             })?,
             None => BTreeMap::new(),
         };

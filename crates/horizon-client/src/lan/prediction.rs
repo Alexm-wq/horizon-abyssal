@@ -412,6 +412,8 @@ pub struct Replay {
     gross_quiet: u8,
     /// Consecutive airborne hover candidates, for the blatant flight check.
     air_hover_ticks: u8,
+    /// Whether this replay has already used its one bounded unseen-change excuse chain.
+    unseen_excused: bool,
     /// What is left of the backlog ticks it may excuse, in [`LAG_COST`]s.
     pub(crate) lag_credit: u32,
     /// The excuse in force (`drift`) is a backlog's: the ticks it covers are paid from the credit.
@@ -473,6 +475,7 @@ impl Replay {
             boundaries: ReplayBoundaries::default(),
             gross_quiet: 0,
             air_hover_ticks: 0,
+            unseen_excused: false,
             lag_credit: LAG_CREDIT,
             lag_drift: false,
             launch: None,
@@ -556,6 +559,7 @@ impl Replay {
         self.gross_from = None;
         self.gross_quiet = 0;
         self.air_hover_ticks = 0;
+        self.unseen_excused = false;
     }
 
     /// Plays the record's ticks it hasn't, each after what the server had changed by then (the
@@ -660,6 +664,19 @@ impl Replay {
             let release_ahead = record.released_at().is_some_and(|at| at > self.played);
             let played = self.play(tick, server, before_use, release_ahead, tolerance, &mut run)?;
             let offset = played.offset;
+            let unseen = |replay: &Self| {
+                let at = [replay.said.x, replay.said.y, replay.said.z];
+                let v = replay.body.velocity;
+                let slack = slack([v.x, v.y, v.z]);
+                changes
+                    .clone()
+                    .any(|&(_, change)| change == Change::Abilities)
+                    || record.unseen_near(tick.seen, |block| near(at, block, slack))
+            };
+            let unseen_now = unseen(self);
+            if offset <= AGREED && !unseen_now {
+                self.unseen_excused = false;
+            }
             // Only effects already applied to this replay tick can excuse it. Future effect
             // packets remain queued until the corresponding client tick has seen them.
             let hover_exempt = self.body.status.slow_falling
@@ -689,15 +706,6 @@ impl Replay {
             }
             // The server changed the player's abilities, or something near it, after what the
             // client had seen: the tick had the new ones where the client had the old.
-            let unseen = |replay: &Self| {
-                let at = [replay.said.x, replay.said.y, replay.said.z];
-                let v = replay.body.velocity;
-                let slack = slack([v.x, v.y, v.z]);
-                changes
-                    .clone()
-                    .any(|&(_, change)| change == Change::Abilities)
-                    || record.unseen_near(tick.seen, |block| near(at, block, slack))
-            };
             // A tick of the launch's off by such a change (water poured in its path that the
             // client hasn't heard of): it says nothing of the launch, and is excused as any other
             // tick off by one, whatever the prediction's tolerance (none with the check off).
@@ -755,8 +763,11 @@ impl Replay {
                 self.agree();
                 exempted = true;
             } else if !beyond && self.drift == 0 && unseen(self) {
-                self.excuse();
-                exempted = true;
+                if !self.unseen_excused {
+                    self.excuse();
+                    self.unseen_excused = true;
+                    exempted = true;
+                }
             } else if !beyond && self.drift > 0 {
                 self.drift -= 1;
                 self.agree();
@@ -1453,6 +1464,7 @@ mod tests {
         record.teleported([at.x, at.y, at.z], false);
         let mut replay = Replay::new(&body, &record.take_restart().unwrap());
         replay.air_hover_ticks = AIR_HOVER_TICKS - 1;
+        replay.unseen_excused = true;
         let mut encoded = window::codec::W::default();
         window::codec::put_replay(&mut encoded, &replay);
         let restored = window::codec::get_replay(
@@ -1461,6 +1473,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(restored.air_hover_ticks, AIR_HOVER_TICKS - 1);
+        assert!(restored.unseen_excused);
     }
 
     /// A velocity the client gets on a tick of the script: whether the server sent it (`heard`),
@@ -1537,6 +1550,8 @@ mod tests {
         grounded: Option<usize>,
         /// Slow Falling on, for the client and the server alike.
         slow_falling: bool,
+        /// A nearby change that remains one tick ahead of the client's acknowledged view.
+        unseen_from: Option<usize>,
     }
 
     impl Run {
@@ -1559,6 +1574,7 @@ mod tests {
                 may_fly: false,
                 grounded: None,
                 slow_falling: false,
+                unseen_from: None,
             }
         }
     }
@@ -1677,6 +1693,12 @@ mod tests {
             }
             record.pong(tick, tick);
             let before = client.position;
+            if run.unseen_from.is_some_and(|from| i == from) {
+                record.changed_near(
+                    tick + 1,
+                    [before.x as i32, before.y as i32, before.z as i32],
+                );
+            }
             if run_teleport.is_some_and(|(burst, _)| burst == i) {
                 back = before;
             }

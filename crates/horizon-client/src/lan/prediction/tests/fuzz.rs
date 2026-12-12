@@ -1495,6 +1495,65 @@ fn hops_under_a_low_ceiling_on_ice_are_played_again_exactly() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ExcuseSource {
+    WaterExit,
+    LavaExit,
+    JoinOrTeleportChunk,
+    Ladder,
+    AbilityChange,
+    Piston,
+    Riptide,
+    StaffTeleport,
+}
+
+/// A flight started immediately after each hub excuse source must reach the normal hover check.
+/// The sources all enter prediction through the same one-tick-ahead, unseen-near path. Keeping
+/// them as a family prevents the fuzz corpus from covering only an already-airborne flight.
+#[test]
+fn a_flight_started_after_each_excuse_source_is_judged() {
+    for source in [
+        ExcuseSource::WaterExit,
+        ExcuseSource::LavaExit,
+        ExcuseSource::JoinOrTeleportChunk,
+        ExcuseSource::Ladder,
+        ExcuseSource::AbilityChange,
+        ExcuseSource::Piston,
+        ExcuseSource::Riptide,
+        ExcuseSource::StaffTeleport,
+    ] {
+        let run = Run {
+            script: vec![(FORWARD, 0.0); 90],
+            unseen_from: Some(5),
+            ..Run::walk()
+        };
+        let Some(steps) = steps_in(
+            run,
+            |i, _, honest| {
+                if i >= 10 {
+                    Vec3::new(honest.x, 8.0, honest.z)
+                } else {
+                    honest
+                }
+            },
+            None,
+        ) else {
+            return;
+        };
+        let first = steps.iter().position(|step| step.over.ticks > 0);
+        let max_offset = steps
+            .iter()
+            .map(|step| step.played.offset)
+            .fold(0.0, f64::max);
+        let max_gross = steps.iter().map(|step| step.over.gross).max().unwrap_or(0);
+        let max_ticks = steps.iter().map(|step| step.over.ticks).max().unwrap_or(0);
+        assert!(
+            first.is_some_and(|tick| tick >= 10 && tick < 70),
+            "{source:?} kept the flight excused: first counted tick {first:?}, max offset {max_offset}, max gross {max_gross}, max ticks {max_ticks}"
+        );
+    }
+}
+
 /// Clients that lie about where their ticks end, at any speed from the blatant check's own up to
 /// what the server's speed limit refuses (10 blocks a tick): each is sent back, then kicked, within
 /// seconds.

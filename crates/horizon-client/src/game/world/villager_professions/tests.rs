@@ -929,3 +929,101 @@ fn villager_work_restock_rolls_offers_and_catches_up_demand_for_a_never_traded_v
         },
     );
 }
+
+/// The `VillagerRestock` dispatch itself (not just the helper it calls):
+/// on a new day it rolls a never-traded villager's offers and catches up
+/// demand; when restocking is allowed but it is not a new day it rolls
+/// without catch-up; and when neither holds — an unrolled villager already
+/// at two restocks, as after a profession change — vanilla `shouldRestock`
+/// never asks for the offers, so they stay unrolled and only the check
+/// day is stamped.
+#[test]
+#[ignore = "daily"]
+fn villager_restock_dispatch_rolls_offers_only_when_should_restock_asks_for_them() {
+    fixture(
+        vec![ModEntry::new(
+            "engineer",
+            Box::new(Engineer {
+                valid: Arc::new(AtomicBool::new(true)),
+                key: "test:engineer",
+            }),
+        )]
+        .into(),
+        |game| {
+            let load = |game: &mut Game<'_>| {
+                let raw = Tag::compound([
+                    ("id", Tag::String("minecraft:villager".into())),
+                    (
+                        "Pos",
+                        Tag::List(vec![
+                            Tag::Double(0.5f64.to_bits()),
+                            Tag::Double(64.0f64.to_bits()),
+                            Tag::Double(0.5f64.to_bits()),
+                        ]),
+                    ),
+                    (
+                        "VillagerData",
+                        Tag::compound([
+                            ("profession", Tag::String("test:engineer".into())),
+                            ("type", Tag::String("minecraft:plains".into())),
+                            ("level", Tag::Int(1)),
+                        ]),
+                    ),
+                ]);
+                game.load_mob(raw, None).unwrap()
+            };
+            let dispatch = |game: &mut Game<'_>, mob: u32| {
+                let mut events = vec![horizon_client::mobs::MobEvent::VillagerRestock { mob }];
+                game.handle_mob_events_reusable(&mut events).unwrap();
+                assert!(events.is_empty(), "{events:?}");
+            };
+
+            // New day through the dispatch: rolled, demand caught up twice.
+            let id = load(game);
+            game.world.game_time = 20000;
+            game.world.day_time = 2000;
+            dispatch(game, id);
+            let index = game.mobs.iter().position(|m| m.id == id).unwrap();
+            let trade = game.mobs[index].extra.trade.as_ref().unwrap();
+            assert!(!trade.unset && trade.offers.len() == 1);
+            assert_eq!(trade.offers[0].demand, -24);
+            assert_eq!(trade.last_restock, 20000);
+            assert_eq!(trade.restocks_today, 0);
+
+            // Allowed but not a new day: rolled, no catch-up, no stamp move.
+            let id = load(game);
+            game.world.game_time = 6000;
+            game.world.day_time = 2000;
+            dispatch(game, id);
+            let index = game.mobs.iter().position(|m| m.id == id).unwrap();
+            let trade = game.mobs[index].extra.trade.as_ref().unwrap();
+            assert!(!trade.unset && trade.offers.len() == 1);
+            assert_eq!(trade.offers[0].demand, 0);
+            assert_eq!(trade.last_restock, 0);
+            assert_eq!(trade.restocks_today, 0);
+
+            // Neither allowed nor a new day: offers stay unrolled (xp kept),
+            // counters untouched, only the check day stamped.
+            let id = load(game);
+            let index = game.mobs.iter().position(|m| m.id == id).unwrap();
+            game.mobs[index].extra.trade =
+                Some(Box::new(horizon_client::merchant::Trader {
+                    xp: 20,
+                    unset: true,
+                    last_restock: 26000,
+                    restocks_today: 2,
+                    check_day: 0,
+                    ..Default::default()
+                }));
+            game.world.game_time = 26000;
+            game.world.day_time = 26000;
+            dispatch(game, id);
+            let trade = game.mobs[index].extra.trade.as_ref().unwrap();
+            assert!(trade.unset && trade.offers.is_empty());
+            assert_eq!(trade.xp, 20);
+            assert_eq!(trade.last_restock, 26000);
+            assert_eq!(trade.restocks_today, 2);
+            assert_eq!(trade.check_day, 1);
+        },
+    );
+}

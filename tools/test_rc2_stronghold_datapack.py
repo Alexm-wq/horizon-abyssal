@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Validate the resource-free RC2 stronghold kit patch."""
 import json
-import math
 from pathlib import Path
 
 PATCH = Path(__file__).parents[1] / "ops/smp-on-main/kit/RC2-stronghold-count.patch"
@@ -39,6 +38,8 @@ def main() -> None:
     text = PATCH.read_text()
     assert "DEPLOY-main.md" in text and "WORLD-CARRYOVER.md" in text
     assert "largest legal value" in text
+    assert "changing `count` to 4,095" in text
+    assert "58,594" not in text
     assert "84,992 blocks" in text
     assert "cannot be reached" in text
     assert EXPECTED_RADIUS_BLOCKS == 84992

@@ -25,10 +25,10 @@ diff -ruN '--exclude=__pycache__' WORLD-CARRYOVER.md WORLD-CARRYOVER.md
 +Before the first start of the new world, install `reset-world/rc2-stronghold-count/` under the
 +world's `datapacks/` directory. It replaces only vanilla's `minecraft:strongholds` structure set. The
 +pack keeps `distance = 32`, `spread = 3`, `salt = 0`, the `#minecraft:stronghold_biased_to` preferred
-+biome tag and the stronghold entry, while changing `count` to 58,594. The count is
-+`ceil(29,999,984 / (32 * 16))`, using the vanilla world-border radius in blocks and the vanilla
-+32-chunk radial interval converted at 16 blocks per chunk. This pack must be present before world
-+creation because generated chunks do not regenerate when a structure-set override is added later.
++biome tag and the stronghold entry, while changing `count` to 4,095, the largest legal value.
++With the ring formula `radius_chunks = distance * (4 + 6 * ring)`, the last generated ring reaches
++5,312 chunks, or 84,992 blocks. This pack must be present before world creation because generated
++chunks do not regenerate when a structure-set override is added later.
 +
  ## Stage 1: rc14-ac-r3 ↔ plain main 1878df80 (smp 0.36.1 without the AH patch, anti_xray 0.1.0)
  

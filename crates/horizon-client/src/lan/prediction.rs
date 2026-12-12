@@ -660,8 +660,9 @@ impl Replay {
             let release_ahead = record.released_at().is_some_and(|at| at > self.played);
             let played = self.play(tick, server, before_use, release_ahead, tolerance, &mut run)?;
             let offset = played.offset;
+            // Only effects already applied to this replay tick can excuse it. Future effect
+            // packets remain queued until the corresponding client tick has seen them.
             let hover_exempt = self.body.status.slow_falling
-                || record.pending_slow_falling(self.applied)
                 || self.body.status.levitation.is_some()
                 || self.body.on_climbable
                 || self.body.in_powder_snow
@@ -1329,13 +1330,15 @@ pub(crate) fn is_gross_air_fly(played: &Played, min_excess: f64) -> bool {
 fn is_air_hover_candidate(played: &Played, exempt: bool) -> bool {
     !exempt
         && played.state
-            & (Played::GROUND
-                | Played::WATER
+            & (Played::WATER
                 | Played::GLIDING
                 | Played::SWIMMING
                 | Played::FLYING
                 | Played::RIDING)
             == 0
+        // The replay may have landed while the client is still airborne. The move's ground flag
+        // distinguishes that case from a player who is actually standing on the replay's floor.
+        && !played.ground
         && played.client[1] >= -0.02
         && played.client[1] <= 0.10
         && played.off[1] >= 0.55
@@ -1345,7 +1348,7 @@ fn air_hover_streak(previous: u8, candidate: bool) -> u8 {
     if candidate {
         previous.saturating_add(1)
     } else {
-        0
+        previous.saturating_sub(1)
     }
 }
 
@@ -2837,8 +2840,15 @@ mod tests {
             false
         ));
         assert!(!is_air_hover_candidate(&hover, true));
+        assert!(is_air_hover_candidate(
+            &Played {
+                ground: false,
+                state: Played::GROUND,
+                ..hover
+            },
+            false
+        ));
         for bit in [
-            Played::GROUND,
             Played::WATER,
             Played::GLIDING,
             Played::SWIMMING,
@@ -2853,6 +2863,14 @@ mod tests {
                 false
             ));
         }
+        assert!(!is_air_hover_candidate(
+            &Played {
+                ground: true,
+                state: Played::GROUND,
+                ..hover
+            },
+            false
+        ));
 
         let mut hover_ticks = 0;
         for _ in 0..AIR_HOVER_TICKS - 1 {
@@ -2862,10 +2880,12 @@ mod tests {
         hover_ticks = air_hover_streak(hover_ticks, true);
         assert_eq!(hover_ticks, AIR_HOVER_TICKS);
         hover_ticks = air_hover_streak(hover_ticks, false);
-        assert_eq!(
-            hover_ticks, 0,
-            "an excused or supported tick resets the streak"
-        );
+        assert_eq!(hover_ticks, AIR_HOVER_TICKS - 1);
+        for _ in 0..8 {
+            hover_ticks = air_hover_streak(hover_ticks, true);
+        }
+        hover_ticks = air_hover_streak(hover_ticks, false);
+        assert_eq!(hover_ticks, AIR_HOVER_TICKS + 6);
     }
 
     #[test]

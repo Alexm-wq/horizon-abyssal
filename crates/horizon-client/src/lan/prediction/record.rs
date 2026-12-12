@@ -531,21 +531,6 @@ impl Record {
         Some(self.changes.iter().skip(self.changes.len() - new))
     }
 
-    /// Whether a slow-falling effect is on its way to the client after `applied` changes. The
-    /// replay must keep the exemption until that delayed effect packet is applied.
-    pub fn pending_slow_falling(&self, applied: u64) -> bool {
-        let Some(changes) = self.changes_since(applied) else {
-            return false;
-        };
-        changes.enumerate().any(|(i, &(_, change))| {
-            change == Change::Effects
-                && matches!(
-                    self.worn(applied + i as u64, change),
-                    Some(Worn::Effects(status)) if status.slow_falling
-                )
-        })
-    }
-
     /// During server tick `server_tick` (before that tick's ping) the server sent the client the block
     /// at `pos`.
     pub fn changed_near(&mut self, server_tick: u64, pos: [i32; 3]) {
@@ -879,22 +864,6 @@ mod tests {
         }
         assert_eq!(slow(r.worn(4, Change::Effects)), Some(false));
         assert_eq!(r.worn_at(4).count(), 0);
-    }
-
-    #[test]
-    fn a_pending_slow_falling_effect_keeps_hover_exempt() {
-        let effects = |slow_falling| {
-            Worn::Effects(StatusFlags {
-                slow_falling,
-                ..StatusFlags::default()
-            })
-        };
-        let mut r = Record::default();
-        r.start(effects(false));
-        r.changed(3, Change::Effects);
-        r.wore(effects(true));
-        assert!(r.pending_slow_falling(0));
-        assert!(!r.pending_slow_falling(1));
     }
 
     #[test]

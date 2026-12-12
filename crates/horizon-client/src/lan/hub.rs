@@ -3383,9 +3383,10 @@ impl Hub {
                                 true,
                             ) else {
                                 // The shared per-pass body budget filled after selection (it
-                                // caps every body that is not a static shared one). Defer the
-                                // nearest rejected column, but let the next scan advance past
-                                // it first so it cannot starve the columns behind it.
+                                // caps every body that is not a static shared one). Keep the
+                                // nearest waiting column as the retry, but let the next scan
+                                // advance past it first so a rejected column cannot starve
+                                // the columns behind it.
                                 self.guests.update(i, |g| {
                                     g.far_retry = Some(g.far_retry.map_or(idx, |old| old.min(idx)));
                                     g.far_retry_deferred = true;

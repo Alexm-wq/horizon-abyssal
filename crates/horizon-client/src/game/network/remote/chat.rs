@@ -247,6 +247,11 @@ mod tests {
     use super::*;
     use crate::game::native_entity_refs::tests::with_client_game;
 
+    /// `chat_friends_only` is process-global (and a landed account fetch
+    /// applies to it in `poll_remote`): tests that set or assert it must not
+    /// run concurrently, or one test's restore races another's assertion.
+    static CHAT_FRIENDS_ONLY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn queued(sender: u128) -> QueuedChat {
         QueuedChat {
             line: horizon_client::text::Text::literal("hello"),
@@ -267,6 +272,9 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn blocked_and_friend_restricted_senders_do_not_show() {
+        let _friends_only_test = CHAT_FRIENDS_ONLY_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         with_client_game(|game| {
             // The fixture's own profile is unset; give the local player a
             // known id on the level (no connection, so `social_players`
@@ -360,6 +368,9 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn account_fetch_landing_while_options_open_restricts_queued_stranger_chat() {
+        let _friends_only_test = CHAT_FRIENDS_ONLY_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         with_client_game(|game| {
             let (client, _server) = horizon_protocol::connection::Pipe::pair();
             game.connect_local(client, "OptionsFetch").unwrap();
@@ -467,6 +478,9 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn chat_after_a_reconfiguration_counts_from_zero_again() {
+        let _friends_only_test = CHAT_FRIENDS_ONLY_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         with_client_game(|game| {
             let (client, _server) = horizon_protocol::connection::Pipe::pair();
             game.connect_local(client, "ReconfigChat").unwrap();

@@ -336,7 +336,9 @@ impl Game<'_> {
                     // ClientSuggestionProvider with no custom chat completions.
                     // Its nextChatIndex starts at 0 (a proxy's next server, or the
                     // same one restarted, counts its chat from 0 again), and its
-                    // new PlayerInfos have new message validators.
+                    // new PlayerInfos have new message validators and no chat
+                    // session from the last server (a later INITIALIZE_CHAT
+                    // installs the new server's).
                     // clearClientLevel clears the narrator.
                     self.clear_narrator();
                     self.hud_disconnected();
@@ -350,6 +352,7 @@ impl Game<'_> {
                         r.signatures = Default::default();
                         r.next_chat_index = 0;
                         r.chat_validators.clear();
+                        r.chat_sessions.clear();
                         r.custom_completions.clear();
                     }
                     self.ui.registries.custom_completions.clear();

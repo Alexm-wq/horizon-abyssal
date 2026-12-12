@@ -221,9 +221,13 @@ checks! {
 
     /// Combat: attacks vanilla's client can't send (`combat`): one with no swing after it (a kill aura
     /// that hides its swing), or a second entity attacked in the same client tick (vanilla attacks the
-    /// one entity under the crosshair, picked once a tick). Each flags once; from `setback` on the
-    /// player's attacks are dropped. A vanilla client never trips it, so it kicks by default; it bans
-    /// only with a `ban_after` set (0, never, by default).
+    /// one entity under the crosshair, picked once a tick). Each flags once, weighing 1, and 5 for two
+    /// entities more than 90 degrees apart around the player; a tick's target far around from the
+    /// last tick's that the look the tick reported doesn't face weighs 2. From `setback` on the
+    /// player's attacks are dropped. A
+    /// vanilla client never trips it, so it kicks by default; it bans only with a `ban_after` set (0,
+    /// never, by default). What a vanilla client could only do in a corner case logs only
+    /// ([`combat::Hint`]).
     combat: Combat => CombatConfig [2.0, 5.0, 20.0, 0.5, 0] {}
 
     /// Reach (`combat_geometry`): an attack from farther than the attack range off every box the
@@ -396,6 +400,8 @@ pub struct Player {
     pub unheld: Option<(u64, u64)>,
     /// The attacks of the client tick being heard.
     pub attacks: combat::Attacks,
+    /// What `combat` keeps across ticks: the click rate, targets, states and falls.
+    pub combat: combat::Context,
     /// Blatant's shadow score.
     pub shadow: shadow::Shadow,
     /// Reach, wall and aim.

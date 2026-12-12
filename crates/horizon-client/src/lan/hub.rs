@@ -4850,10 +4850,12 @@ impl Hub {
                     self.move_player(i, Some([p.x, p.y, p.z]), None, p.flags, ctx, events);
                 }
                 S::MovePlayerPosRot(p) => {
+                    self.combat_turned(i, p.yaw);
                     let (pos, rot) = ([p.x, p.y, p.z], (p.yaw, p.pitch));
                     self.move_player(i, Some(pos), Some(rot), p.flags, ctx, events);
                 }
                 S::MovePlayerRot(p) => {
+                    self.combat_turned(i, p.yaw);
                     self.move_player(i, None, Some((p.yaw, p.pitch)), p.flags, ctx, events);
                 }
                 S::MovePlayerStatus(p) => {
@@ -4914,7 +4916,7 @@ impl Hub {
                 // the player (or land them on the ground, losing a falling attack's critical
                 // hit) before the game checks their reach and state.
                 S::Attack(p) => {
-                    if !self.anticheat_attack(i, p.id, events) {
+                    if !self.anticheat_attack(i, p.id, ctx.entities, events) {
                         self.geometry_heard(i, p.id);
                         if self.attack_slows_attacker(i, p.id) {
                             self.guests.update_nameless(i, |g| {
@@ -5128,7 +5130,9 @@ impl Hub {
                         {
                             record.attacked();
                         }
-                        let stops = p.action == 6 || (p.action == 7 && swapped(g));
+                        let stops = p.action == 6
+                            || (p.action == 7 && swapped(g))
+                            || super::anticheat::drop_ends_use(g, p.action);
                         if g.heard_use.is_some() && stops {
                             g.heard_use = None;
                             if let Some(record) = g.record.as_mut() {

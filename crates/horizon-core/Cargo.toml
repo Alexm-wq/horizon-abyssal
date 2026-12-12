@@ -11,6 +11,7 @@ description = "Horizon simulation foundations for the pinned vanilla Java Editio
 rng-trace = []
 
 [dependencies]
+horizon-simd = { path = "../horizon-simd" }
 libm = "=0.2.16"
 serde_json = { version = "1.0.151", features = ["raw_value"] }
 serde = { version = "1", features = ["derive"] }

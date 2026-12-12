@@ -751,6 +751,15 @@ impl Game<'_> {
         origin: [f64; 3],
     ) -> Vec<(Target, f64)> {
         let level = self.experience.level;
+        // A selector asks a candidate's type repeatedly; fill the mob id cache once for this
+        // selection so `target_type` does not scan every mob for every candidate.
+        if candidates.len() >= 4
+            && candidates
+                .iter()
+                .any(|t| matches!(t, Target::Mob(_)))
+        {
+            self.mob_index.rebuild(&self.mobs);
+        }
         // EntitySelector tests the type before any predicate. With no scores=
         // or team= (whose holders may be made as they are read), the rest of
         // the extra filter is a pure test of each candidate, so the ones of
@@ -764,7 +773,16 @@ impl Game<'_> {
         } else {
             candidates
         };
-        let passing = self.selector_extra_filter(&candidates, s);
+        // Scores, teams, tags, NBT, predicates and advancements are the only options that
+        // need the extra filter. A type/distance selector skips its set: every candidate
+        // already passes.
+        let needs_extra = !s.scores.is_empty()
+            || !s.teams.is_empty()
+            || !s.tags.is_empty()
+            || !s.nbt.is_empty()
+            || !s.predicates.is_empty()
+            || !s.advancements.is_empty();
+        let passing = needs_extra.then(|| self.selector_extra_filter(&candidates, s));
         candidates
             .into_iter()
             .filter_map(|t| {
@@ -787,7 +805,9 @@ impl Game<'_> {
                         return None;
                     }
                 }
-                if !passing.contains(&t) {
+                if let Some(passing) = &passing
+                    && !passing.contains(&t)
+                {
                     return None;
                 }
                 let player = match t {
@@ -1012,7 +1032,7 @@ impl Game<'_> {
             _ => return None,
         };
         let guest = self.command_guest(conn).filter(|g| !g.body_present())?;
-        let dim = Dim::from_id(&guest.dimension);
+        let dim = Dim::from_name(guest.dimension);
         if dim == self.dim {
             return Some(f(self));
         }
@@ -1138,6 +1158,7 @@ impl Game<'_> {
             "fetchprofile" => self.cmd_fetchprofile(ctx),
             "publish" => self.cmd_publish(ctx),
             "unpublish" => self.cmd_unpublish(),
+            id if id.starts_with("antidupe.") => self.cmd_provenance(id, ctx),
             id if id.starts_with("modprofile.") => self.cmd_modprofile(id),
             "debug" => self.cmd_debug(ctx),
             "jfr" => self.cmd_jfr(ctx),
@@ -1199,6 +1220,7 @@ impl Game<'_> {
                 let level = Self::int(ctx, "warning_level");
                 self.cmd_warden_spawn_tracker(level)
             }
+            "serverpack.push" | "serverpack.pop" => self.cmd_serverpack(id, ctx),
             "say" | "me" | "msg" => self.cmd_say(id, ctx),
             "list" => self.cmd_list(ctx),
             _ => Err(err("command.failed", &[])),
@@ -1339,13 +1361,20 @@ impl Game<'_> {
         } else if let Some(head) = horizon_client::item_tooltip::player_head_name(s) {
             head.text()
         } else {
-            // Item.getDescriptionId: a block item's is the block's.
+            // Item.getDescriptionId: a block item's is the block's. With neither key
+            // translated (a content mod item without a lang entry), the item is a block
+            // item when a block shares its id; vanilla then shows the untranslated key.
             let (namespace, path) = item.split_once(':').unwrap_or(("minecraft", item));
-            let key = format!("item.{namespace}.{path}");
-            let key = if self.pack.names.get(&key).is_some() {
-                key
+            let item_key = format!("item.{namespace}.{path}");
+            let block_key = format!("block.{namespace}.{path}");
+            let key = if self.pack.names.get(&item_key).is_some() {
+                item_key
+            } else if self.pack.names.get(&block_key).is_some()
+                || self.pack.assets.registry.default_state(item).is_some()
+            {
+                block_key
             } else {
-                format!("block.{namespace}.{path}")
+                item_key
             };
             Text::translate(&key, &[])
         };
@@ -2871,10 +2900,13 @@ impl Game<'_> {
         let area = (0..3)
             .map(|i| i64::from(max[i] - min[i] + 1))
             .product::<i64>();
-        let limit = self
+        let vanilla_limit = self
             .ui
             .rules
             .int_at(horizon_client::gamerules::vanilla::MAX_BLOCK_MODIFICATIONS);
+        let mut limit_override = None;
+        self.native_command_block_modification_limit(vanilla_limit, &mut limit_override);
+        let limit = limit_override.unwrap_or(vanilla_limit).max(1);
         if area > i64::from(limit) {
             return Err(err("commands.fill.toobig", &[&limit, &area]));
         }
@@ -3118,10 +3150,13 @@ impl Game<'_> {
             return Err(err("commands.clone.overlap", &[]));
         }
         let area = (0..3).map(|i| i64::from(size[i] + 1)).product::<i64>();
-        let limit = self
+        let vanilla_limit = self
             .ui
             .rules
             .int_at(horizon_client::gamerules::vanilla::MAX_BLOCK_MODIFICATIONS);
+        let mut limit_override = None;
+        self.native_command_block_modification_limit(vanilla_limit, &mut limit_override);
+        let limit = limit_override.unwrap_or(vanilla_limit).max(1);
         if area > i64::from(limit) {
             return Err(err("commands.clone.toobig", &[&limit, &area]));
         }
@@ -4296,6 +4331,8 @@ fn difficulty_names(from: u8, to: u8) -> (&'static str, &'static str) {
 
 #[cfg(test)]
 mod clone_writes_tests;
+#[cfg(test)]
+mod untranslated_item_name_tests;
 
 #[cfg(test)]
 mod air_filter_tests;

@@ -336,6 +336,7 @@ impl Game<'_> {
             session,
             external_server,
             brand: "unknown".into(),
+            brand_received: false,
             recipe_viewer: Default::default(),
             features: ["minecraft:vanilla".to_string()].into(),
             quiet_commands: false,
@@ -382,6 +383,7 @@ impl Game<'_> {
                 7,
             )),
             decoder: ChunkDecoder::new(),
+            chunk_batch: Default::default(),
             view_distance: self.settings.render_distance,
             simulation_distance: self.settings.simulation_distance,
             sequence: 0,
@@ -404,7 +406,8 @@ impl Game<'_> {
             craft_result: None,
             menu_title: None,
             menu_title_snapshot: None,
-            state_id: 0,
+            inventory_state_id: 0,
+            menu_state_id: 0,
             use_target: None,
             menu_extra: None,
             entities: HashMap::new(),
@@ -508,6 +511,9 @@ impl Game<'_> {
         self.perf.world_opening();
         self.world_biomes = None;
         self.world_biomes_base = None;
+        // The tables of a replay this one replaces: a recording without its own registries
+        // sets none.
+        self.set_server_items(None);
         let root = self.options.resources.clone();
         let builtin = builtin_registries(&root).ok_or("Resources are incomplete")?;
         let lang = Arc::new(horizon_client::net::load_language(&root));
@@ -597,6 +603,7 @@ impl Game<'_> {
             session,
             external_server: false,
             brand: "horizon-studio".into(),
+            brand_received: true,
             recipe_viewer: Default::default(),
             features: ["minecraft:vanilla".to_string()].into(),
             quiet_commands: false,
@@ -607,7 +614,8 @@ impl Game<'_> {
             builtin: builtin.clone(),
             status: "Playing Studio Replay".into(),
             lang,
-            // A recording holds no configuration phase: the clocks `SetTime` names resolve here.
+            // For a recording that kept no registries, the clocks `SetTime` names resolve here;
+            // a kept configuration replaces these (`apply_replay_registries`).
             registries: Arc::new(super::super::replay::replay_dynamic_registries(
                 &self.ui.registries.clocks,
                 &builtin,
@@ -639,6 +647,7 @@ impl Game<'_> {
                 7,
             )),
             decoder: ChunkDecoder::new(),
+            chunk_batch: Default::default(),
             view_distance: self.settings.render_distance,
             simulation_distance: self.settings.simulation_distance,
             sequence: 0,
@@ -661,7 +670,8 @@ impl Game<'_> {
             craft_result: None,
             menu_title: None,
             menu_title_snapshot: None,
-            state_id: 0,
+            inventory_state_id: 0,
+            menu_state_id: 0,
             use_target: None,
             menu_extra: None,
             entities: HashMap::new(),

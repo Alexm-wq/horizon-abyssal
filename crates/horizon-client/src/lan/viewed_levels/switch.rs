@@ -52,6 +52,7 @@ impl Hub {
             g.far_sent_chunks.clear();
             g.chunk_queue.clear();
             g.far_queue.clear();
+            g.far_retry = None;
             // The client drops both levels' entities: the server sends them again.
             g.tracker.clear();
             let answer = g.sender.viewed_levels;

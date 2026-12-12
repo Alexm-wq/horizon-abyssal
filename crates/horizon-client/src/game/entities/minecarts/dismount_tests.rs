@@ -101,3 +101,69 @@ fn a_player_leaves_a_cart_by_floor_heights_and_the_box_of_each_pose() {
         );
     });
 }
+
+/// A mob walled in by its cart gets out on top of it, in the standing pose
+/// when that fits under the ceiling there — and in its own pose when it
+/// does not (`AbstractMinecart`'s fallback poses a mob only ever standing).
+#[test]
+#[ignore = "daily"]
+fn a_mob_walled_in_by_a_cart_gets_out_on_top_in_the_pose_that_fits() {
+    use horizon_client::mobs::{Mob, sync};
+    with_game(|game| {
+        for (cx, cz) in [(-1, -1), (-1, 0), (0, -1), (0, 0)] {
+            game.world
+                .chunks
+                .insert((cx, cz), Arc::new(Chunk::empty(cx, cz)));
+        }
+        let registry = game.pack.assets.registry;
+        let (air, stone) = (
+            registry.default_state("minecraft:air").unwrap(),
+            registry.default_state("minecraft:stone").unwrap(),
+        );
+        for x in -1..=1 {
+            for z in -1..=1 {
+                for y in 62..=68 {
+                    game.world
+                        .set(x, y, z, if y == 63 { stone } else { air })
+                        .unwrap();
+                }
+            }
+        }
+        // Stone all round the cart at sitting height and above: no cell
+        // beside it fits the cat.
+        for x in -1..=1 {
+            for z in -1..=1 {
+                if x != 0 || z != 0 {
+                    game.world.set(x, 64, z, stone).unwrap();
+                    game.world.set(x, 65, z, stone).unwrap();
+                }
+            }
+        }
+        let seat = Vec3::new(0.5, 64.0625, 0.5);
+        let mut cart = Minecart::new(71, CartKind::Rideable, seat);
+        cart.yaw = 270.0;
+        game.carts.clear();
+        game.carts.push(cart);
+        let kind = game.res.mob_types().get("minecraft:cat").unwrap().clone();
+        let mut cat = Mob::new(72, kind, seat, 0.0);
+        cat.extra.mount = Some(71);
+        cat.extra.pose = sync::SITTING;
+        game.mobs.push(cat);
+        game.dismount_mob(72);
+        let top = Vec3::new(0.5, 64.0625 + HEIGHT, 0.5);
+        let cat = game.mobs.iter().find(|m| m.id == 72).unwrap();
+        assert_eq!(cat.position, top, "on top of the cart");
+        assert_eq!(sync::pose_id(cat), sync::STANDING, "standing fits above");
+
+        // A stone over the cart: standing reaches into it, so the cat keeps
+        // its sitting pose on top.
+        let cat = game.mobs.iter_mut().find(|m| m.id == 72).unwrap();
+        cat.extra.mount = Some(71);
+        cat.extra.pose = sync::SITTING;
+        game.world.set(0, 65, 0, stone).unwrap();
+        game.dismount_mob(72);
+        let cat = game.mobs.iter().find(|m| m.id == 72).unwrap();
+        assert_eq!(cat.position, top, "still on top of the cart");
+        assert_eq!(sync::pose_id(cat), sync::SITTING, "no pose fits above");
+    });
+}

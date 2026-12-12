@@ -317,6 +317,8 @@ pub fn hurt_mobs_with_kind<'a>(
         attacker: None,
         from: Some([position.x, position.y, position.z]),
         attacker_species: None,
+        // The falling entity itself is the direct entity.
+        direct: true,
     };
     for mob in mobs
         .into_iter()

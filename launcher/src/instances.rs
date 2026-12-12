@@ -589,7 +589,7 @@ pub fn find(query: &str) -> Result<Instance, String> {
 /// Read saved metadata before launching. A damaged store cannot select an unpinned default.
 pub fn for_launch(query: Option<&str>) -> Result<Instance, String> {
     let all = launch_instances()?;
-    match query {
+    let instance = match query {
         Some(query) => find_in(&all, query),
         None => {
             let settings = backend::Settings::load_checked()?;
@@ -598,7 +598,13 @@ pub fn for_launch(query: Option<&str>) -> Result<Instance, String> {
                 .find(|i| i.id == id)
                 .ok_or_else(|| instance_unavailable(id))
         }
-    }
+    }?;
+    ready(instance)
+}
+
+fn ready(instance: Instance) -> Result<Instance, String> {
+    crate::browser::installed::recover_pending(&instance.home)?;
+    Ok(instance)
 }
 
 /// A window's Play button targets the exact instance it displayed.
@@ -607,6 +613,7 @@ pub fn for_launch_id(id: &str) -> Result<Instance, String> {
         .into_iter()
         .find(|i| i.id == id)
         .ok_or_else(|| instance_unavailable(id))
+        .and_then(ready)
 }
 
 fn instance_unavailable(id: &str) -> String {
@@ -621,13 +628,13 @@ pub fn pack_for_launch(work: &Path) -> Result<Instance, String> {
     let store = load_launch_store()?;
     let parent = work.parent();
     if parent == Some(modpacks::ports_dir().as_path()) {
-        return Ok(port_instance(
+        return ready(port_instance(
             &store,
             modpacks::read_listed(work.to_owned())?,
         ));
     }
     if parent == Some(registry_pack::packs_dir().as_path()) {
-        return Ok(registry_instance(&store, registry_pack::read_record(work)?));
+        return ready(registry_instance(&store, registry_pack::read_record(work)?));
     }
     Err(instance_unavailable(&work.display().to_string()))
 }
@@ -1006,6 +1013,7 @@ const NOT_COPIED: &[&str] = &[
     "crash-reports",
     "sessions",
     "mod-browser",
+    ".mod-browser.lock",
     GAME_CACHE,
     // Far terrain's copies of what servers sent, rebuilt as the instance plays.
     "server-terrain",
@@ -1170,6 +1178,8 @@ fn create_checked_in(
 }
 
 fn copy_home(from: &Path, to: &Path) -> std::io::Result<()> {
+    let _lock = crate::browser::lock_home(from)?;
+    crate::browser::installed::recover_pending(from).map_err(std::io::Error::other)?;
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;

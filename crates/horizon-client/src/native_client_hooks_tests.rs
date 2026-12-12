@@ -91,6 +91,8 @@ pub(crate) fn install() {
             // A part answers on the vanilla chest menu too: the game must
             // still never ask it, because it is not a mod menu type.
             menu_still_valid_listens: |menu| matches!(menu, "test:rules" | "minecraft:generic_9x3"),
+            blockless_menu_still_valid: |_, _, _, _, _, _| {},
+            blockless_menu_still_valid_listens: |_| false,
             item_stacked_on_other: |context, _, canceled| {
                 *canceled = context.setting("rules_mod", "stack").is_some();
             },
@@ -235,6 +237,7 @@ pub(crate) fn install() {
             can_fit_inside_container_items: |context, stack, fits| {
                 item_part(context, "can_fit_inside_container_items", stack, fits);
             },
+            max_stack_size: |_, _, _| {},
             // Every match is listed, so the matcher's choosing path runs in every test (unless
             // a test turns `NOT_LISTENING` on); the choice stays the first unless a test's
             // `recipe_choice` setting names a recipe.

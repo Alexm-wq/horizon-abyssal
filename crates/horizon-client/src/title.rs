@@ -829,6 +829,56 @@ impl Mode {
     }
 }
 
+/// The account-status fetch `poll_account` starts once per launch, at module
+/// level so the game can still apply its result after the title has closed
+/// (a player who joins before the fetch lands never polls the title again).
+/// `poll_account`'s started flag keeps the production fetch single; the lock
+/// lets a test land (and clear) a status without a real account session.
+static ACCOUNT_STATUS: std::sync::RwLock<Option<crate::ban_notice::AccountStatus>> =
+    std::sync::RwLock::new(None);
+static ACCOUNT_FETCH_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ACCOUNT_NOTICES_QUEUED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn account_status() -> Option<crate::ban_notice::AccountStatus> {
+    ACCOUNT_STATUS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn store_account_status(status: crate::ban_notice::AccountStatus) {
+    *ACCOUNT_STATUS.write().unwrap_or_else(|e| e.into_inner()) = Some(status);
+}
+
+/// Land a fetched status in tests, as the fetch thread would.
+#[cfg(any(test, feature = "test-account-status"))]
+pub fn set_account_status_for_test(status: crate::ban_notice::AccountStatus) {
+    store_account_status(status);
+}
+
+/// Forget the landed status in tests, so no later poll in the process applies it.
+#[cfg(any(test, feature = "test-account-status"))]
+pub fn clear_account_status_for_test() {
+    *ACCOUNT_STATUS.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Apply the fetched account's social properties (`Minecraft`'s constructor:
+/// the friends service and the `CHAT_FRIENDS_ONLY` user flag) whenever the
+/// fetch has landed, from owner code that runs during play too. Idempotent:
+/// `social::init` starts once and the flag is a plain store.
+pub fn apply_fetched_account_properties() {
+    let Some(status) = account_status() else {
+        return;
+    };
+    crate::social::init(
+        status.properties.friends_enabled,
+        status.properties.accept_friend_invites,
+    );
+    crate::social::set_chat_friends_only(status.properties.chat_friends_only);
+}
+
 impl Title {
     /// Opens `mode` (`Minecraft.setScreen`). While `gated`, a screen with a
     /// different id waits in `requested` for the game; the same screen again
@@ -1345,6 +1395,11 @@ impl Title {
             buffet::drag(buffet, cursor, size);
             return;
         }
+        if let Some(screen) = self.experiments.get_mut().as_mut()
+            && screen.drag_scroll(cursor, size)
+        {
+            return;
+        }
         if self.drag_missing_mods(cursor, size) {
             return;
         }
@@ -1359,6 +1414,9 @@ impl Title {
     pub fn release(&mut self) {
         if let Some(rules) = self.rules.get_mut() {
             rules.release();
+        }
+        if let Some(screen) = self.experiments.get_mut().as_mut() {
+            screen.release_scroll();
         }
         if let Mode::Realms(screen) = &mut self.mode {
             screen.release();
@@ -1378,6 +1436,10 @@ impl Title {
     pub fn scroll_worlds(&mut self, delta: f32, cursor: (f32, f32), size: (f32, f32)) -> bool {
         if let Some(rules) = self.rules.get_mut() {
             rules.wheel(delta, size.1.ceil());
+            return false;
+        }
+        if let Some(screen) = self.experiments.get_mut().as_mut() {
+            screen.wheel(delta, size);
             return false;
         }
         if let Mode::Multiplayer(screen) = &mut self.mode {
@@ -1590,19 +1652,27 @@ impl Title {
         // `LevelStorageSource.validateAndCreateAccess`: a world folder holding
         // a symbolic link is refused before an access is made over it, and
         // `WorldOpenFlows.createWorldAccess` puts the symlink warning where
-        // the world would have gone.
-        if world_management::symlinks(&self.saves, &world.folder)
-            .is_ok_and(|links| !links.is_empty())
-        {
-            self.set_mode(Mode::Error {
-                message: lang::get_or(
-                    "symlink_warning.message.world",
-                    "You are trying to open a world whose folder holds links to other files. That can be a risk to the rest of your files, so the world stays closed.",
-                ),
-                return_to: Box::new(return_to.clone()),
-                alert: Some(Alert::Symlink),
-            });
-            return Action::None;
+        // the world would have gone. A folder whose links cannot be checked
+        // is refused too — no access is made over a folder of unknown links —
+        // but as vanilla routes that io failure: the access-failure toast,
+        // not the symlink warning.
+        match world_management::symlinks(&self.saves, &world.folder) {
+            Ok(links) if links.is_empty() => {}
+            Ok(_) => {
+                self.set_mode(Mode::Error {
+                    message: lang::get_or(
+                        "symlink_warning.message.world",
+                        "You are trying to open a world whose folder holds links to other files. That can be a risk to the rest of your files, so the world stays closed.",
+                    ),
+                    return_to: Box::new(return_to.clone()),
+                    alert: Some(Alert::Symlink),
+                });
+                return Action::None;
+            }
+            Err(_) => {
+                self.pending_toast = Some(WorldToast::AccessFailure(world.folder));
+                return Action::None;
+            }
         }
         if crate::save::SessionLock::acquire(&self.saves.join(&world.folder)).is_err() {
             self.pending_toast = Some(WorldToast::AccessFailure(world.folder));
@@ -1961,11 +2031,27 @@ impl Title {
         let (name, seed, creative, options) =
             (name.clone(), seed.clone(), *creative, options.clone());
         let enabled_features = options.enabled_features(&self.resources);
-        let disabled: Vec<String> = crate::datapack::feature_packs(&self.resources)
-            .iter()
-            .map(|pack| pack.id.clone())
+        // The DataPackConfig the screen chose, as `prepare_world` builds it for a
+        // local world: the built-in and feature packs left out, and the world
+        // packs of the Create World folder left unselected (`install` moves them
+        // into the uploaded world, so their ids are read here while the folder
+        // is still there).
+        let mut disabled: Vec<String> = std::iter::once("vanilla".to_owned())
+            .chain(
+                crate::datapack::feature_packs(&self.resources)
+                    .iter()
+                    .map(|pack| pack.id.clone()),
+            )
             .filter(|id| !options.data_packs.contains(id))
             .collect();
+        if let Some(dir) = options.pack_dir.as_deref() {
+            disabled.extend(
+                horizon_client::packs::folder(dir, horizon_core::version::DATA_PACK_FORMAT)
+                    .into_iter()
+                    .map(|p| p.id)
+                    .filter(|id| !options.data_packs.contains(id)),
+            );
+        }
         // `WorldOptions.randomSeed` when no seed was entered.
         let seed = parse_seed(&seed).unwrap_or_else(|| {
             let t = std::time::SystemTime::now()
@@ -3660,6 +3746,16 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
         }
         if self.experiments.borrow().is_some() {
+            // A press that holds the scrollbar takes no switch and sounds
+            // no button.
+            if self
+                .experiments
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.press_scroll(atlas, cursor, size))
+            {
+                return false;
+            }
             let click = self
                 .experiments
                 .borrow()
@@ -3765,29 +3861,23 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     /// `allowsMultiplayer` and queues `Gui.addInitialScreens`' ban notices, which open
     /// as soon as the title is showing.
     fn poll_account(&mut self) {
-        use crate::ban_notice::{AccountStatus, initial_notices};
-        use std::sync::{
-            OnceLock,
-            atomic::{AtomicBool, Ordering},
-        };
-        static STATUS: OnceLock<AccountStatus> = OnceLock::new();
-        static STARTED: AtomicBool = AtomicBool::new(false);
-        static QUEUED: AtomicBool = AtomicBool::new(false);
+        use crate::ban_notice::initial_notices;
+        use std::sync::atomic::Ordering;
         let Some(session) = crate::auth::current() else {
             return;
         };
-        if !STARTED.swap(true, Ordering::Relaxed) {
+        if !ACCOUNT_FETCH_STARTED.swap(true, Ordering::Relaxed) {
             let session = session.clone();
             let spawned = std::thread::Builder::new()
                 .name("Account status".into())
                 .spawn(move || {
-                    let _ = STATUS.set(crate::auth::fetch_account_status(&session));
+                    store_account_status(crate::auth::fetch_account_status(&session));
                 });
             if spawned.is_err() {
                 log::warn!("Horizon: could not start the account status fetch");
             }
         }
-        let Some(status) = STATUS.get() else {
+        let Some(status) = account_status() else {
             return;
         };
         self.allows_multiplayer = status.allows_multiplayer();
@@ -3795,15 +3885,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             self.multiplayer_disabled = reason;
         }
         self.disconnected_without_multiplayer();
-        // `Minecraft`'s constructor: the account's `friendsPreferences` decide whether
-        // the friends service starts (`Minecraft.friendsEnabled`).
-        crate::social::init(
-            status.properties.friends_enabled,
-            status.properties.accept_friend_invites,
-        );
-        if !QUEUED.swap(true, Ordering::Relaxed) {
+        apply_fetched_account_properties();
+        if !ACCOUNT_NOTICES_QUEUED.swap(true, Ordering::Relaxed) {
             self.ban_queue
-                .extend(initial_notices(status, &session.name));
+                .extend(initial_notices(&status, &session.name));
         }
         if matches!(self.mode, Mode::Main) {
             self.next_ban_notice();

@@ -352,8 +352,11 @@ impl Menu {
             self.clear_grid(env, &grid);
             PostPlace::Ghost
         };
-        // AbstractCraftingMenu.finishPlacingRecipe: the result follows the grid.
+        // CraftingMenu/InventoryMenu.finishPlacingRecipe: the result follows
+        // the grid, with the placed recipe as the lookup's hint.
+        self.state.recipe_hint = Some(id.to_owned());
         self.recompute(env);
+        self.state.recipe_hint = None;
         post
     }
 
@@ -686,6 +689,14 @@ impl Menu {
             let space = Self::max_stack(env, stack).saturating_sub(have);
             let mut part = split(stack, space);
             self.inventory_add_at(env, slot, &mut part);
+            if part.count > 0 {
+                // `inventory_add_at` did not take all of `part` (for example, a mod
+                // override lowered the destination maximum after `space` was computed).
+                // Return the rest to the origin so the loop tries another slot or drops
+                // it, instead of losing it.
+                stack.count += part.count;
+                continue;
+            }
         }
     }
 

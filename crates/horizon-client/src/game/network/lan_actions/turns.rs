@@ -76,8 +76,7 @@ impl Game<'_> {
                     .as_ref()
                     .is_some_and(|host| host.hub.guest(conn).is_some_and(|g| g.placed))
             });
-            let dimension = (game.serving.is_some() || game.options.dedicated.is_some())
-                .then_some(game.dim.id());
+            let dimension = game.is_logical_server().then_some(game.dim.id());
             let result = horizon_client::block_contact::in_level(dimension, || match player {
                 Some(uuid) => horizon_world::level::change_cause::scope(
                     || horizon_world::level::change_cause::ChangeCause::Player(uuid),
@@ -511,6 +510,8 @@ impl Game<'_> {
         self.entity_reach = self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0);
         self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
         let building_boxes = std::mem::replace(&mut self.lan_building_boxes, other_boxes);
+        #[cfg(test)]
+        LOCAL_SWAPS.with(|n| n.set(n.get() + 1));
         Ok(GuestSwap {
             attachments,
             conn,
@@ -1168,6 +1169,7 @@ impl Game<'_> {
                     source,
                 }) => self.guest_damage_broadcast(conn, source),
                 MotionEvent::HurtSound(sound) => self.guest_hurt_sound(conn, sound),
+                MotionEvent::LavaBurn { pitch } => self.guest_lava_burn(conn, pitch),
                 _ => {}
             }
         }
@@ -1253,6 +1255,34 @@ impl Game<'_> {
         self.send_level_sound(LevelSound::new(sound, at, 1.0, 1.0), Some(conn));
     }
 
+    /// `Entity.lavaHurt`'s GENERIC_BURN for a guest whose lava hit landed:
+    /// `playSound(null, ...)` in the player's source reaches every player
+    /// around, the burning one included.
+    pub(super) fn guest_lava_burn(&mut self, conn: u32, pitch: f32) {
+        let Some(at) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .map(|g| g.position)
+        else {
+            return;
+        };
+        let sound = "minecraft:entity.generic.burn";
+        // The host's local copy takes the packet's Players source, so muting
+        // the player category silences it on this side too.
+        self.audio.play_unshared_on(
+            mod_api::SoundSource::Players as usize,
+            sound,
+            Some(at),
+            0.4,
+            pitch,
+        );
+        self.send_level_sound(
+            LevelSound::new(sound, at, 0.4, pitch).in_source(mod_api::SoundSource::Players),
+            None,
+        );
+    }
+
     /// `ServerLevel.players()` in turn: the host's own player, then each
     /// guest in the level in place with their state swapped in (`as_guest`).
     /// What reaches the players around a point (a beacon's powers, a splash
@@ -1277,6 +1307,45 @@ impl Game<'_> {
         }
     }
 
+    /// [`for_each_player`](Self::for_each_player) for an effect that reaches only the players whose box meets `area`:
+    /// the same calls in the same order for every player `f` can change, with the guests whose box cannot meet `area`
+    /// (`Guest::bounds`, read from the hub's box index, `GuestList::each_meeting`) left out before their turn is
+    /// entered. `f` must do nothing to a player whose box does not meet `area`. The guest whose turn is running keeps
+    /// its place whatever its row says (its body is the one in play). A splash potion landing in a crowd
+    /// entered every player of it.
+    pub(in crate::game) fn for_each_player_meeting(
+        &mut self,
+        area: horizon_core::geometry::Aabb,
+        mut f: impl FnMut(&mut Self),
+    ) {
+        if self.player.is_some() && !self.lan_acting_fake {
+            f(self);
+        }
+        let acting = self.lan_acting;
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let guests = &host.hub.guests;
+        let mut rows: Vec<usize> = Vec::new();
+        guests.each_meeting(area, |i, _| rows.push(i));
+        if let Some(conn) = acting
+            && let Some(i) = guests.iter().position(|g| g.conn == conn)
+        {
+            rows.push(i);
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let conns: Vec<u32> = rows
+            .into_iter()
+            .map(|i| &guests[i])
+            .filter(|g| host.hub.here(g) && g.loaded && !g.dead)
+            .map(|g| g.conn)
+            .collect();
+        for conn in conns {
+            self.as_guest(conn, &mut f);
+        }
+    }
+
     /// The game mode fields without `set_mode`'s side effects on the host.
     pub(super) fn set_mode_raw(&mut self, id: i32) {
         self.mode = crate::game::game_mode::mode_from_id(id);
@@ -1287,6 +1356,10 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "tests/crash_teardown_tests.rs"]
 mod crash_teardown_tests;
+
+#[cfg(test)]
+#[path = "tests/players_meeting_tests.rs"]
+mod players_meeting_tests;
 
 #[cfg(test)]
 mod name_buffer_tests {

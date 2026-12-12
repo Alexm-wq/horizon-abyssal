@@ -152,8 +152,8 @@ pub fn liked_uuid<L: MobLevel + ?Sized>(l: &L, i: usize) -> [i32; 4] {
 }
 
 /// `AllayAi.getLikedPlayer`: the player the allay was given an item by,
-/// found by UUID among the players of the level, when they are not a
-/// spectator and within 64 blocks.
+/// found by UUID among the players of the level, in survival or creative
+/// and within 64 blocks.
 pub fn liked_player<L: AllayLevel + ?Sized>(l: &L, i: usize) -> Option<Vec3> {
     let m = &l.mobs()[i];
     if !m.extra.tame {
@@ -224,15 +224,10 @@ pub fn deliver<L: AllayLevel + ?Sized>(l: &mut L, i: usize) {
     let m = &mut l.parts().mobs[i];
     m.extra.allay.as_mut().unwrap().take(1);
     allay::set_pickup_cooldown(m, Some(60));
-    // ItemEntity.setDefaultPickUpDelay.
-    if let Some(thrown_id) = l.spawn_item(stack, from, v, 10) {
-        // BehaviorUtils.throwItem: ItemEntity.setThrower(the allay).
-        let id = l.mobs()[i].id;
-        let allay = l.mob_uuid(id);
-        if let Some(thrown) = l.item_entity_mut(thrown_id) {
-            thrown.thrower = Some(allay);
-        }
-    }
+    // ItemEntity.setDefaultPickUpDelay; BehaviorUtils.throwItem sets the allay
+    // as the thrower.
+    let allay = l.mob_uuid(l.mobs()[i].id);
+    l.spawn_item(stack, from, v, 10, Some(allay));
     let world = l.parts().world;
     if world.game_time % 7 == 0 && world.random.next_double() < 0.9 {
         const PITCHES: [f32; 16] = [

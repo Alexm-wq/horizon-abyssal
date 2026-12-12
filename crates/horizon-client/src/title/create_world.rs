@@ -189,7 +189,8 @@ impl WorldOptions {
             None => (None, None, None),
         };
         let vanilla_preset = preset.as_deref().and_then(crate::save::WorldPreset::of_id);
-        let (pack_dir, data_packs) = crate::datapack::for_recreate(dir);
+        let saved = crate::datapack::legacy_selection(dir).or_else(|| level.data_packs.clone());
+        let (pack_dir, data_packs) = crate::datapack::for_recreate(dir, saved.as_ref());
         Self {
             hardcore: level.hardcore,
             difficulty: DIFFICULTIES

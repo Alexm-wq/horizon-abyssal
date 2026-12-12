@@ -228,7 +228,10 @@ pub fn piglin_throw<L: PiglinLevel + ?Sized>(
         d[1] / len * VELOCITY,
         d[2] / len * VELOCITY,
     ];
-    l.spawn_item(stack, from, v, 10);
+    let id = m.id;
+    // BehaviorUtils.throwItem: ItemEntity.setThrower(the piglin), saved as Thrower.
+    let thrower = Some(l.mob_uuid(id));
+    l.spawn_item(stack, from, v, 10, thrower);
 }
 /// Piglins notice wanted items on the ground within 9 blocks (`PiglinAi.wantsToPickup`:
 /// gold and other loved items, nuggets, food, gear), walk to them and

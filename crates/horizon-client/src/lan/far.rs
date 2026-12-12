@@ -5,6 +5,7 @@
 //! brake pulls the ring in while ticks run long and lets it out slowly once they are short again.
 
 use super::{
+    brake::{Brake, Pace},
     chunks::ChunkEncoder,
     terrain_view::{self, Faces, Neighbours, Rules},
 };
@@ -31,12 +32,6 @@ const KEPT_FOR: Duration = Duration::from_secs(300);
 const MISSING_FOR: Duration = Duration::from_secs(30);
 /// Chunks waiting for the save's writer past which nothing is read: gameplay's saves go first.
 const WRITE_BACKLOG: usize = 512;
-/// The brake: the average tick above which the ring pulls in, the one below which it may grow, the
-/// seconds of short ticks before it does, and then the seconds between its steps out.
-const HOT_MS: f64 = 50.0;
-const CALM_MS: f64 = 45.0;
-const CALM_SECONDS: u32 = 30;
-const GROW_EVERY: u32 = 5;
 const READERS: usize = 2;
 
 /// A level's place in `Far::levels`, and a chunk of it.
@@ -100,7 +95,7 @@ pub enum Saved {
 pub struct Far {
     /// `max_view_distance`.
     pub max: i32,
-    brake: Brake,
+    brake: Reach,
     levels: Vec<Level>,
     /// The level in place (`set_level`).
     here: Option<usize>,
@@ -157,27 +152,27 @@ impl Far {
         let asked = Arc::new(Mutex::new(asked));
         for n in 0..READERS {
             let (asked, read, read_one) = (asked.clone(), read.clone(), read_one.clone());
-            let _ = std::thread::Builder::new()
-                .name(format!("Far chunk reader #{n}"))
-                .spawn(move || {
-                    loop {
-                        // The far ring is gone once its sender is.
-                        let Ok((key @ (_, x, z, _), source, view)) = asked.lock().unwrap().recv()
-                        else {
-                            return;
-                        };
-                        let body = read_one(&source, x, z, view.as_ref());
-                        if read.send((key, body)).is_err() {
-                            return;
-                        }
+            // Encoding a chunk asks the mods for their block entities' update tags
+            // (`block_entity_update_tag`), which can enter a wasm mod: it needs the guest stack.
+            let _ = horizon_guest_stack::spawn(format!("Far chunk reader #{n}"), move || {
+                loop {
+                    // The far ring is gone once its sender is.
+                    let Ok((key @ (_, x, z, _), source, view)) = asked.lock().unwrap().recv()
+                    else {
+                        return;
+                    };
+                    let body = read_one(&source, x, z, view.as_ref());
+                    if read.send((key, body)).is_err() {
+                        return;
                     }
-                });
+                }
+            });
         }
         Self {
             max,
-            brake: Brake {
+            brake: Reach {
                 limit: max,
-                calm: 0,
+                brake: Brake::default(),
             },
             levels: Vec::new(),
             here: None,
@@ -313,6 +308,16 @@ impl Far {
             self.protected_asked += usize::from(generation != 0);
         }
         Saved::Waiting
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_reads(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.asked.is_empty() {
+            self.poll();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
     }
 
     /// Takes in what the readers have read.
@@ -463,26 +468,20 @@ impl Far {
     }
 }
 
-/// How far the ring reaches, and the seconds of short ticks in a row.
-struct Brake {
+/// How far the ring reaches, and the server's brake that moves it.
+struct Reach {
     limit: i32,
-    calm: u32,
+    brake: Brake,
 }
 
-impl Brake {
-    /// While ticks take over `HOT_MS` the ring pulls in by two chunks, never inside `view`; after
-    /// `CALM_SECONDS` of ticks under `CALM_MS` it grows back by one every `GROW_EVERY` seconds.
+impl Reach {
+    /// While the brake says in the ring pulls in by two chunks, never inside `view`; and out, it
+    /// grows back by one chunk up to `max`.
     fn step(&mut self, mspt: f64, view: i32, max: i32) {
-        if mspt > HOT_MS {
-            self.calm = 0;
-            self.limit -= 2;
-        } else if mspt < CALM_MS {
-            self.calm = self.calm.saturating_add(1);
-            if self.calm >= CALM_SECONDS && (self.calm - CALM_SECONDS).is_multiple_of(GROW_EVERY) {
-                self.limit += 1;
-            }
-        } else {
-            self.calm = 0;
+        match self.brake.step(mspt) {
+            Pace::In => self.limit -= 2,
+            Pace::Out => self.limit += 1,
+            Pace::Hold => {}
         }
         self.limit = self.limit.min(max).max(view);
     }
@@ -491,13 +490,17 @@ impl Brake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lan::brake::{CALM_SECONDS, GROW_EVERY};
     use crate::save::LevelShape;
     use horizon_protocol::registry::Builtin;
 
     #[test]
     fn the_brake_pulls_in_fast_and_lets_out_slowly() {
-        let mut b = Brake { limit: 24, calm: 0 };
-        let step = |b: &mut Brake, mspt| {
+        let mut b = Reach {
+            limit: 24,
+            brake: Brake::default(),
+        };
+        let step = |b: &mut Reach, mspt| {
             b.step(mspt, 10, 24);
             b.limit
         };
@@ -529,13 +532,17 @@ mod tests {
 
     /// Reads (x, z) as a body of x when x is even, none otherwise; counts them.
     fn far(reads: Arc<std::sync::atomic::AtomicUsize>) -> Far {
-        let mut far = Far::reading(
-            16,
-            Arc::new(move |_: &Source, x, _| {
-                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                (x % 2 == 0).then(|| vec![x as u8])
-            }),
-        );
+        far_reading(Arc::new(move |_: &Source, x, _| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (x % 2 == 0).then(|| vec![x as u8])
+        }))
+    }
+
+    /// A far ring out to 16 over an empty overworld save, reading with `read_one`.
+    fn far_reading(
+        read_one: Arc<dyn Fn(&Source, i32, i32) -> Option<Vec<u8>> + Send + Sync>,
+    ) -> Far {
+        let mut far = Far::reading(16, read_one);
         let save = Arc::new(SaveDir::new(
             std::env::temp_dir().join("horizon-far-ring-test"),
             LevelShape::OVERWORLD,
@@ -595,6 +602,17 @@ mod tests {
         // Advance only this entry's clock, without making the test wait 30 seconds.
         far.missing.insert(key, now - MISSING_FOR);
         assert!(matches!(read(&mut far, 4, 1), Saved::Body(b) if *b == [4]));
+    }
+
+    /// The readers can enter a wasm mod (a block entity's update tag): they run on the guest stack.
+    #[test]
+    fn readers_run_on_the_guest_stack() {
+        let mut far = far_reading(Arc::new(|_: &Source, x, _| {
+            horizon_guest_stack::check_current()
+                .is_ok()
+                .then(|| vec![x as u8])
+        }));
+        assert!(matches!(read(&mut far, 2, 0), Saved::Body(b) if *b == [2]));
     }
 
     /// A read that a change overtook is not kept.

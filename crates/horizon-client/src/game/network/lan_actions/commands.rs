@@ -41,14 +41,50 @@ impl Game<'_> {
         }
         // ListPlayersCommand needs no permission and lists every player. A mod that took `list`
         // over (`replace_vanilla_commands`) answers it instead, as every other path asks.
-        let words: Vec<&str> = command.split(' ').collect();
+        // Vanilla registers `list` with no `requires`, so it runs at permission 0; Horizon's
+        // guest-commands flag promises more on a published world: with guest command access
+        // off, a non-operator guest gets the unknown-command answer instead of every name
+        // and UUID. Operators (the integrated owner included) keep it, as they keep the
+        // native commands below.
+        // `split_whitespace`, not `split(' ')`: the gate must also recognise
+        // `list  uuids` and `list<TAB>uuids`, so those spellings cannot slip
+        // past it to the queued dispatcher when guest access is off. (With
+        // access on, this shortcut answers them, where the queued dispatcher
+        // would syntax-error on the extra separator.)
+        let words: Vec<&str> = command.split_whitespace().collect();
         let Some(host) = self.lan.as_ref() else {
             return;
         };
-        if words[0] == "list"
+        if words.first() == Some(&"list")
             && (words.len() == 1 || words[1..] == ["uuids"])
             && self.native_commands.taken("list").is_none()
         {
+            let allowed = self.options.dedicated.is_some() || self.allow_commands();
+            // Operators keep `list` even at permission level zero (an ops.json
+            // entry, `admin_feedback::is_op`), and so do local splitscreen
+            // seats: neither is the remote LAN guest this gate targets.
+            let guest_commands = host.hub.guest(conn).is_some_and(|g| {
+                g.permission > 0
+                    || host.hub.split_players.contains(&g.uuid)
+                    || admin_feedback::is_op(&host.hub, g.uuid)
+            }) || if host.hub.config.integrated {
+                    host.hub.config.guest_commands
+                } else {
+                    host.settings.guest_commands && allowed
+                };
+            if !guest_commands {
+                host.hub.send_to(
+                    conn,
+                    &C::SystemChat(play::SystemChat {
+                        content: horizon_protocol::text::translatable(
+                            "command.unknown.command",
+                            &[],
+                        ),
+                        overlay: false,
+                    }),
+                );
+                return;
+            }
             let content = host.hub.list_reply(words.len() == 2);
             host.hub.send_to(
                 conn,
@@ -61,7 +97,7 @@ impl Game<'_> {
         }
         // A native mod's command, for every player its level allows,
         // whether the world allows commands or not (game/modding/native_server.rs).
-        let allowed = self.options.dedicated.is_some() || self.allow_commands();
+        let allowed = self.is_logical_server() || self.allow_commands();
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -270,10 +306,10 @@ impl Game<'_> {
         } else {
             std::sync::Arc::new(self.ui.dispatcher.0.without_paths(&hidden_paths))
         };
-        // Server players and lists, not the host's registries: a dedicated server has no local player.
+        // Server players and lists, not the host's registries: a logical server has no local player.
         let triggers =
             super::super::scoreboard::trigger_objectives_for(&self.score.board, &player_name);
-        let mut players = if self.options.dedicated.is_some() {
+        let mut players = if self.is_logical_server() {
             Vec::new()
         } else {
             self.ui.registries.players.clone()

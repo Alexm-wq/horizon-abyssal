@@ -1378,8 +1378,12 @@ impl Game<'_> {
                 .is_some_and(horizon_client::structure_blocks::has_pending_map)
                 && let Some(mut item) = self.inventory[i].take()
             {
-                let keep = self.resolve_pending_map(&mut item, [p.x, p.y, p.z]);
-                self.inventory[i] = keep.then_some(item);
+                // `ExplorationMapFunction.run`: no structure found returns
+                // the stack unchanged, so a failed search keeps the map
+                // (its pending marker is spent either way, and it will not
+                // be searched again from here).
+                let _ = self.resolve_pending_map(&mut item, [p.x, p.y, p.z]);
+                self.inventory[i] = Some(item);
             }
         }
         let held: Vec<i32> = [Some(self.selected), Some(super::shield::OFFHAND_SLOT)]

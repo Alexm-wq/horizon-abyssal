@@ -134,6 +134,10 @@ fn studio_freecam_movement_key(key: KeyCode) -> bool {
     )
 }
 
+/// A gameplay tick's stick: the move vector, the one-tick square-movement opt-out, and the keys a
+/// stock stick holds (`Keys::stick`).
+pub(super) type TickMove = (Option<[f32; 2]>, bool, Option<[bool; 4]>);
+
 impl Game<'_> {
     /// Keep the held-key state of toggled sneak and sprint in step with their mapping.
     /// `KeyMapping.resetToggleKeys`: every toggle mapping up, and the latched sneak and sprint
@@ -273,7 +277,11 @@ impl Game<'_> {
         for mapped in self.settings.keys.translate_all(key) {
             match mapped {
                 Ok(k) => {
-                    self.mapped_key(k, pressed, repeat, key, Source::Keyboard)?;
+                    // One physical press can feed several mappings. An open
+                    // container handles it once, like Screen.keyPressed.
+                    if self.dispatch_mapped_key(k, pressed, repeat, key, Source::Keyboard)? {
+                        break;
+                    }
                 }
                 Err(button) => {
                     let action = match (pressed, repeat) {
@@ -316,25 +324,36 @@ impl Game<'_> {
         raw: KeyCode,
         source: Source,
     ) -> Result<()> {
+        self.dispatch_mapped_key(key, pressed, repeat, raw, source)
+            .map(|_| ())
+    }
+
+    fn dispatch_mapped_key(
+        &mut self,
+        key: KeyCode,
+        pressed: bool,
+        repeat: bool,
+        raw: KeyCode,
+        source: Source,
+    ) -> Result<bool> {
         if self.screen == Screen::Playing && self.replay.playing() {
             if !pressed {
                 self.keys.release(&key, source);
-                return Ok(());
+                return Ok(false);
             }
             if studio_replay_shortcut(key) {
                 if !repeat {
                     self.key_pressed(key, raw)?;
                 }
-                return Ok(());
+                return Ok(false);
             }
             if !studio_freecam_movement_key(key) || !self.studio.flying() {
-                return Ok(());
+                return Ok(false);
             }
         }
         let toggle_options = [self.settings.toggle_crouch, self.settings.toggle_sprint];
         let held_elsewhere = !pressed
-            && toggle_slot(key)
-                .is_some_and(|slot| self.toggle_held_elsewhere(slot, key, source));
+            && toggle_slot(key).is_some_and(|slot| self.toggle_held_elsewhere(slot, key, source));
         let screen_open = !gameplay_has_keyboard(
             self.screen,
             self.title.is_some(),
@@ -351,12 +370,12 @@ impl Game<'_> {
             &mut self.keys,
             &mut self.toggles,
         ) {
-            return Ok(());
+            return Ok(false);
         }
         if repeat && !repeat_clicks(key) {
-            return Ok(());
+            return Ok(false);
         }
-        self.key_pressed(key, raw)
+        self.dispatch_key_press(key, raw)
     }
     /// `KeyMapping.releaseAll` when a screen opens and
     /// `restoreToggleStatesOnScreenClosed` when it closes.
@@ -657,9 +676,15 @@ impl Game<'_> {
         }
     }
 
-    /// The gameplay tick's stick and its one-tick square-movement opt-out.
-    pub(super) fn input_move_for_tick(&self, external_server: bool) -> (Option<[f32; 2]>, bool) {
+    /// The gameplay tick's stick, its one-tick square-movement opt-out and the keys a stock stick
+    /// holds (`Keys::stick`).
+    pub(super) fn input_move_for_tick(&self, external_server: bool) -> TickMove {
         self.pad_move_for_tick(external_server)
+    }
+
+    /// The gameplay tick doesn't take the stick (`pad_stick_rest`).
+    pub(super) fn input_move_rest(&self) {
+        self.pad_stick_rest();
     }
 
     /// Read the actual session, not the last server's reconnect address.
@@ -758,10 +783,13 @@ impl Game<'_> {
         if self.keys.raw(&key) {
             return true;
         }
-        let Some(stick) = self.input_move() else {
-            return false;
+        // The pad's as the last tick moved and sent them; another source's by its own heading.
+        let [forward, backward, left, right] = match &self.input_source {
+            None => self.pad_movement_keys(),
+            Some(_) => self
+                .input_move()
+                .map_or([false; 4], horizon_client::gamepad::eight_direction_keys),
         };
-        let [forward, backward, left, right] = horizon_client::gamepad::eight_direction_keys(stick);
         match key {
             KeyCode::KeyW => forward,
             KeyCode::KeyS => backward,

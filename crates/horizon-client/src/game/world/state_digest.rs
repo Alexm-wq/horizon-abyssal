@@ -1,5 +1,7 @@
 #![cfg(feature = "state-digest")]
-//! Per-level-tick state digest to `HORIZON_STATE_DIGEST` (`_DETAIL=1` adds per-entity lines).
+//! Per-level-tick state digest to `HORIZON_STATE_DIGEST` (`_DETAIL=1` adds per-entity lines), and the
+//! shared state dump to `HORIZON_STATE_DUMP`: JSONL in the format vanilla's StateDumpAgent writes
+//! (docs/shared-state-dump.md), so the two engines' ticks can be diffed field by field.
 use super::{
     Dim, FallingBlock, Game, boats,
     entity::{Entity as _, EntityHandle, entity_lists_of, with_entity},
@@ -38,6 +40,27 @@ fn sink() -> Option<&'static Mutex<Sink>> {
     })
     .as_ref()
 }
+
+fn dump_sink() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
+    static SINK: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+    SINK.get_or_init(|| {
+        let path = std::env::var_os("HORIZON_STATE_DUMP")?;
+        match std::fs::File::create(&path) {
+            Ok(file) => Some(Mutex::new(std::io::BufWriter::new(file))),
+            Err(err) => {
+                eprintln!(
+                    "HORIZON_STATE_DUMP: cannot open {}: {err}",
+                    std::path::Path::new(&path).display()
+                );
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Set once a dump write or flush has failed, so the loss is reported once, not per tick.
+static DUMP_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// `JoinSeq::upcoming()` at `digest-sync`: join numbers are hashed relative to it, as the counter is process-wide.
 static JOIN_BASE: AtomicU64 = AtomicU64::new(0);
@@ -154,14 +177,16 @@ impl DigestParts for trident::ThrownTrident {
 impl Game<'_> {
     /// The end of one level's tick: append its digest line.
     pub(super) fn state_digest_tick(&mut self, dim: Dim, running: Option<bool>) {
-        let Some(sink) = sink() else {
+        // The digest and the dump are independent sinks: either env var alone turns its half on.
+        let dumping = dump_sink().is_some();
+        let mut sink = sink().map(|sink| sink.lock().unwrap());
+        if sink.is_none() && !dumping {
             return;
-        };
+        }
         let start = Instant::now();
-        let mut sink = sink.lock().unwrap();
-        let detail = sink.detail;
+        let detail = sink.as_ref().is_some_and(|sink| sink.detail);
         let mut details = String::new();
-
+        let mut dump_entities: Vec<serde_json::Value> = Vec::new();
         let (mut entities, mut randoms) = (hasher(), hasher());
         let (mut count, mut with_random) = (0u64, 0u64);
         let mut visit = |handle: EntityHandle, seq: JoinSeq| {
@@ -183,6 +208,24 @@ impl Game<'_> {
                 one.hash(&mut entities);
                 count += 1;
                 let random = e.own_random().map(random_words);
+                if dumping {
+                    let (p, v) = (e.position(), e.velocity());
+                    let health = if e.is_living() {
+                        e.health_bits().map(|bits| num(f64::from(f32::from_bits(bits as u32))))
+                    } else {
+                        None
+                    };
+                    dump_entities.push(serde_json::json!({
+                        "health": health.unwrap_or(serde_json::Value::Null),
+                        "id": e.id(),
+                        "motion": [num(v.x), num(v.y), num(v.z)],
+                        "pos": [num(p.x), num(p.y), num(p.z)],
+                        "random": e.own_random().map_or(serde_json::Value::Null, random_json),
+                        "rotation": [num(f64::from(e.rotation()[0])), num(f64::from(e.rotation()[1]))],
+                        "type": e.native_type().into_owned(),
+                        "uuid": self.persist.uuid_of(e.id()).map(uuid_string),
+                    }));
+                }
                 if let Some(words) = random {
                     e.id().hash(&mut randoms);
                     words.hash(&mut randoms);
@@ -270,13 +313,143 @@ impl Game<'_> {
             ticks.finish(),
             walk_error.map_or(String::new(), |e| format!(" walk_error={e}")),
         );
-        sink.nanos += start.elapsed().as_nanos();
-        sink.lines += 1;
-        let (nanos, lines) = (sink.nanos, sink.lines);
-        let _ = sink.out.write_all(line.as_bytes());
-        let _ = sink.out.write_all(details.as_bytes());
-        let _ = writeln!(sink.out, "  cost_total_ns={nanos} lines={lines}");
-        let _ = sink.out.flush();
+        if let Some(sink) = &mut sink {
+            sink.nanos += start.elapsed().as_nanos();
+            sink.lines += 1;
+            let (nanos, lines) = (sink.nanos, sink.lines);
+            let _ = sink.out.write_all(line.as_bytes());
+            let _ = sink.out.write_all(details.as_bytes());
+            let _ = writeln!(sink.out, "  cost_total_ns={nanos} lines={lines}");
+            let _ = sink.out.flush();
+        }
+        drop(sink);
+
+        if dumping {
+            let bes: Vec<_> = self.world.block_entities.entries().collect();
+            let modelled: std::collections::HashSet<(i32, i32, i32)> =
+                bes.iter().map(|(pos, _)| **pos).collect();
+            let table = &self.res.behaviours().table;
+            let block_ticks = dump_ticks(&block_ticks, |kind| {
+                if (kind as usize) < table.block_count() && kind <= u32::from(u16::MAX) {
+                    table
+                        .info(horizon_world::level::states::BlockId(kind as u16))
+                        .name
+                        .to_string()
+                } else {
+                    format!("block#{kind}")
+                }
+            });
+            let fluid_ticks = dump_ticks(&fluid_ticks, |kind| {
+                horizon_world::fluid::FluidKind::from_tick_id(kind)
+                    .map(|fluid| fluid.name().to_string())
+                    .unwrap_or_else(|| format!("fluid#{kind}"))
+            });
+            let mut be_rows: Vec<((i32, i32, i32), serde_json::Value)> = bes
+                .iter()
+                .map(|(pos, e)| {
+                    let name = self.data_block_name([pos.0, pos.1, pos.2]);
+                    let mut tag =
+                        horizon_client::save::block_entity_encode::encode(**pos, e, &name);
+                    // Transient machine state a save overlays on the encode (world/persist.rs):
+                    // the hopper's transfer cooldown and the comparator's output signal.
+                    if let horizon_core::nbt::Tag::Compound(c) = &mut tag {
+                        if name == "minecraft:hopper"
+                            && let Some(state) = self.hoppers.get(pos)
+                        {
+                            c.insert(
+                                "TransferCooldown".into(),
+                                horizon_core::nbt::Tag::Int(state.cooldown),
+                            );
+                        }
+                        if name == "minecraft:comparator"
+                            && let Some(output) = self.block_ticks.comparator_outputs.get(
+                                &horizon_core::position::BlockPos {
+                                    x: pos.0,
+                                    y: pos.1,
+                                    z: pos.2,
+                                },
+                            )
+                        {
+                            c.insert("OutputSignal".into(), horizon_core::nbt::Tag::Int(*output));
+                        }
+                    }
+                    let (id, data) = be_bookkeeping(&tag);
+                    (
+                        **pos,
+                        serde_json::json!({"data": data, "pos": [pos.0, pos.1, pos.2], "type": id}),
+                    )
+                })
+                .collect();
+            // A loaded comparator may have no modelled block entity: its saved compound stays in
+            // the chunk's extras and only its signal is loaded (into `comparator_outputs`), which
+            // save prep (`attach_save_data`) merges back. Mirror that here or the dump omits it.
+            for (pos, output) in &self.block_ticks.comparator_outputs {
+                let at = (pos.x, pos.y, pos.z);
+                if modelled.contains(&at)
+                    || self.data_block_name([pos.x, pos.y, pos.z]) != "minecraft:comparator"
+                {
+                    continue;
+                }
+                let mut tag = self
+                    .world
+                    .chunks
+                    .get_chunk(pos.x >> 4, pos.z >> 4)
+                    .and_then(|chunk| chunk.saved.as_deref())
+                    .and_then(|saved| {
+                        saved.block_entities.iter().find(|tag| {
+                            let tagged = [tag.get("x"), tag.get("y"), tag.get("z")]
+                                .map(|v| horizon_client::save::number(v).unwrap_or(0) as i32);
+                            tagged == [pos.x, pos.y, pos.z]
+                                && be_bookkeeping(tag).0 == "minecraft:comparator"
+                        })
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        horizon_core::nbt::Tag::compound([
+                            (
+                                "id",
+                                horizon_core::nbt::Tag::String("minecraft:comparator".into()),
+                            ),
+                            ("x", horizon_core::nbt::Tag::Int(pos.x)),
+                            ("y", horizon_core::nbt::Tag::Int(pos.y)),
+                            ("z", horizon_core::nbt::Tag::Int(pos.z)),
+                        ])
+                    });
+                if let horizon_core::nbt::Tag::Compound(c) = &mut tag {
+                    c.insert("OutputSignal".into(), horizon_core::nbt::Tag::Int(*output));
+                }
+                let (id, data) = be_bookkeeping(&tag);
+                be_rows.push((
+                    at,
+                    serde_json::json!({"data": data, "pos": [pos.x, pos.y, pos.z], "type": id}),
+                ));
+            }
+            be_rows.sort_by_key(|(pos, _)| *pos);
+            let line = serde_json::json!({
+                "block_entities": be_rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+                // `next_entity` holds the last assigned id (allocation increments then assigns);
+                // the dump's counter is the next value, as vanilla's `ENTITY_COUNTER + 1` is.
+                "counters": {"next_entity": self.next_entity.wrapping_add(1)},
+                "dimension": dim.id(),
+                "entities": dump_entities,
+                "level_random": random_json(&self.world.random),
+                "rand_value": self.block_ticks.random_tick_value,
+                "scheduled_ticks": {"block": block_ticks, "fluid": fluid_ticks},
+                "tick": self.world.game_time,
+                "version": 1,
+            });
+            if let Some(sink) = dump_sink() {
+                let mut sink = sink.lock().unwrap();
+                let result = sink
+                    .write_all(format!("{line}\n").as_bytes())
+                    .and_then(|()| sink.flush());
+                if let Err(err) = result
+                    && !DUMP_FAILED.swap(true, Ordering::Relaxed)
+                {
+                    eprintln!("HORIZON_STATE_DUMP: writing the dump failed: {err}");
+                }
+            }
+        }
     }
 
     /// The integrated server's `digest-sync` calls this: see `RANKED_JOINS`.
@@ -299,6 +472,112 @@ impl Game<'_> {
     }
 }
 
+fn num(value: f64) -> serde_json::Value {
+    serde_json::Number::from_f64(value).map_or(serde_json::Value::Null, serde_json::Value::Number)
+}
+
+/// A legacy random's state, as vanilla's LegacyRandomSource exposes it: the scrambled seed and the pending gaussian's bits.
+fn random_json(random: &LegacyRandom) -> serde_json::Value {
+    serde_json::json!({
+        "cached_gaussian_bits": random.cached_gaussian().map(f64::to_bits),
+        "state": random.state(),
+    })
+}
+
+/// A saved UUID's four ints (`UUIDUtil.uuidFromIntArray`) as a UUID string.
+fn uuid_string(words: [i32; 4]) -> String {
+    let uuid = words
+        .iter()
+        .fold(0u128, |uuid, w| (uuid << 32) | u128::from(*w as u32));
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        (uuid >> 96) as u32,
+        (uuid >> 80) as u16,
+        (uuid >> 64) as u16,
+        (uuid >> 48) as u16,
+        uuid & 0xffff_ffff_ffff
+    )
+}
+
+/// A block entity's saved payload without the `id`/`x`/`y`/`z` bookkeeping (vanilla's `saveWithoutMetadata`):
+/// the type, and the payload as shared-dump JSON. `keepPacked` is Horizon's chunk-save bookkeeping, not state.
+fn be_bookkeeping(tag: &horizon_core::nbt::Tag) -> (String, serde_json::Value) {
+    use horizon_core::nbt::Tag;
+    let id = match tag.get("id") {
+        Some(Tag::String(id)) => id.to_string_lossy(),
+        _ => String::new(),
+    };
+    let data = match tag {
+        Tag::Compound(map) => {
+            let kept: horizon_core::nbt::Compound = map
+                .iter()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.to_string_lossy().as_str(),
+                        "id" | "x" | "y" | "z" | "keepPacked"
+                    )
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            tag_json(&Tag::Compound(kept))
+        }
+        other => tag_json(other),
+    };
+    (id, data)
+}
+
+/// A saved tag as shared-dump JSON (docs/shared-state-dump.md): the numeric type survives as a `$`-key.
+fn tag_json(tag: &horizon_core::nbt::Tag) -> serde_json::Value {
+    use horizon_core::nbt::Tag;
+    match tag {
+        Tag::End => serde_json::json!({"$end": null}),
+        Tag::Byte(value) => serde_json::json!({"$b": value}),
+        Tag::Short(value) => serde_json::json!({"$s": value}),
+        Tag::Int(value) => serde_json::json!({"$i": value}),
+        Tag::Long(value) => serde_json::json!({"$l": value}),
+        Tag::Float(bits) => serde_json::json!({"$f": num(f64::from(f32::from_bits(*bits)))}),
+        Tag::Double(bits) => serde_json::json!({"$d": num(f64::from_bits(*bits))}),
+        Tag::String(value) => serde_json::json!({"$str": value.to_string_lossy()}),
+        Tag::List(values) => {
+            serde_json::json!({"$list": values.iter().map(tag_json).collect::<Vec<_>>()})
+        }
+        Tag::Compound(map) => serde_json::json!({
+            "$c": map.iter().map(|(key, value)| (key.to_string_lossy(), tag_json(value))).collect::<serde_json::Map<String, serde_json::Value>>()
+        }),
+        // The bytes are signed on the wire (vanilla's byte[]); the tag holds their bits.
+        Tag::ByteArray(values) => {
+            serde_json::json!({"$ba": values.iter().map(|v| *v as i8).collect::<Vec<_>>()})
+        }
+        Tag::IntArray(values) => serde_json::json!({"$ia": values}),
+        Tag::LongArray(values) => serde_json::json!({"$la": values}),
+    }
+}
+
+/// Queued ticks as dump JSON, sorted by `(trigger_tick, type, pos, priority, sub_tick_order)`: the order the
+/// vanilla agent writes, so the lists compare element by element.
+fn dump_ticks(
+    rows: &[(i64, u32, [i32; 3], i8, i64)],
+    name: impl Fn(u32) -> String,
+) -> Vec<serde_json::Value> {
+    let mut named: Vec<(i64, String, [i32; 3], i8, i64)> = rows
+        .iter()
+        .map(|&(trigger, kind, pos, priority, sub)| (trigger, name(kind), pos, priority, sub))
+        .collect();
+    named.sort();
+    named
+        .iter()
+        .map(|(trigger, kind, pos, priority, sub)| {
+            serde_json::json!({
+                "pos": pos,
+                "priority": priority,
+                "sub_tick_order": sub,
+                "trigger_tick": trigger,
+                "type": kind,
+            })
+        })
+        .collect()
+}
+
 /// Every queued tick of `ticks`, in a fixed order.
 fn sorted_ticks(ticks: &horizon_core::ticks::LevelTicks) -> Vec<(i64, u32, [i32; 3], i8, i64)> {
     let mut all: Vec<_> = ticks
@@ -315,4 +594,52 @@ fn sorted_ticks(ticks: &horizon_core::ticks::LevelTicks) -> Vec<(i64, u32, [i32;
         .collect();
     all.sort_unstable();
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{be_bookkeeping, tag_json};
+    use horizon_core::nbt::{Compound, Tag};
+
+    #[test]
+    fn tag_json_keeps_each_numeric_type() {
+        let tag = Tag::Compound(Compound::from_iter([
+            ("b".into(), Tag::Byte(-2)),
+            ("s".into(), Tag::Short(300)),
+            ("i".into(), Tag::Int(-70000)),
+            ("l".into(), Tag::Long(5_000_000_000)),
+            ("f".into(), Tag::Float(1.5f32.to_bits())),
+            ("d".into(), Tag::Double(2.5f64.to_bits())),
+            ("nan".into(), Tag::Double(f64::NAN.to_bits())),
+            ("text".into(), Tag::String("stone".into())),
+            ("list".into(), Tag::List(vec![Tag::Int(1), Tag::Int(2)])),
+            ("bytes".into(), Tag::ByteArray(vec![1, 0xff])),
+            ("ints".into(), Tag::IntArray(vec![3])),
+            ("longs".into(), Tag::LongArray(vec![4])),
+        ]));
+        assert_eq!(
+            serde_json::to_string(&tag_json(&tag)).unwrap(),
+            "{\"$c\":{\"b\":{\"$b\":-2},\"bytes\":{\"$ba\":[1,-1]},\"d\":{\"$d\":2.5},\"f\":{\"$f\":1.5},\
+             \"i\":{\"$i\":-70000},\"ints\":{\"$ia\":[3]},\"l\":{\"$l\":5000000000},\"list\":{\"$list\":[{\"$i\":1},{\"$i\":2}]},\
+             \"longs\":{\"$la\":[4]},\"nan\":{\"$d\":null},\"s\":{\"$s\":300},\"text\":{\"$str\":\"stone\"}}}"
+        );
+    }
+
+    #[test]
+    fn block_entity_bookkeeping_is_stripped() {
+        let tag = Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            ("x", Tag::Int(1)),
+            ("y", Tag::Int(2)),
+            ("z", Tag::Int(3)),
+            ("keepPacked", Tag::Byte(0)),
+            ("Items", Tag::List(vec![])),
+        ]);
+        let (id, data) = be_bookkeeping(&tag);
+        assert_eq!(id, "minecraft:chest");
+        assert_eq!(
+            serde_json::to_string(&data).unwrap(),
+            "{\"$c\":{\"Items\":{\"$list\":[]}}}"
+        );
+    }
 }

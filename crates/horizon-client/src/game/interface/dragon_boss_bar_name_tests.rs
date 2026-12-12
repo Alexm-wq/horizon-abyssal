@@ -109,3 +109,60 @@ fn the_dragon_boss_bar_takes_the_dragons_custom_name() {
         .expect("the dragon's bar");
     assert_eq!(still.name.plain(), "Bob");
 }
+
+/// `EnderDragonFight.updateDragon`: the bar's progress is
+/// `dragon.getHealth() / dragon.getMaxHealth()`, the live max-health
+/// attribute value — a raised base (as a saved `attributes` entry or a
+/// modifier carries) moves the bar, not the type's 200.
+#[test]
+#[ignore = "daily"]
+fn the_dragon_boss_bar_divides_by_the_live_max_health() {
+    let mut game = end_game();
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 128.0, 0.5)).unwrap());
+    {
+        let streaming = &mut game.streaming;
+        let world = &mut game.world;
+        for z in -2..=1 {
+            for x in -2..=1 {
+                streaming.insert_remote(world, Chunk::empty(x, z));
+            }
+        }
+    }
+    for _ in 0..20 {
+        game.tick_fight();
+    }
+    let catalog = game.motion.attributes.clone();
+    // The unbuilt fast path reads the catalog's (a mod's
+    // `modify_entity_attributes`) dragon supplier base, not the constant.
+    {
+        let dragon = game.dragon.as_mut().expect("the fight's dragon");
+        dragon.health = 100.0;
+        dragon.live.invalidate();
+        let raised_catalog = std::sync::Arc::new(
+            catalog
+                .with_entity_additions(
+                    "minecraft:ender_dragon",
+                    &[("minecraft:max_health".into(), Some(400.0))],
+                )
+                .expect("the dragon row"),
+        );
+        assert_eq!(dragon.max_health(&raised_catalog), 400.0);
+    }
+    {
+        let dragon = game.dragon.as_mut().expect("the fight's dragon");
+        dragon.health = 100.0;
+        let raised = dragon.live.edit(
+            &catalog,
+            "minecraft:ender_dragon",
+            "minecraft:max_health",
+            true,
+            Vec::new,
+            |value, observer| value.set_base_value(400.0, observer),
+        );
+        assert_eq!(raised, Some(()));
+    }
+    assert_eq!(
+        game.dragon_boss_progress([0.0, 128.0, 0.0], true),
+        Some(0.25)
+    );
+}

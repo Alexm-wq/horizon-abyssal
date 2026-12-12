@@ -67,6 +67,7 @@ pub(super) const IMPORTS: &[&str] = &[
     "CauldronInteractions",
     "SectionGeometryRenderers",
     "SectionGeometryContext",
+    "SkinProcessors",
     "ParticleProviders",
     "EnchantmentDamageEffects",
     "PoiTypeExtensions",
@@ -80,6 +81,10 @@ pub(super) const IMPORTS: &[&str] = &[
     "CriterionContext",
     "UnspawnedMobEdits",
 ];
+
+/// Imported traits some calls hand over (a loot event lends its tags) and every other call
+/// reaches through another's method: the lent one first, else `(accessor, expression on h)`.
+pub(super) const LENT_OR_REACHED: &[(&str, &str, &str)] = &[("Tags", "host", "h.tags()")];
 
 /// Imported traits a call never hands over, each reached through another's method instead.
 pub(super) const REACHED: &[(&str, &str, &str)] = &[
@@ -154,6 +159,7 @@ const EXPORTS: &[&str] = &[
     "BlockTintSource",
     "Interaction",
     "SectionGeometry",
+    "SkinProcessor",
     "ParticleProvider",
     "EnchantmentDamageEffect",
     "CommandArgumentType",
@@ -195,7 +201,8 @@ const LOAD_CONTEXTS: &[&str] = &[
 
 /// The traits the game calls on its worker threads: a mod's structure types and their pieces on
 /// the worldgen workers, its block tint sources, colour resolvers and section geometry on the
-/// meshing workers. They keep no mutable state and get no `Host`.
+/// meshing workers, its skin processors on the skin download workers. They keep no mutable state and get
+/// no `Host`.
 const WORKERS: &[&str] = &[
     "BlockEntityTransform",
     "StructureType",
@@ -203,6 +210,7 @@ const WORKERS: &[&str] = &[
     "BlockTintSource",
     "BiomeColorResolver",
     "SectionGeometry",
+    "SkinProcessor",
 ];
 
 /// What a call of `method` is to the runtime, for its limits and its wait. A method given the

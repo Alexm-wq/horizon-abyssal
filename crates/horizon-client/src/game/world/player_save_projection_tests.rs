@@ -89,6 +89,14 @@ fn actual_player_save_tracks_mutable_body_and_keeps_guest_context() {
             "actual saved writer",
             &mut failures,
         );
+        // The host's own sleep rides the same save projection.
+        game.sleeping = Some([8, 200, 8]);
+        assert_eq!(
+            game.player_nbt().unwrap().get("sleeping_pos"),
+            Some(&Tag::IntArray(vec![8, 200, 8]))
+        );
+        game.sleeping = None;
+        assert_eq!(game.player_nbt().unwrap().get("sleeping_pos"), None);
         assert_eq!(live.get("h157_marker"), Some(&Tag::String("owner".into())));
         {
             let body = game.player.as_mut().unwrap();

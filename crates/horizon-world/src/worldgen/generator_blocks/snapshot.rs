@@ -113,9 +113,11 @@ pub(super) fn store(dir: &Path, registry: &'static BlockRegistry, tables: &Table
     };
     let snapshot = Snapshot::capture(tables);
     let dir = dir.to_owned();
+    let pending = horizon_core::background_writes::begin();
     let spawned = std::thread::Builder::new()
         .name("Worldgen snapshot".into())
         .spawn(move || {
+            let _pending = pending;
             if let Err(e) = write_to(cache, &dir, registry, &snapshot) {
                 log::debug!("Horizon: worldgen block table snapshot not written: {e}");
             }

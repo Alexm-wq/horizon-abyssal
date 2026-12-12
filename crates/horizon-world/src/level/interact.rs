@@ -567,7 +567,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             PlayerEffect::DropItem("minecraft:bone_meal".into()),
         );
         self.set_block_and_update(pos, next);
-        self.game_event(pos, "minecraft:block_change");
+        self.game_event_state(pos, "minecraft:block_change", next);
         self.emit(LevelEvent::Sound {
             pos,
             sound: "minecraft:block.composter.empty".into(),
@@ -1086,7 +1086,7 @@ impl Behaviours {
     }
 
     /// `CopperGolemStatueBlock.useItemOn` (and its weathering subclass's): anything but an axe
-    /// (`#minecraft:axes`, every one named `*_axe`), even an empty hand, turns the statue to its
+    /// (`ItemStack.is(#minecraft:axes)`), even an empty hand, turns the statue to its
     /// next pose; honeycomb waxes a statue that still weathers instead.
     fn turn_statue<L: LevelAccess + ?Sized>(
         &self,
@@ -1098,7 +1098,7 @@ impl Behaviours {
     ) -> InteractionResult {
         let item = item.unwrap_or("minecraft:air");
         let waxed = self.is_waxed(state);
-        if item.ends_with("_axe") || (item == "minecraft:honeycomb" && !waxed) {
+        if self.item_in_tag("minecraft:axes", item) || (item == "minecraft:honeycomb" && !waxed) {
             return InteractionResult::Pass;
         }
         let mut sim = self.sim(level, ticks);

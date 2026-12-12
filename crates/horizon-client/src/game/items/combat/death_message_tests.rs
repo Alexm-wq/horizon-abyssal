@@ -157,3 +157,68 @@ fn the_bad_respawn_point_link_carries_its_click_and_hover() {
         .collect();
     assert_eq!(clickable, "[Intentional Game Design]");
 }
+
+/// `ServerPlayer.onEnterCombat` / `onLeaveCombat`: in a guest's turn the
+/// transitions queue the enter packet (unit) and, once 300 ticks pass
+/// without a hit, the end packet with the fight's duration
+/// (`combatEndTime - combatStartTime`). The host's own player queues
+/// nothing: it has no connection, and the integrated client's handlers are
+/// no-ops.
+#[test]
+#[ignore = "daily"]
+fn combat_enter_and_leave_queue_their_packets_for_the_acting_guest() {
+    use horizon_protocol::packets::play::Clientbound as C;
+    let mut game = server_game();
+    game.build_registries();
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+    let zombie = game
+        .res
+        .mob_types()
+        .get("minecraft:zombie")
+        .unwrap()
+        .clone();
+    game.mobs
+        .push(Mob::new(41, zombie, Vec3::new(3.5, 64.0, 0.5), 0.0));
+    let attack = game
+        .health_resources
+        .damage
+        .id("minecraft:mob_attack")
+        .unwrap();
+    let fall = game.health_resources.damage.id("minecraft:fall").unwrap();
+    let hit = |source, amount| {
+        vec![MotionEvent::Health(HealthEvent::RecordedDamage {
+            source,
+            amount,
+        })]
+    };
+    game.lan_acting = Some(7);
+    game.world.game_time = 10;
+    game.note_attacker("minecraft:mob_attack", 41);
+    game.record_combat(&hit(attack, 1.0));
+    assert!(
+        matches!(&game.guest_packets[..], [C::PlayerCombatEnter(_)]),
+        "{:?}",
+        game.guest_packets.len()
+    );
+    // A second hit in the same fight sends no second enter.
+    game.world.game_time = 20;
+    game.note_attacker("minecraft:mob_attack", 41);
+    game.record_combat(&hit(attack, 1.0));
+    assert_eq!(game.guest_packets.len(), 1);
+    // 301 ticks after the last hit, the next recorded damage rechecks the
+    // tracker first (`recordDamage`'s `recheckStatus`): the fight that
+    // started at tick 10 ends at 321, a duration of 311.
+    game.world.game_time = 321;
+    game.record_combat(&hit(fall, 1.0));
+    assert!(matches!(
+        &game.guest_packets[1],
+        C::PlayerCombatEnd(p) if p.duration == 311
+    ));
+    // The host's own player has no guest queue to fill.
+    game.guest_packets.clear();
+    game.lan_acting = None;
+    game.world.game_time = 400;
+    game.note_attacker("minecraft:mob_attack", 41);
+    game.record_combat(&hit(attack, 1.0));
+    assert!(game.guest_packets.is_empty());
+}

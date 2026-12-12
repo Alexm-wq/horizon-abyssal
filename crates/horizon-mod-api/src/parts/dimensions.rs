@@ -37,6 +37,33 @@ impl PartRegistrar {
 }
 
 impl DimensionsRegistrar for PartRegistrar {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_preset_spawn_center(&mut self, name: &str, provider: Arc<dyn crate::PresetSpawnCenter>) {
+        let id = match self.owned_declaration_id(name) {
+            Ok(id) => id,
+            Err(reason) => {
+                self.refused.push(reason);
+                return;
+            }
+        };
+        if !valid_level_id(&id) || id.starts_with("minecraft:") {
+            self.refused.push(format!(
+                "{} registered a spawn center for invalid or vanilla world preset {id:?}",
+                self.mod_id
+            ));
+        } else if self
+            .preset_spawn_centers
+            .iter()
+            .any(|(preset, _)| **preset == *id)
+        {
+            self.refused.push(format!(
+                "{} registered a spawn center for world preset {id} twice",
+                self.mod_id
+            ));
+        } else {
+            self.preset_spawn_centers.push((id.into(), provider));
+        }
+    }
     fn add_dimension(&mut self, name: &str, settings: crate::DimensionSettings) {
         let id = match self.owned_declaration_id(name) {
             Ok(id) => id,

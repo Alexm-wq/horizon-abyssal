@@ -16,8 +16,10 @@
 //! | RETRIES | 5 | additional transient-error attempts |
 //! | BUFFER | 131072 | buffer per stream, clamped to 64–256 KiB |
 //!
-//! Redirect targets must use HTTPS. Retry-After delays are capped at 60 seconds. Each destination
+//! An initial URL must use HTTPS (plain http only on the loopback, for test fixtures); redirect
+//! targets must use HTTPS. Retry-After delays are capped at 60 seconds. Each destination
 //! directory is swept once before use for generated partials whose owning process has exited.
+use crate::i18n::tr;
 use futures_util::{stream, StreamExt};
 use reqwest::{header, Client, Response, StatusCode, Url};
 use sha1::{Digest, Sha1};
@@ -293,6 +295,9 @@ impl Downloader {
         etag: Option<&str>,
     ) -> Result<Connection<'_>, Failure> {
         let mut url = Url::parse(url).map_err(Failure::permanent)?;
+        if !crate::proxy::secure_url(url.as_str()) {
+            return Err(Failure::permanent(tr("Initial URL must use HTTPS")));
+        }
         for _ in 0..=10 {
             let host = url
                 .host_str()
@@ -791,7 +796,7 @@ impl Downloader {
 fn redirect_target(url: &Url, location: &str) -> Result<Url, Failure> {
     let target = url.join(location).map_err(Failure::permanent)?;
     if target.scheme() != "https" {
-        return Err(Failure::permanent("Redirect target must use HTTPS"));
+        return Err(Failure::permanent(tr("Redirect target must use HTTPS")));
     }
     Ok(target)
 }

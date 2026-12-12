@@ -709,7 +709,11 @@ impl Game<'_> {
             rgba(224, 224, 224, 255)
         };
         let mut search = search.clone();
-        let hovered = search.hovered_at(cursor);
+        // The classic layout overlaps the search box and the settings button
+        // by a pixel, and the press handles settings first there: the button
+        // must not read as editable text.
+        let hovered = search.hovered_at(cursor)
+            && layout.settings.is_none_or(|rect| !inside(cursor, rect));
         search.draw_with_skin_hovered(batch, &self.gui.atlas, None, skin, hovered);
         self.panel.search = Some(search);
         if let Some(rect @ [x, y, width, height]) = layout.settings {

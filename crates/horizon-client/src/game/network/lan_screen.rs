@@ -1172,7 +1172,9 @@ impl Game<'_> {
                 rgba(0xDF, 0x50, 0x50, 255)
             };
             let mark = widgets::narratables_mark();
-            let hovered = o.port.hovered_at(cursor);
+            // The scroll band clips the field below `h - FOOTER`: hover (like
+            // the click) only counts inside it.
+            let hovered = inside && o.port.hovered_at(cursor);
             o.port.draw_hovered(batch, atlas, None, hovered);
             // updatePortControlsState: the box is active with LAN only.
             let lan = o.lan;

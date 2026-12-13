@@ -5015,6 +5015,7 @@ impl Game<'_> {
         // Set beside the early stands below, read again after the mobs.
         let mut stand_cutoff = horizon_client::join_seq::JoinSeq::MAX;
         if running {
+            horizon_client::spans::time("tick_subgrids", || self.tick_subgrids());
             horizon_client::spans::time("tick_paintings", || self.tick_paintings());
             horizon_client::spans::time("tick_item_frames", || self.tick_item_frames());
             self.tick_explicit_knots();
@@ -8979,6 +8980,7 @@ impl Game<'_> {
         // Camera.getCameraEntityPartialTicks: the view, the hand and the
         // player's own model stay smooth while the level is frozen.
         let camera_alpha = self.clock.camera_fraction();
+        self.subgrids.last_alpha = camera_alpha;
         self.apply_requested_camera_type();
         let vanilla = self.camera_view(camera_alpha as f32);
         let mod_camera = !self.shows_panorama() && !self.studio.flying();

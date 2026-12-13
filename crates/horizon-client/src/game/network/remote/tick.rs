@@ -309,11 +309,14 @@ impl Game<'_> {
         }
         let sleeping = self.sleeping;
         let sleep_position = sleeping.and_then(|head| self.sleeping_position(head));
+        let dead = self.screen == Screen::Dead;
+        // Frame-coherent SubGrid rider carry & local-frame collision BEFORE Overworld movement.
+        let subgrid_carried =
+            self.tick_player_subgrid_carry(keys, dead, riding, sleeping.is_some());
         let Some(player) = self.player.as_mut() else {
             return Ok(());
         };
         let was_gliding = player.fall_flying;
-        let dead = self.screen == Screen::Dead;
         // LivingEntity.isImmobile: a sleeper lies still, even if its bed's
         // shape is unavailable here; only the server decides when to wake.
         if sleeping.is_some() {
@@ -322,6 +325,8 @@ impl Game<'_> {
             }
             player.velocity = Vec3::ZERO;
             player.pitch = 0.0;
+        } else if subgrid_carried {
+            // Rider movement, yaw carry, and watertight buoyancy already resolved in SubGrid-local space.
         } else if !dead && !riding {
             player.client_side = true;
             player.velocity = player.velocity.add_vector(pushed);
@@ -406,6 +411,9 @@ impl Game<'_> {
         let events = std::mem::take(&mut player.events);
         self.previous_eye = self.eye;
         self.eye += (player.dimensions.eye_height - self.eye) * 0.5;
+        if !subgrid_carried && !dead && !riding && sleeping.is_none() {
+            self.push_external_player_from_subgrids();
+        }
         for event in events {
             match event {
                 horizon_client::motion::MotionEvent::Emission {

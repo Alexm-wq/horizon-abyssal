@@ -356,7 +356,16 @@ impl Game<'_> {
             ),
             None => {
                 let mut entity = self.player_camera_entity()?;
-                if let Some(position) = self.remote_minecart_rider_position(partial) {
+                let eye_h = f64::from(
+                    self.view.eye_height_old
+                        + (self.view.eye_height - self.view.eye_height_old) * partial,
+                );
+                if let Some(eye_world) = self.subgrid_rider_camera_eye(f64::from(partial), eye_h) {
+                    // Exact (P_alpha, R_alpha) camera eye matching SubGridGpu -> 0.000 mm hull jitter!
+                    let feet = [eye_world[0], eye_world[1] - eye_h, eye_world[2]];
+                    entity.position = feet;
+                    entity.previous = feet;
+                } else if let Some(position) = self.remote_minecart_rider_position(partial) {
                     // Already evaluated at partial: do not linearly interpolate
                     // between tick endpoints across a corner a second time.
                     entity.position = position;
@@ -498,7 +507,8 @@ impl Game<'_> {
                         .map_or(0.0, |c| c.passenger_yaw_delta)
                 },
                 |b| b.delta_rotation,
-            );
+            )
+            + self.subgrid_rider_yaw_delta();
         let entity = CameraEntity {
             position: [p.position.x, p.position.y, p.position.z],
             previous: [

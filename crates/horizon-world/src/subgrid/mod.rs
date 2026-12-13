@@ -1,8 +1,11 @@
 //! 360-degree / 6-DOF movable voxel [`SubGrid`] storage, sparse `16^3` sections,
 //! watertight [`DryMask`] management, local lighting, and docked-entity state.
 
+pub mod collide;
+pub mod dock;
 pub mod dry_mask;
 pub mod store;
+pub mod world_contact;
 
 use crate::registry::{BlockRegistry, BlockStateId};
 use horizon_core::fast_hash::{FxHashMap, FxHashSet};

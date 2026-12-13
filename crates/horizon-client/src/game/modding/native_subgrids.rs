@@ -1,17 +1,32 @@
 //! Movable 360-degree / 6-DOF voxel Sub-Grids (`LevelRef::create_subgrid` / `SubGridRef`):
 //! authoritative server store, native Mod API host implementation, Layer 3 camera fog override,
+//! tick integration with hull-vs-world sliding & Moonpool docking, local-frame rider carry,
 //! and renderer GPU synchronization.
 
 use super::Game;
 use horizon_client::blocks::{BlockFacts, Fluid};
 use horizon_client::fast_hash::FxHashMap;
 use horizon_client::fog::FogType;
+use horizon_client::sprint::Keys;
+use horizon_client::world::World;
+use horizon_client_gameplay::rider_carry::{RiderCarryState, RiderTickOutcome};
+use horizon_client_gameplay::subgrid_collide::resolve_external_against_subgrids;
+use horizon_core::geometry::{Vec3 as CoreVec3, VoxelShape};
+use horizon_core::position::BlockPos;
 use horizon_core::subgrid::{
     MAX_SUBGRID_EXTENTS, SubGridId as CoreSubGridId, SubGridPose as CoreSubGridPose,
-    quat_normalize,
+    quat_normalize, quat_rotate,
 };
+use horizon_world::block_collision::BlockCollisionRegistry;
+use horizon_world::collision_context::CollisionContext;
 use horizon_world::registry::BlockStateId;
-use horizon_world::subgrid::{SubGrid, store::SubGridStore};
+use horizon_world::subgrid::{
+    SubGrid,
+    collide::SubGridShapeProvider,
+    dock::{compute_docked_transforms, undock_with_release_velocity},
+    store::SubGridStore,
+    world_contact::{SolidWorldQuery, step_subgrid_world_contact},
+};
 use mod_api::{
     DimensionKey, EntityRef, LevelRef, SubGridError, SubGridId, SubGridPose, SubGridRef,
     SubGridSpec, Vec3,
@@ -20,7 +35,7 @@ use mod_api::{
 /// Maximum simultaneous movable Sub-Grids per level.
 const MAX_SUBGRIDS_PER_LEVEL: usize = 64;
 
-/// World-level registry of active movable Sub-Grids and GPU upload tracking.
+/// World-level registry of active movable Sub-Grids, rider carry state, and GPU upload tracking.
 #[derive(Default)]
 pub(crate) struct SubGrids {
     pub(crate) store: SubGridStore,
@@ -32,6 +47,12 @@ pub(crate) struct SubGrids {
     uploaded_versions: FxHashMap<CoreSubGridId, u64>,
     /// Last partial-tick interpolation factor used by the frame camera (read by `camera_fog_type`).
     pub(crate) last_alpha: f64,
+    /// Local player's active SubGrid rider carry attachment (`0.000 mm` jitter & zero-snag movement).
+    pub(crate) rider_carry: RiderCarryState,
+    /// Last tick's carried world-up yaw delta (degrees) for smooth sub-tick camera yaw lerp.
+    pub(crate) last_rider_yaw_delta: f32,
+    /// Local-frame vertical velocity (blocks/tick) while riding a SubGrid.
+    pub(crate) rider_vertical_vel: f64,
 }
 
 impl SubGrids {
@@ -42,6 +63,11 @@ impl SubGrids {
             .filter_map(|(&id, &dim)| (dim == key).then_some(id))
             .collect();
         for id in doomed {
+            if self.rider_carry.attached_id() == Some(id) {
+                self.rider_carry.clear();
+                self.last_rider_yaw_delta = 0.0;
+                self.rider_vertical_vel = 0.0;
+            }
             self.owners.remove(&id);
             self.store.remove(id);
             self.uploaded_versions.remove(&id);
@@ -57,11 +83,74 @@ impl SubGrids {
         self.store.clear();
         self.uploaded_versions.clear();
         self.last_alpha = 1.0;
+        self.rider_carry.clear();
+        self.last_rider_yaw_delta = 0.0;
+        self.rider_vertical_vel = 0.0;
     }
 
     fn count_in_dimension(&self, key: DimensionKey) -> usize {
         self.owners.values().filter(|&&dim| dim == key).count()
     }
+}
+
+/// [`SubGridShapeProvider`] backed by Horizon's exact [`BlockCollisionRegistry`] + [`BlockFacts`].
+struct RegistrySubGridShapes<'a> {
+    collision: &'a BlockCollisionRegistry<'a>,
+    facts: &'a BlockFacts,
+}
+
+impl SubGridShapeProvider for RegistrySubGridShapes<'_> {
+    #[inline]
+    fn is_empty_shape(&self, state: BlockStateId) -> bool {
+        if state.0 == 0 {
+            return true;
+        }
+        if self.facts.get(state).fluid != Fluid::None {
+            return true;
+        }
+        !self.collision.may_collide(state)
+    }
+
+    fn collision_shape(
+        &self,
+        state: BlockStateId,
+        _position: BlockPos,
+        _context: &CollisionContext<'_>,
+    ) -> VoxelShape {
+        if self.is_empty_shape(state) {
+            return VoxelShape::empty();
+        }
+        if let Ok(Some(shape)) = self.collision.cached_shapes().cached_shape(state) {
+            return shape.clone();
+        }
+        if facts_is_solid(self.facts, state) {
+            VoxelShape::block()
+        } else {
+            VoxelShape::empty()
+        }
+    }
+}
+
+/// [`SolidWorldQuery`] reading Horizon's Overworld chunks for hull-vs-world sliding deflection.
+struct WorldSolidQuery<'a> {
+    world: &'a World,
+    facts: &'a BlockFacts,
+}
+
+impl SolidWorldQuery for WorldSolidQuery<'_> {
+    #[inline]
+    fn is_solid_world(&self, block: [i32; 3]) -> bool {
+        let state = self.world.block(block[0], block[1], block[2]);
+        facts_is_solid(self.facts, state)
+    }
+}
+
+/// Convert a unit quaternion into Minecraft entity `(yaw_deg, pitch_deg)`.
+fn quat_to_minecraft_yaw_pitch(q: [f64; 4]) -> (f32, f32) {
+    let fwd = quat_rotate(q, [0.0, 0.0, 1.0]);
+    let yaw = (-fwd[0]).atan2(fwd[2]).to_degrees() as f32;
+    let pitch = (-fwd[1]).clamp(-1.0, 1.0).asin().to_degrees() as f32;
+    (yaw, pitch)
 }
 
 fn vec3_to_arr(v: Vec3) -> [f64; 3] {
@@ -346,8 +435,34 @@ impl Game<'_> {
         sub_grid: SubGridRef,
         entity: EntityRef,
     ) -> bool {
-        self.resolve_subgrid_mut(sub_grid)
-            .is_ok_and(|sg| sg.undock_entity(u64::from(entity.id())).is_some())
+        let eid = entity.id();
+        let release = match self.resolve_subgrid_mut(sub_grid) {
+            Ok(sg) => undock_with_release_velocity(sg, u64::from(eid)),
+            Err(_) => return false,
+        };
+        let Some(release) = release else {
+            return false;
+        };
+        if let Some(mob) = self.mobs.iter_mut().find(|m| !m.removed && m.id == eid) {
+            let (yaw, pitch) = quat_to_minecraft_yaw_pitch(release.world_rot);
+            mob.position = CoreVec3::new(
+                release.world_pos[0],
+                release.world_pos[1],
+                release.world_pos[2],
+            );
+            mob.velocity = CoreVec3::new(
+                release.release_vel[0],
+                release.release_vel[1],
+                release.release_vel[2],
+            );
+            mob.no_gravity = false;
+            mob.yaw = yaw;
+            mob.body_yaw = yaw;
+            mob.head_yaw = yaw;
+            mob.head_pitch = pitch;
+            mob.needs_sync = true;
+        }
+        true
     }
 
     /// `SubGridRef::destroy`
@@ -367,6 +482,325 @@ impl Game<'_> {
         self.subgrids.uploaded_versions.remove(&core_id);
         self.subgrids.pending_gpu_removals.push(core_id);
         true
+    }
+
+    /// Authoritative 20 Hz SubGrid simulation tick:
+    /// 1. Ensures dirty `DryMask` / `hull_samples` are rebuilt before collision sweeps.
+    /// 2. Integrates 6-DOF pose `(vel, ang_vel)` with speculative hull-vs-Overworld sliding deflection.
+    /// 3. Samples ambient Overworld skylight into `ambient_sky_scale` (zero relighting cost per tick).
+    /// 4. Clamps all Moonpool-docked entities rigidly to their 6-DOF quaternion local poses.
+    pub(in crate::game) fn tick_subgrids(&mut self) {
+        if self.subgrids.store.is_empty() {
+            return;
+        }
+        let active_dim = self.dim.id();
+        let facts = self.res.facts();
+        let solid_world = WorldSolidQuery {
+            world: &self.world,
+            facts,
+        };
+        let mut docked_updates = Vec::new();
+
+        for sg in self.subgrids.store.iter_mut() {
+            if sg.dimension != active_dim {
+                continue;
+            }
+            if sg.dry_dirty {
+                sg.rebuild_dry_and_hull(
+                    |s| facts_is_hull_seal(facts, s),
+                    |s| facts_is_solid(facts, s),
+                );
+            }
+            step_subgrid_world_contact(sg, &solid_world);
+            let px = sg.pose.pos[0].floor() as i32;
+            let py = sg.pose.pos[1].floor() as i32;
+            let pz = sg.pose.pos[2].floor() as i32;
+            let sky = (self.world.light(px, py, pz) >> 4) & 0x0F;
+            sg.ambient_sky_scale = f32::from(sky) / 15.0;
+
+            if !sg.docked.is_empty() {
+                docked_updates.extend(compute_docked_transforms(sg, 1.0));
+            }
+        }
+
+        for xform in docked_updates {
+            let eid = xform.entity_id as u32;
+            if let Some(mob) = self.mobs.iter_mut().find(|m| !m.removed && m.id == eid) {
+                let (yaw, pitch) = quat_to_minecraft_yaw_pitch(xform.rot);
+                mob.previous = mob.position;
+                mob.position = CoreVec3::new(xform.pos[0], xform.pos[1], xform.pos[2]);
+                mob.velocity = CoreVec3::ZERO;
+                mob.no_gravity = true;
+                mob.fall_distance = 0.0;
+                mob.previous_yaw = mob.yaw;
+                mob.previous_body_yaw = mob.body_yaw;
+                mob.previous_head_yaw = mob.head_yaw;
+                mob.previous_head_pitch = mob.head_pitch;
+                mob.yaw = yaw;
+                mob.body_yaw = yaw;
+                mob.head_yaw = yaw;
+                mob.head_pitch = pitch;
+                mob.needs_sync = true;
+            }
+        }
+    }
+
+    /// Execute one 20 Hz frame-coherent rider carry + local-frame movement tick for the local player.
+    ///
+    /// Returns `true` when the player is riding a SubGrid (and local-space movement already ran,
+    /// so conflicting Overworld `MotionWorld` movement should be skipped for this tick).
+    pub(in crate::game) fn tick_player_subgrid_carry(
+        &mut self,
+        keys: Keys,
+        dead: bool,
+        riding: bool,
+        sleeping: bool,
+    ) -> bool {
+        self.subgrids.last_rider_yaw_delta = 0.0;
+        if self.subgrids.store.is_empty() || dead || riding || sleeping {
+            if dead || riding || sleeping {
+                self.subgrids.rider_carry.clear();
+                self.subgrids.rider_vertical_vel = 0.0;
+            }
+            return false;
+        }
+        let active_dim = self.dim.id();
+        let facts = self.res.facts();
+        for sg in self.subgrids.store.iter_mut() {
+            if sg.dimension == active_dim && sg.dry_dirty {
+                sg.rebuild_dry_and_hull(
+                    |s| facts_is_hull_seal(facts, s),
+                    |s| facts_is_solid(facts, s),
+                );
+            }
+        }
+
+        let Some(p) = self.player.as_ref() else {
+            return false;
+        };
+        let feet_world = [p.position.x, p.position.y, p.position.z];
+        let half_width = f64::from(p.dimensions.width) * 0.5;
+        let height = f64::from(p.dimensions.height);
+        let eye_height = f64::from(p.dimensions.eye_height);
+        let was_on_ground = p.ground.on_ground;
+        let flying = p.flying;
+        let sprinting = keys.sprint && !keys.sprint_suppressed;
+
+        if !self.subgrids.rider_carry.is_riding()
+            && self
+                .subgrids
+                .rider_carry
+                .try_attach(&self.subgrids.store, active_dim, feet_world, half_width, height)
+                .is_none()
+        {
+            return false;
+        }
+
+        // Check whether the rider is currently submerged in SubGrid-local fluid (e.g. flooded airlock).
+        let (in_local_water, eye_in_local_water) =
+            if let Some(att) = self.subgrids.rider_carry.attachment
+                && let Some(sg) = self.subgrids.store.get(att.subgrid_id)
+            {
+                let feet_cell = [
+                    att.local_feet[0].floor() as i32,
+                    (att.local_feet[1] + 0.1).floor() as i32,
+                    att.local_feet[2].floor() as i32,
+                ];
+                let eye_cell = [
+                    att.local_feet[0].floor() as i32,
+                    (att.local_feet[1] + eye_height).floor() as i32,
+                    att.local_feet[2].floor() as i32,
+                ];
+                (
+                    facts.get(sg.get_block(feet_cell)).fluid == Fluid::Water,
+                    facts.get(sg.get_block(eye_cell)).fluid == Fluid::Water,
+                )
+            } else {
+                (false, false)
+            };
+
+        let [strafe_left, forward] = keys.direction();
+        let yaw_rad = f64::from(self.yaw).to_radians();
+        let fwd_x = -yaw_rad.sin();
+        let fwd_z = yaw_rad.cos();
+        let left_x = yaw_rad.cos();
+        let left_z = yaw_rad.sin();
+        let mut wx = f64::from(forward) * fwd_x + f64::from(strafe_left) * left_x;
+        let mut wz = f64::from(forward) * fwd_z + f64::from(strafe_left) * left_z;
+        let horiz_len = (wx * wx + wz * wz).sqrt();
+        if horiz_len > 1.0 {
+            wx /= horiz_len;
+            wz /= horiz_len;
+        }
+        let move_speed = if flying {
+            0.40
+        } else if in_local_water {
+            0.12
+        } else if keys.shift {
+            0.065
+        } else if sprinting {
+            0.28
+        } else {
+            0.215
+        };
+        let wish_world = [wx * move_speed, 0.0, wz * move_speed];
+
+        let vert_local = if flying {
+            let up = if keys.jump { 0.35 } else { 0.0 };
+            let dn = if keys.shift { -0.35 } else { 0.0 };
+            self.subgrids.rider_vertical_vel = up + dn;
+            self.subgrids.rider_vertical_vel
+        } else if in_local_water {
+            let v = if keys.jump {
+                0.12
+            } else if keys.shift {
+                -0.10
+            } else {
+                (self.subgrids.rider_vertical_vel * 0.8 - 0.02).clamp(-0.12, 0.15)
+            };
+            self.subgrids.rider_vertical_vel = v;
+            v
+        } else if was_on_ground && keys.jump {
+            self.subgrids.rider_vertical_vel = 0.42;
+            0.42
+        } else if was_on_ground {
+            self.subgrids.rider_vertical_vel = 0.0;
+            -0.08
+        } else {
+            let v = (self.subgrids.rider_vertical_vel - 0.08) * 0.98;
+            self.subgrids.rider_vertical_vel = v;
+            v
+        };
+
+        let shapes = RegistrySubGridShapes {
+            collision: self.collision,
+            facts,
+        };
+        let outcome = self.subgrids.rider_carry.tick_rider(
+            &self.subgrids.store,
+            &shapes,
+            wish_world,
+            vert_local,
+            was_on_ground && !keys.jump && !in_local_water && !flying,
+            half_width,
+            height,
+            0.6,
+            wish_world,
+        );
+
+        let Some(player) = self.player.as_mut() else {
+            return false;
+        };
+        match outcome {
+            RiderTickOutcome::NotRiding => false,
+            RiderTickOutcome::Carried {
+                feet_world,
+                delta_yaw_deg,
+                on_ground,
+                hit_ceiling,
+                ..
+            } => {
+                player.position = CoreVec3::new(feet_world[0], feet_world[1], feet_world[2]);
+                player.velocity = CoreVec3::new(
+                    wish_world[0],
+                    self.subgrids.rider_vertical_vel,
+                    wish_world[2],
+                );
+                self.yaw += delta_yaw_deg;
+                player.yaw = self.yaw;
+                player.head_yaw = self.yaw;
+                self.subgrids.last_rider_yaw_delta = delta_yaw_deg;
+                player.ground.on_ground = on_ground;
+                if on_ground || hit_ceiling {
+                    self.subgrids.rider_vertical_vel = 0.0;
+                }
+                if on_ground || in_local_water || flying {
+                    player.fall_distance = 0.0;
+                }
+                // Watertight dry-cabin buoyancy suppression: only local SubGrid water triggers swimming!
+                player.fluids.was_touching_water = in_local_water;
+                player.fluids.was_eye_in_water = eye_in_local_water;
+                player.swimming = in_local_water && sprinting && !flying;
+                if !eye_in_local_water {
+                    player.air = player.air.max(300);
+                }
+                player.health.advance_clock();
+                true
+            }
+            RiderTickOutcome::Detached {
+                feet_world,
+                inherited_world_vel,
+                ..
+            } => {
+                player.position = CoreVec3::new(feet_world[0], feet_world[1], feet_world[2]);
+                player.velocity = CoreVec3::new(
+                    inherited_world_vel[0],
+                    inherited_world_vel[1],
+                    inherited_world_vel[2],
+                );
+                self.subgrids.rider_vertical_vel = 0.0;
+                false
+            }
+        }
+    }
+
+    /// Push a non-riding external player out of any rotated SubGrid exterior hull blocks they touch.
+    pub(in crate::game) fn push_external_player_from_subgrids(&mut self) {
+        if self.subgrids.store.is_empty() || self.subgrids.rider_carry.is_riding() {
+            return;
+        }
+        let Some(p) = self.player.as_ref() else {
+            return;
+        };
+        if p.spectator {
+            return;
+        }
+        let hw = f64::from(p.dimensions.width) * 0.5;
+        let h = f64::from(p.dimensions.height);
+        let pmin = [p.position.x - hw, p.position.y, p.position.z - hw];
+        let pmax = [p.position.x + hw, p.position.y + h, p.position.z + hw];
+        let shapes = RegistrySubGridShapes {
+            collision: self.collision,
+            facts: self.res.facts(),
+        };
+        let contact = resolve_external_against_subgrids(
+            &self.subgrids.store,
+            self.dim.id(),
+            &shapes,
+            pmin,
+            pmax,
+            None,
+        );
+        if contact.hit_subgrid.is_some()
+            && let Some(player) = self.player.as_mut()
+        {
+            player.position = CoreVec3::new(
+                player.position.x + contact.pushback[0],
+                player.position.y + contact.pushback[1],
+                player.position.z + contact.pushback[2],
+            );
+        }
+    }
+
+    /// Frame-coherent sub-tick camera eye evaluated from the exact same `(P_alpha, R_alpha)`
+    /// as [`SubGridGpu`] (`0.000 mm` relative camera-to-hull jitter).
+    pub(in crate::game) fn subgrid_rider_camera_eye(
+        &self,
+        alpha: f64,
+        eye_height: f64,
+    ) -> Option<[f64; 3]> {
+        self.subgrids
+            .rider_carry
+            .rider_camera_eye(&self.subgrids.store, alpha, eye_height)
+    }
+
+    /// Last tick's carried SubGrid yaw rotation delta (degrees) for smooth sub-tick yaw interpolation.
+    pub(in crate::game) fn subgrid_rider_yaw_delta(&self) -> f32 {
+        if self.subgrids.rider_carry.is_riding() {
+            self.subgrids.last_rider_yaw_delta
+        } else {
+            0.0
+        }
     }
 
     /// Layer 3 watertight ocean suppression (`Camera.getFluidInCamera` override in `fov.rs`):

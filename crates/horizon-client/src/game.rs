@@ -1945,6 +1945,8 @@ struct Game<'a> {
     spawn_policies: HashMap<mod_api::DimensionKey, natural_spawning::SpawnPolicy>,
     /// The passages mods registered in each level, and a client's copy (`native_passages.rs`).
     passages: native_passages::Passages,
+    /// Movable 360-degree / 6-DOF voxel Sub-Grids registered in each level (`native_subgrids.rs`).
+    subgrids: native_subgrids::SubGrids,
     /// PauseScreen.showPauseMenu (false after F3+Escape).
     pause_menu: bool,
     pause_focus: Option<u8>,
@@ -9349,6 +9351,9 @@ impl Game<'_> {
         let depth_far =
             horizon_client::camera::depth_far(terrain_distance, self.settings.cloud_range);
         let mods_read_camera = !mod_api::__private::mods().is_empty();
+        if !title {
+            self.sync_subgrids_to_renderer(camera_alpha);
+        }
         self.screen_blur_requested.set(false);
         self.native_camera_frame = (mods_read_camera && !title).then(|| {
             let partial = camera_alpha as f32;
@@ -12186,6 +12191,7 @@ impl<'a> Game<'a> {
             spawn_counts: HashMap::new(),
             spawn_policies: HashMap::new(),
             passages: Default::default(),
+            subgrids: Default::default(),
             pause_menu: true,
             pause_focus: None,
             death_focus: None,

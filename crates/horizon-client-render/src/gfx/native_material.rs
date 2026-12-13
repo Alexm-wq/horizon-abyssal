@@ -477,6 +477,24 @@ pub(super) fn terrain_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     // The arrays past the first eight, where a pack needs them (gfx.rs `MORE_SPRITE_ARRAYS`).
     let more = super::bound_sprite_arrays().saturating_sub(super::SPRITE_ARRAYS);
     entries.extend((0..more).map(|i| entry(super::MORE_ARRAYS_BINDING + i, sprite_array)));
+    // Movable SubGrid watertight DryMask suppression buffers (bindings 30 & 31, fragment-only).
+    let dry_storage = wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only: true },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    entries.push(wgpu::BindGroupLayoutEntry {
+        binding: super::subgrid::DRY_VOLS_BINDING,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: dry_storage,
+        count: None,
+    });
+    entries.push(wgpu::BindGroupLayoutEntry {
+        binding: super::subgrid::DRY_BITS_BINDING,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: dry_storage,
+        count: None,
+    });
     entries
 }
 

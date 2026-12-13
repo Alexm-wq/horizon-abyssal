@@ -1741,6 +1741,38 @@ impl Streaming {
         *self.shared.context.write().unwrap() = context;
         self.reload_sections(world);
     }
+
+    /// Mesh a single `16^3` movable SubGrid section using the streamer's active resource
+    /// context and graphics settings (AO, cutout leaves, opaque ice, hidden mod states).
+    pub fn mesh_subgrid_section(
+        &self,
+        grid: &horizon_world::subgrid::SubGrid,
+        sec: [i32; 3],
+    ) -> SectionMesh {
+        let context = self.shared.context.read().unwrap().clone();
+        let mut mesher = crate::mesher::Mesher {
+            nether_shading: self.nether_shading,
+            shader_pack_lighting: self.shader_pack_lighting,
+            separate_ao: self.separate_ao,
+            shader_pack: self.shader_pack,
+            looks: self.looks,
+            assets: &context.assets,
+            render: &context.render,
+            tables: &context.tables,
+            biomes: &context.biomes,
+            visibility: context.tables.visibility.clone(),
+            zoom: self.biome_zoom,
+            blend_radius: self.biome_blend,
+            smooth_lighting: self.smooth_lighting,
+            cutout_leaves: self.cutout_leaves,
+            opaque_ice: self.opaque_ice,
+            translucent_layers: &self.translucent_layers,
+            leaf_culling: self.leaf_culling,
+            hidden_states: &context.hidden_states,
+            part_tables: &context.part_tables,
+        };
+        crate::gfx::subgrid::mesh_subgrid_section(&mut mesher, grid, sec)
+    }
     /// `LevelExtractor.allChanged`: discard mesh work made before the reload and
     /// rebuild every loaded, lit section.
     pub fn reload_sections(&mut self, world: &mut World) {

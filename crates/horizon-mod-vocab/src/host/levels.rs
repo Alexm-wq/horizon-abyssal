@@ -919,6 +919,26 @@ pub trait LevelsBackend {
         chunk: [i32; 2],
         seed: Option<i64>,
     ) -> Result<Vec<GeneratedSection>, GenerateRefusal>;
+    /// Side: server.
+    /// Look up an active movable Sub-Grid in this level by its [`SubGridId`].
+    #[access(WorldOnly)]
+    fn level_subgrid(&self, level: LevelRef, id: SubGridId) -> Option<SubGridRef>;
+    /// Side: server.
+    /// Whether `world_pos` lies inside any watertight movable Sub-Grid's `DryMask` in this level.
+    #[access(WorldOnly)]
+    fn level_subgrid_dry_contains(&self, level: LevelRef, world_pos: Vec3) -> bool;
+    /// Side: server.
+    /// Current authoritative 6-DOF rigid-body pose and velocities of this Sub-Grid, or `None` if gone.
+    #[access(WorldOnly)]
+    fn sub_grid_pose(&self, sub_grid: SubGridRef) -> Option<SubGridPose>;
+    /// Side: server.
+    /// Read the block state stored at Sub-Grid-local coordinates `local`, or `None` if the Sub-Grid is gone.
+    #[access(WorldOnly)]
+    fn sub_grid_block_state(&self, sub_grid: SubGridRef, local: [i32; 3]) -> Option<BlockState>;
+    /// Side: server.
+    /// Whether `world_pos` lies inside this Sub-Grid's watertight `DryMask`.
+    #[access(WorldOnly)]
+    fn sub_grid_dry_contains(&self, sub_grid: SubGridRef, world_pos: Vec3) -> bool;
 }
 /// The handles' writes of the `levels` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -1065,6 +1085,71 @@ pub trait LevelsBackendMut {
     /// False for another level's or an unknown id, a stale handle and a client.
     #[access(WorldOnly)]
     fn level_remove_passage(&mut self, level: LevelRef, id: PassageId) -> bool;
+    /// Side: server.
+    /// Spawn a new movable 360-degree / 6-DOF voxel Sub-Grid in this level.
+    #[access(WorldOnly)]
+    fn level_create_subgrid(
+        &mut self,
+        level: LevelRef,
+        spec: SubGridSpec,
+    ) -> Result<SubGridRef, SubGridError>;
+    /// Side: server.
+    /// Set a Sub-Grid's authoritative world position and unit quaternion orientation `[x, y, z, w]`.
+    #[access(WorldOnly)]
+    fn sub_grid_set_pose(
+        &mut self,
+        sub_grid: SubGridRef,
+        pos: Vec3,
+        rot: [f64; 4],
+    ) -> Result<(), SubGridError>;
+    /// Side: server.
+    /// Set a Sub-Grid's linear velocity (blocks/tick) and world-space angular velocity (rad/tick).
+    #[access(WorldOnly)]
+    fn sub_grid_set_velocity(
+        &mut self,
+        sub_grid: SubGridRef,
+        vel: Vec3,
+        ang_vel: Vec3,
+    ) -> Result<(), SubGridError>;
+    /// Side: server.
+    /// Set a block inside this Sub-Grid at local coordinates `local` without mutating Overworld chunks.
+    /// Returns `Ok(true)` if the block changed, `Ok(false)` if it already held `state`.
+    #[access(WorldOnly)]
+    fn sub_grid_set_block(
+        &mut self,
+        sub_grid: SubGridRef,
+        local: [i32; 3],
+        state: BlockState,
+    ) -> Result<bool, SubGridError>;
+    /// Side: server.
+    /// Override a single local cell's `DryMask` bit (`Some(false)` for an open outer airlock hatch,
+    /// `Some(true)` to force dry, or `None` to restore flood-fill control).
+    #[access(WorldOnly)]
+    fn sub_grid_set_dry_cell_override(
+        &mut self,
+        sub_grid: SubGridRef,
+        local: [i32; 3],
+        dry: Option<bool>,
+    ) -> Result<(), SubGridError>;
+    /// Side: server.
+    /// Rigidly clamp `entity` (e.g. a Mini-Sub in a Leviathan Moonpool) to local pose `(local_pos, local_rot)`.
+    #[access(WorldOnly)]
+    fn sub_grid_dock_entity(
+        &mut self,
+        sub_grid: SubGridRef,
+        entity: EntityRef,
+        local_pos: Vec3,
+        local_rot: [f64; 4],
+        lock_rotation: bool,
+    ) -> Result<(), SubGridError>;
+    /// Side: server.
+    /// Release `entity` from this Sub-Grid's docking clamp; returns `true` if it was docked here.
+    #[access(WorldOnly)]
+    fn sub_grid_undock_entity(&mut self, sub_grid: SubGridRef, entity: EntityRef) -> bool;
+    /// Side: server.
+    /// Destroy this Sub-Grid and free its sections and GPU buffers; returns `true` if it existed.
+    #[access(WorldOnly)]
+    fn sub_grid_destroy(&mut self, sub_grid: SubGridRef) -> bool;
     /// Side: server.
     /// `/forceload add` or `remove` of one chunk (`ServerLevel.setChunkForced`):
     /// true when the forced set changed. A forced chunk is kept loaded and

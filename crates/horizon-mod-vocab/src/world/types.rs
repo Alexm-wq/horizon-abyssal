@@ -360,6 +360,37 @@ impl LevelRef {
     }
 }
 
+/// Handle to a movable 360-degree / 6-DOF voxel Sub-Grid within a level.
+///
+/// Created by `LevelRef::create_subgrid` and looked up by `LevelRef::subgrid`. Every write
+/// updates the Sub-Grid's local voxel sections, watertight `DryMask`, and rigid-body pose
+/// without mutating Overworld terrain chunks.
+#[derive(horizon_mod_api_macros::Wire)]
+#[wire(internal_field_layouts)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+// exhaustive: its fields are private, so mods cannot build or destructure it
+pub struct SubGridRef {
+    pub(crate) level: LevelRef,
+    pub(crate) id: crate::world::subgrid::SubGridId,
+}
+
+impl SubGridRef {
+    /// Construct a handle for the game.
+    // hidden: a game-side helper, not part of the mod surface
+    #[doc(hidden)]
+    pub fn new(level: LevelRef, id: crate::world::subgrid::SubGridId) -> Self {
+        Self { level, id }
+    }
+    /// The level that owns this Sub-Grid.
+    pub fn level(self) -> LevelRef {
+        self.level
+    }
+    /// The Sub-Grid's opaque identifier within its level.
+    pub fn id(self) -> crate::world::subgrid::SubGridId {
+        self.id
+    }
+}
+
 /// A mod-owned watered area in one server level. Created by [`LevelRef::add_water_ticket`].
 /// Explicit removal, owner disable and level unload invalidate it. Never saved.
 #[derive(horizon_mod_api_macros::Wire)]

@@ -1961,6 +1961,7 @@ impl Game<'_> {
         }
         self.attachment_indexes.remove(&dim);
         self.passages.retire_level(dim.key());
+        self.subgrids.retire_level(dim.key());
     }
 
     /// Every level still open closes with the server, however it ends

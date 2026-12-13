@@ -442,7 +442,9 @@ pub(in crate::gfx) fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGrou
 pub(in crate::gfx) fn terrain_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries = crate::gfx::native_material::terrain_entries();
     for entry in &mut entries {
-        entry.visibility |= wgpu::ShaderStages::MESH;
+        if entry.binding < crate::gfx::subgrid::DRY_VOLS_BINDING {
+            entry.visibility |= wgpu::ShaderStages::MESH;
+        }
     }
     entries
 }

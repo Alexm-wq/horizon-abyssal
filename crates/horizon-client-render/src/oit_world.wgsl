@@ -2,18 +2,23 @@
 // has the shared maths), appended to terrain.wgsl after oit.wgsl.
 // The terrain's translucent layer, once per stage.
 fn oit_terrain_color(in: TerrainOut) -> vec4<f32> {
+    if in.is_world > 0.5 && (in.layer & 0x8000u) != 0u && world_water_suppressed(in.cam_rel) {
+        discard;
+    }
     var color = sprite(in.uv, in.layer & 0x7fffu) * in.color;
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
     if color.a < OIT_ALPHA_CUTOUT { discard; }
     return color;
 }
 // Minimal vertex output for stages 1 and 2, which only need clip depth, UV,
-// sprite layer, lightmap alpha and chunk visibility (2 locations instead of 5).
+// sprite layer, lightmap alpha, chunk visibility, and cam_rel for DryMask suppression.
 struct OitAlphaWire {
     @builtin(position) clip: vec4<f32>,
     // xy: unwrapped UV, z: lightmap alpha, w: chunk visibility.
     @location(0) uv_alpha_vis: vec4<f32>,
+    // Keeps bit 15 (`0x8000`) to distinguish world translucent water from stained glass.
     @location(1) @interpolate(flat) layer: u32,
+    @location(2) cam_rel: vec3<f32>,
 }
 fn oit_alpha_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32,
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> OitAlphaWire {
@@ -31,7 +36,7 @@ fn oit_alpha_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32,
         visibility = mix(1.0, vis,
             clamp((length(pos) - CHUNK_FULLY_VISIBLE_RANGE) / CHUNK_FULLY_VISIBLE_RANGE, 0.0, 1.0));
     }
-    return OitAlphaWire(clip, vec4(uv, alpha, visibility), layer & 0x7fffu);
+    return OitAlphaWire(clip, vec4(uv, alpha, visibility), layer, pos);
 }
 @vertex fn vs_terrain_oit_alpha(
     @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
@@ -49,7 +54,10 @@ fn oit_alpha_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32,
 }
 // Alpha-only path for stages 1 and 2, which never read RGB.
 fn oit_terrain_alpha(in: OitAlphaWire) -> f32 {
-    let raw_a = sprite(in.uv_alpha_vis.xy, in.layer).a * in.uv_alpha_vis.z;
+    if (in.layer & 0x8000u) != 0u && world_water_suppressed(in.cam_rel) {
+        discard;
+    }
+    let raw_a = sprite(in.uv_alpha_vis.xy, in.layer & 0x7fffu).a * in.uv_alpha_vis.z;
     let alpha = mix(globals.fog_color.a * raw_a, raw_a, in.uv_alpha_vis.w);
     if alpha < OIT_ALPHA_CUTOUT { discard; }
     return alpha;

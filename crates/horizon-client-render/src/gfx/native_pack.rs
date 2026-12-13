@@ -1565,12 +1565,21 @@ file = \"material.wgsl\"
             3 | 12 => wgpu::BindingResource::TextureView(&plain),
             _ => wgpu::BindingResource::TextureView(&array),
         };
-        let entries: Vec<_> = (0..=12)
+        let (dry_vols, dry_bits) = crate::gfx::subgrid::dummy_dry_buffers(&device);
+        let mut entries: Vec<_> = (0..=12)
             .map(|binding| wgpu::BindGroupEntry {
                 binding,
                 resource: resource(binding),
             })
             .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: crate::gfx::subgrid::DRY_VOLS_BINDING,
+            resource: dry_vols.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: crate::gfx::subgrid::DRY_BITS_BINDING,
+            resource: dry_bits.as_entire_binding(),
+        });
         let terrain = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &globals,
@@ -1743,12 +1752,21 @@ file = \"material.wgsl\"
             3 | 12 => wgpu::BindingResource::TextureView(&plain),
             _ => wgpu::BindingResource::TextureView(&array),
         };
-        let entries: Vec<_> = (0..=12)
+        let (dry_vols, dry_bits) = crate::gfx::subgrid::dummy_dry_buffers(&device);
+        let mut entries: Vec<_> = (0..=12)
             .map(|binding| wgpu::BindGroupEntry {
                 binding,
                 resource: resource(binding),
             })
             .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: crate::gfx::subgrid::DRY_VOLS_BINDING,
+            resource: dry_vols.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: crate::gfx::subgrid::DRY_BITS_BINDING,
+            resource: dry_bits.as_entire_binding(),
+        });
         let terrain = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &globals,

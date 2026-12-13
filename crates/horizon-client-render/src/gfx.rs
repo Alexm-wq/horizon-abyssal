@@ -753,6 +753,7 @@ use off_page::move_off_page;
 pub mod submit;
 mod sunrise_fan;
 mod timing;
+pub mod subgrid;
 pub mod translucency;
 pub(crate) mod upload;
 mod upload_retry;
@@ -1817,6 +1818,7 @@ pub struct Renderer {
     solid_opaque: SolidPipeline,
     solid_cutout: SolidPipeline,
     translucent: wgpu::RenderPipeline,
+    subgrids: subgrid::SubGridGpu,
     /// Flat section draws (`flat`), where multi-draw is emulated.
     flat: Option<flat::Flat>,
     /// Sections upload their solid quads in the compact layout (`mesher::packed`): the solid
@@ -2632,7 +2634,7 @@ fn filtering_uniform(texture_filtering: u32, sprite_width: u32, mipmaps: u32) ->
     };
     [texture_filtering as f32, size, single, size.max(1.0).log2()]
 }
-/// terrain.wgsl's group 0.
+/// terrain.wgsl's group 0 (with dummy empty SubGrid dry-volume buffers for standalone callers).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gfx) fn terrain_group(
     device: &wgpu::Device,
@@ -2644,6 +2646,37 @@ pub(in crate::gfx) fn terrain_group(
     lightmap: &wgpu::TextureView,
     lightmap_sampler: &wgpu::Sampler,
     emission_thresholds: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let (dry_vols, dry_bits) = subgrid::dummy_dry_buffers(device);
+    terrain_group_with_dry(
+        device,
+        label,
+        layout,
+        globals,
+        sprites,
+        sprite_sampler,
+        lightmap,
+        lightmap_sampler,
+        emission_thresholds,
+        &dry_vols,
+        &dry_bits,
+    )
+}
+
+/// terrain.wgsl's group 0 bound to live SubGrid watertight `dry_vols` / `dry_bits` storage buffers.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gfx) fn terrain_group_with_dry(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    sprites: &[wgpu::TextureView],
+    sprite_sampler: &wgpu::Sampler,
+    lightmap: &wgpu::TextureView,
+    lightmap_sampler: &wgpu::Sampler,
+    emission_thresholds: &wgpu::TextureView,
+    dry_vols: &wgpu::Buffer,
+    dry_bits: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     let view = |binding, view| wgpu::BindGroupEntry {
         binding,
@@ -2675,6 +2708,14 @@ pub(in crate::gfx) fn terrain_group(
             view(10, &sprites[6]),
             view(11, &sprites[7]),
             view(12, emission_thresholds),
+            wgpu::BindGroupEntry {
+                binding: subgrid::DRY_VOLS_BINDING,
+                resource: dry_vols.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: subgrid::DRY_BITS_BINDING,
+                resource: dry_bits.as_entire_binding(),
+            },
         ]
         .into_iter()
         .chain(
@@ -3930,7 +3971,16 @@ impl Renderer {
         });
         let emission_stats =
             hdr_stats::EmissionStats::new(&device, split, sprite_textures.len() as u32);
-        let group = terrain_group(
+        let subgrids = subgrid::SubGridGpu::new(
+            &device,
+            &bindings,
+            &shader,
+            frame_format,
+            linear_light,
+            &sprite_constants,
+            hdr_output.is_some() || linear_light,
+        );
+        let group = terrain_group_with_dry(
             &device,
             "Horizon terrain resources",
             &bindings,
@@ -3940,9 +3990,11 @@ impl Renderer {
             &lightmap_view,
             &lightmap_sampler,
             &emission_stats.view,
+            subgrids.dry_vols_buffer(),
+            subgrids.dry_bits_buffer(),
         );
         let fluid_sampler = device.create_sampler(&fluid::SAMPLER);
-        let fluid_group = terrain_group(
+        let fluid_group = terrain_group_with_dry(
             &device,
             "Still fluid resources",
             &bindings,
@@ -3952,13 +4004,15 @@ impl Renderer {
             &lightmap_view,
             &lightmap_sampler,
             &emission_stats.view,
+            subgrids.dry_vols_buffer(),
+            subgrids.dry_bits_buffer(),
         );
         let terrain_model_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Native cutout model (unmipped)"),
             lod_max_clamp: 0.0,
             ..fluid::SAMPLER
         });
-        let terrain_model_group = terrain_group(
+        let terrain_model_group = terrain_group_with_dry(
             &device,
             "Native cutout model resources",
             &bindings,
@@ -3968,6 +4022,8 @@ impl Renderer {
             &lightmap_view,
             &lightmap_sampler,
             &emission_stats.view,
+            subgrids.dry_vols_buffer(),
+            subgrids.dry_bits_buffer(),
         );
         let crosshair_group = terrain_group(
             &device,
@@ -5441,6 +5497,7 @@ impl Renderer {
             entity_skin,
             entity_quads: Default::default(),
             group,
+            subgrids,
             fluid_group,
             fluid_sampler,
             terrain_model_group,
@@ -8481,7 +8538,7 @@ impl Renderer {
             self.sprite_arrays,
         );
         self.sprite_views_generation = self.sprite_views_generation.wrapping_add(1);
-        self.group = terrain_group(
+        self.group = terrain_group_with_dry(
             &self.device,
             "Horizon terrain resources",
             &self.terrain_layout,
@@ -8491,8 +8548,10 @@ impl Renderer {
             &self.lightmap_view,
             &self.lightmap_sampler,
             &self.emission_stats.view,
+            self.subgrids.dry_vols_buffer(),
+            self.subgrids.dry_bits_buffer(),
         );
-        self.fluid_group = terrain_group(
+        self.fluid_group = terrain_group_with_dry(
             &self.device,
             "Still fluid resources",
             &self.terrain_layout,
@@ -8502,8 +8561,10 @@ impl Renderer {
             &self.lightmap_view,
             &self.lightmap_sampler,
             &self.emission_stats.view,
+            self.subgrids.dry_vols_buffer(),
+            self.subgrids.dry_bits_buffer(),
         );
-        self.terrain_model_group = terrain_group(
+        self.terrain_model_group = terrain_group_with_dry(
             &self.device,
             "Native cutout model resources",
             &self.terrain_layout,
@@ -8513,7 +8574,59 @@ impl Renderer {
             &self.lightmap_view,
             &self.lightmap_sampler,
             &self.emission_stats.view,
+            self.subgrids.dry_vols_buffer(),
+            self.subgrids.dry_bits_buffer(),
         );
+    }
+
+    /// Set partial-tick interpolation factor `alpha in [0.0, 1.0]` for movable SubGrid rendering.
+    pub fn set_subgrid_alpha(&mut self, alpha: f64) {
+        self.subgrids.set_alpha(alpha);
+    }
+
+    /// Register or update a movable SubGrid's pose, ambient sky scale, and optional watertight `DryMask`.
+    pub fn upsert_subgrid_pose(
+        &mut self,
+        id: horizon_core::subgrid::SubGridId,
+        pose: horizon_core::subgrid::SubGridPose,
+        watertight: bool,
+        ambient_sky_scale: f32,
+        dry_mask: Option<horizon_core::subgrid::DryMask>,
+    ) {
+        self.subgrids
+            .upsert_pose(id, pose, watertight, ambient_sky_scale, dry_mask);
+    }
+
+    /// Upload a freshly meshed `16^3` SubGrid section to GPU vertex/index buffers.
+    pub fn upload_subgrid_section(
+        &mut self,
+        id: horizon_core::subgrid::SubGridId,
+        sec: [i32; 3],
+        mesh_gen: u32,
+        mesh: &SectionMesh,
+    ) {
+        self.subgrids
+            .upload_section(&self.device, id, sec, mesh_gen, mesh);
+    }
+
+    /// Remove a single GPU section from a movable SubGrid.
+    pub fn remove_subgrid_section(&mut self, id: horizon_core::subgrid::SubGridId, sec: [i32; 3]) {
+        self.subgrids.remove_section(id, sec);
+    }
+
+    /// Remove an entire movable SubGrid and free all its GPU buffers.
+    pub fn remove_subgrid(&mut self, id: horizon_core::subgrid::SubGridId) {
+        self.subgrids.remove(id);
+    }
+
+    /// Clear all GPU SubGrid state (e.g. on world unload or dimension switch).
+    pub fn clear_subgrids(&mut self) {
+        self.subgrids.clear();
+    }
+
+    /// Number of movable SubGrids currently resident in GPU state.
+    pub fn subgrid_gpu_count(&self) -> usize {
+        self.subgrids.count()
     }
     /// Block sprite layers per array on this device: a sprite's array is its layer over it, its
     /// layer in that array the rest (`block_sprites::Lookup`).
@@ -12100,6 +12213,17 @@ impl Renderer {
                 .as_ref()
                 .and_then(|p| p.1.as_ref())
                 .is_some_and(|p| p.has_weather());
+        // Upload movable SubGrid DryMask suppression volumes & per-section dynamic transforms
+        // before borrowing `self.depth` / opening the world pass.
+        if !frame.title
+            && self.subgrids.prepare_frame(
+                &self.device,
+                &self.queue,
+                [frame.camera.x, frame.camera.y, frame.camera.z],
+            )
+        {
+            self.rebuild_terrain_group();
+        }
         let (world_view, world_depth) = match &scaled {
             Some((color, depth)) => (color, depth),
             None => (&view_target, self.depth.as_ref().expect(WINDOW_DEPTH)),
@@ -13141,6 +13265,12 @@ impl Renderer {
                 drop(pass);
                 pass = plain_pass(&mut encoder);
             }
+            if !frame.title && !pack_draws_terrain {
+                self.subgrids
+                    .draw_solid(&mut pass, &self.group, &self.indices, hdr);
+                pass.set_bind_group(0, &self.group, &[]);
+                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            }
             if defer_sky {
                 pass.stage(self.own_timing.as_mut(), "sky");
                 pass.set_bind_group(0, &self.group, &[]);
@@ -13785,6 +13915,11 @@ impl Renderer {
                     );
                     pass.split(self.own_timing.as_mut(), "after translucent");
                 }
+            }
+            if !frame.title && !pack_draws_water && !pack_draws_terrain {
+                self.subgrids.draw_translucent(&mut pass, &self.group);
+                pass.set_bind_group(0, &self.group, &[]);
+                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             }
             // RenderLevelStageEvent.AfterTranslucentBlocks: after translucent terrain, here or
             // OIT's.

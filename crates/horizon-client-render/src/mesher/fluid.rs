@@ -404,7 +404,11 @@ pub(super) fn tesselate(
         } else {
             as_fluid(color)
         };
-        let vertex = |(pos, uv)| TerrainVertex::new(pos, uv, layer, color, light);
+        // Tag translucent fluid (water) quads with bit 15 (`0x8000`) so `fs_translucent`
+        // and OIT discard world ocean water inside watertight SubGrid `DryMask` volumes
+        // without touching stained glass or SubGrid-local airlock water.
+        let tagged_layer = if water { layer | 0x8000 } else { layer };
+        let vertex = |(pos, uv)| TerrainVertex::new(pos, uv, tagged_layer, color, light);
         let v0 = vertex(v[0]);
         let v1 = vertex(v[1]);
         let v2 = vertex(v[2]);

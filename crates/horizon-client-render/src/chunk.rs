@@ -1003,7 +1003,7 @@ impl Chunk {
         }
         Self::new_with_sections(x, z, layout, out)
     }
-    fn new_with_sections(
+    pub(crate) fn new_with_sections(
         x: i32,
         z: i32,
         layout: ColumnLayout,

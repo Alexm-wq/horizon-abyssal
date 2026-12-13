@@ -73,6 +73,57 @@ fn world_warp_point(p: vec3<f32>) -> vec3<f32> {
 // pixels must reach to shine in HDR output: r where the bright parts shine, g
 // where all of it does (gfx/hdr_stats.rs, measured from the sprite itself).
 @group(0) @binding(12) var emission_thresholds: texture_2d<f32>;
+// Movable SubGrid watertight ocean-suppression volumes (DryMask Layer 2).
+// Bound at 30/31 to remain clear of MORE_SPRITE_ARRAYS (bindings 13..=20).
+struct SubGridDryVolume {
+    inv_model_cam_rel: mat4x4<f32>,
+    local_min: vec4<i32>,
+    dims: vec4<u32>,
+}
+@group(0) @binding(30) var<storage, read> dry_vols: array<SubGridDryVolume>;
+@group(0) @binding(31) var<storage, read> dry_bits: array<u32>;
+
+fn sample_dry_cell(v: SubGridDryVolume, c: vec3<i32>) -> bool {
+    let d = c - v.local_min.xyz;
+    if any(d < vec3<i32>(0)) || any(vec3<u32>(d) >= v.dims.xyz) {
+        return false;
+    }
+    let idx = (u32(d.z) * v.dims.y + u32(d.y)) * v.dims.x + u32(d.x);
+    let bit = v.dims.w + idx;
+    return ((dry_bits[bit >> 5u] >> (bit & 31u)) & 1u) != 0u;
+}
+
+fn world_water_suppressed(cam_rel_pos: vec3<f32>) -> bool {
+    let n = arrayLength(&dry_vols);
+    let eps: f32 = 1.0 / 1024.0;
+    for (var i = 0u; i < n; i++) {
+        let v = dry_vols[i];
+        if v.dims.x == 0u {
+            continue;
+        }
+        let p = (v.inv_model_cam_rel * vec4<f32>(cam_rel_pos, 1.0)).xyz;
+        let c = vec3<i32>(floor(p));
+        if sample_dry_cell(v, c) {
+            return true;
+        }
+        let f = p - vec3<f32>(c);
+        let lo = vec3<i32>(select(0, -1, f.x < eps), select(0, -1, f.y < eps), select(0, -1, f.z < eps));
+        let hi = vec3<i32>(select(0, 1, f.x > 1.0 - eps), select(0, 1, f.y > 1.0 - eps), select(0, 1, f.z > 1.0 - eps));
+        if any(lo != vec3<i32>(0)) || any(hi != vec3<i32>(0)) {
+            for (var k = 1u; k < 8u; k++) {
+                let o = vec3<i32>(
+                    select(lo.x, hi.x, (k & 1u) != 0u),
+                    select(lo.y, hi.y, (k & 2u) != 0u),
+                    select(lo.z, hi.z, (k & 4u) != 0u),
+                );
+                if any(o != vec3<i32>(0)) && sample_dry_cell(v, c + o) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 // How many sprite arrays hold layers (a pipeline constant): 1 for vanilla,
 // which then samples exactly as before.
 override SPRITE_ARRAYS: u32 = 1u;
@@ -228,6 +279,10 @@ struct TerrainOut {
     visibility: f32,
     // The camera-relative height, for the water mirror's cut at the plane.
     height: f32,
+    // Camera-relative world position for DryMask ocean suppression (packed in TerrainWire.d.xyz).
+    cam_rel: vec3<f32>,
+    // 1.0 for Overworld terrain passes, 0.0 for SubGrid local passes (TerrainWire.d.w).
+    is_world: f32,
     emissive_layer: u32,
 }
 // `TerrainOut` in 5 interpolant locations instead of 11. A GPU's vertex stage pays for each
@@ -243,8 +298,8 @@ struct TerrainWire {
     @location(1) b: vec4<f32>,
     // `uv`, `spherical` and `cylindrical`.
     @location(2) c: vec4<f32>,
-    // `height` (read only by `fs_solid_mirror`, so other fragment shaders can drop this location).
-    @location(3) d: f32,
+    // `cam_rel.xyz` (with `y = height`) and `is_world` (1.0 world, 0.0 SubGrid).
+    @location(3) d: vec4<f32>,
     // `layer`, `emission`, `fade` and `emissive_layer`.
     @location(4) @interpolate(flat) e: vec4<u32>,
 }
@@ -254,7 +309,7 @@ fn to_wire(o: TerrainOut) -> TerrainWire {
     w.a = o.color;
     w.b = vec4(o.local, o.visibility);
     w.c = vec4(o.uv, o.spherical, o.cylindrical);
-    w.d = o.height;
+    w.d = vec4(o.cam_rel.x, o.height, o.cam_rel.z, o.is_world);
     w.e = vec4(o.layer, o.emission, o.fade, o.emissive_layer);
     return w;
 }
@@ -267,7 +322,9 @@ fn from_wire(w: TerrainWire) -> TerrainOut {
     o.uv = w.c.xy;
     o.spherical = w.c.z;
     o.cylindrical = w.c.w;
-    o.height = w.d;
+    o.height = w.d.y;
+    o.cam_rel = w.d.xyz;
+    o.is_world = w.d.w;
     o.layer = w.e.x;
     o.emission = w.e.y;
     o.fade = w.e.z;
@@ -728,6 +785,8 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
     }
     out.emission = 7u - (u32(round(color.a * 255.0)) & 7u);
     out.height = pos.y;
+    out.cam_rel = pos;
+    out.is_world = 1.0;
     let eye = pos - globals.view_origin.xyz;
     out.spherical = length(eye);
     out.cylindrical = max(length(eye.xz), abs(eye.y));
@@ -741,6 +800,96 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
         out.visibility = 1.0;
     }
     return out;
+}
+
+// Per-section rigid 6-DOF transform for movable voxel SubGrids (binding 20 stays clear of
+// group 1's flat/visbuffer/arena bindings 0..=19).
+struct SubGridDraw {
+    model_cam_rel: mat4x4<f32>,
+    sky_scale: vec4<f32>,
+}
+@group(1) @binding(20) var<uniform> sg_draw: SubGridDraw;
+
+fn subgrid_vertex(
+    position: vec3<f32>,
+    uv: vec2<u32>,
+    layer: u32,
+    color: vec4<f32>,
+    light: vec2<u32>,
+) -> TerrainOut {
+    let pos = (sg_draw.model_cam_rel * vec4<f32>(position, 1.0)).xyz;
+    var out: TerrainOut;
+    out.clip = globals.view_proj * vec4<f32>(world_warp_point(pos), 1.0);
+    out.local = position;
+    out.uv = vec2<f32>(uv) / 32768.0;
+    out.layer = layer;
+    out.emissive_layer = 0xffffffffu;
+    let sprite_layer = layer & 0x7fffu;
+    for (var i = 0u; i < min(globals.emissive_count.x, 128u); i++) {
+        let pair = globals.emissive_layers[i];
+        if pair.x == sprite_layer {
+            out.emissive_layer = pair.y;
+            break;
+        }
+        if pair.x > sprite_layer {
+            break;
+        }
+    }
+    let sky = (f32(light.x) / 16.0) * sg_draw.sky_scale.x;
+    let block = max(f32(light.y), dynamic_block_light(pos));
+    out.color = vec4<f32>(color.rgb, 1.0) * sample_lightmap(sky, block / 16.0);
+    if globals.colored_count.x > 0u {
+        out.color = vec4<f32>(min(out.color.rgb + color.rgb * native_colored_light(pos), vec3<f32>(1.0)), out.color.a);
+    }
+    out.emission = 7u - (u32(round(color.a * 255.0)) & 7u);
+    out.height = pos.y;
+    out.cam_rel = pos;
+    out.is_world = 0.0;
+    let eye = pos - globals.view_origin.xyz;
+    out.spherical = length(eye);
+    out.cylindrical = max(length(eye.xz), abs(eye.y));
+    out.fade = 0u;
+    out.visibility = 1.0;
+    return out;
+}
+
+@vertex fn vs_subgrid(
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<u32>,
+    @location(2) layer: u32,
+    @location(3) color: vec4<f32>,
+    @location(4) light: vec2<u32>,
+) -> TerrainWire {
+    return to_wire(subgrid_vertex(position, uv, layer, color, light));
+}
+@vertex fn vs_subgrid_opaque(
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<u32>,
+    @location(2) layer: u32,
+    @location(3) color: vec4<f32>,
+    @location(4) light: vec2<u32>,
+) -> TerrainWire {
+    if !opaque_quad(layer, 0.0) { return to_wire(left_out()); }
+    return to_wire(subgrid_vertex(position, uv, layer, color, light));
+}
+@vertex fn vs_subgrid_cutout(
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<u32>,
+    @location(2) layer: u32,
+    @location(3) color: vec4<f32>,
+    @location(4) light: vec2<u32>,
+) -> TerrainWire {
+    if opaque_quad(layer, 0.0) { return to_wire(left_out()); }
+    return to_wire(subgrid_vertex(position, uv, layer, color, light));
+}
+@vertex fn vs_subgrid_translucent(
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<u32>,
+    @location(2) layer: u32,
+    @location(3) color: vec4<f32>,
+    @location(4) light: vec2<u32>,
+) -> TerrainWire {
+    return to_wire(subgrid_vertex(position, uv, layer, color, light));
 }
 fn linear_fog(d: f32, start: f32, end: f32) -> f32 {
     if d <= start { return 0.0; }
@@ -889,6 +1038,9 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
 // pixels showed the layer behind through the one in front, twice the water.
 @fragment fn fs_translucent(wire: TerrainWire) -> @location(0) vec4<f32> {
     let in = from_wire(wire);
+    if in.is_world > 0.5 && (in.layer & 0x8000u) != 0u && world_water_suppressed(in.cam_rel) {
+        discard;
+    }
     let texel = sprite(in.uv, in.layer & 0x7fffu);
     var color = texel * in.color;
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
@@ -910,6 +1062,7 @@ struct NativeFluidOut {
     @location(2) @interpolate(flat) sprite: u32,
     @location(3) spherical: f32,
     @location(4) cylindrical: f32,
+    @location(5) cam_rel: vec3<f32>,
 }
 @vertex fn vs_native_fluid(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
     @location(3) color: vec4<f32>, @location(4) light: vec4<u32>,
@@ -920,9 +1073,10 @@ struct NativeFluidOut {
         lit = vec4(min(lit.rgb + color.rgb * native_colored_light(position), vec3(1.0)), lit.a);
     }
     return NativeFluidOut(globals.view_proj * vec4(world_warp_point(position), 1.0), uv, lit, u32(sprite.x),
-        length(position), max(length(position.xz), abs(position.y)));
+        length(position), max(length(position.xz), abs(position.y)), position);
 }
 @fragment fn fs_native_fluid(in: NativeFluidOut) -> @location(0) vec4<f32> {
+    if world_water_suppressed(in.cam_rel) { discard; }
     // The source translucent shader has no alpha discard; transparent texels write depth too.
     let color = sprite_grad(in.uv, in.sprite, dpdx(in.uv), dpdy(in.uv)) * in.color;
     return frame_stored(apply_fog(color, in.spherical, in.cylindrical));

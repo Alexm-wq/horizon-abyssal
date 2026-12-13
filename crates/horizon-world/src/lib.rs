@@ -134,6 +134,7 @@ pub mod server_player_damage;
 pub mod snbt_text;
 pub mod stored_consume;
 pub mod stored_effect_attributes;
+pub mod subgrid;
 pub mod suffocation;
 pub mod swimming;
 pub mod synced_floats;

@@ -336,9 +336,172 @@ impl EntityFluidInteraction {
     }
 }
 
+/// Spatial fluid-override hook queried by [`SubGridAwareFluidWorld`] to suppress Overworld
+/// ocean water inside watertight [`crate::subgrid::SubGrid`] hulls while unioning SubGrid-local
+/// fluids (e.g. a flooded airlock chamber).
+pub trait SubGridFluidQuery {
+    /// Returns `true` when world point `world_pos` lies inside a watertight SubGrid's `DryMask`.
+    fn is_world_water_suppressed(&self, world_pos: [f64; 3]) -> bool;
+    /// Returns the SubGrid-local fluid state at `world_pos`, or [`FluidState::EMPTY`] if none.
+    fn local_fluid_at_world(&self, world_pos: [f64; 3]) -> FluidState;
+    /// Conservative check: returns `true` when any SubGrid overlapping `bounds` might contain
+    /// local fluid so `has_fluid_and_loaded` does not skip the cell scan in dry Overworld chunks.
+    fn any_local_fluid_near(&self, bounds: Aabb) -> bool {
+        let _ = bounds;
+        false
+    }
+}
+
+/// Wrapper around any [`FluidInteractionWorld`] that enforces Layer 4 of watertight SubGrid
+/// ocean suppression:
+///
+/// 1. SubGrid-local fluids (such as a flooded airlock) take precedence and produce full
+///    vanilla buoyancy, swimming, and eye-submersion physics.
+/// 2. Overworld fluids inside any SubGrid `DryMask == 1` cell are suppressed to
+///    [`FluidState::EMPTY`], giving crisp dry walking inside submerged submarines.
+/// 3. Outside SubGrids, delegates straight to the wrapped world.
+pub struct SubGridAwareFluidWorld<'a, W, Q> {
+    pub inner: &'a mut W,
+    pub query: &'a Q,
+    has_nearby_local_fluid: bool,
+    all_fluid_sections: Vec<bool>,
+}
+
+impl<'a, W, Q> SubGridAwareFluidWorld<'a, W, Q> {
+    pub fn new(inner: &'a mut W, query: &'a Q) -> Self {
+        Self {
+            inner,
+            query,
+            has_nearby_local_fluid: false,
+            all_fluid_sections: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn cell_center(p: BlockPos) -> [f64; 3] {
+        [
+            f64::from(p.x) + 0.5,
+            f64::from(p.y) + 0.5,
+            f64::from(p.z) + 0.5,
+        ]
+    }
+}
+
+impl<W: FluidMembership, Q> FluidMembership for SubGridAwareFluidWorld<'_, W, Q> {
+    fn fluid_in_tag(&self, fluid: FluidKind, tag: FluidTagId) -> bool {
+        self.inner.fluid_in_tag(fluid, tag)
+    }
+}
+
+impl<W: FluidInteractionWorld, Q: SubGridFluidQuery> FluidInteractionWorld
+    for SubGridAwareFluidWorld<'_, W, Q>
+{
+    type Error = W::Error;
+    type Chunk = W::Chunk;
+
+    fn interaction_box(&mut self) -> Result<Option<Aabb>, Self::Error> {
+        let bounds = self.inner.interaction_box()?;
+        self.has_nearby_local_fluid = bounds
+            .map(|b| self.query.any_local_fluid_near(b))
+            .unwrap_or(false);
+        Ok(bounds)
+    }
+
+    fn loaded_chunk(&mut self, x: i32, z: i32) -> Result<Option<Self::Chunk>, Self::Error> {
+        self.inner.loaded_chunk(x, z)
+    }
+
+    fn chunk_sections(&mut self, chunk: Self::Chunk) -> Result<FluidSections<'_>, Self::Error> {
+        if self.has_nearby_local_fluid {
+            let inner = self.inner.chunk_sections(chunk)?;
+            let min_sec = inner.minimum_section_y;
+            let len = inner.has_fluid.len();
+            if self.all_fluid_sections.len() < len {
+                self.all_fluid_sections.resize(len, true);
+            }
+            return Ok(FluidSections {
+                minimum_section_y: min_sec,
+                has_fluid: &self.all_fluid_sections[..len],
+            });
+        }
+        self.inner.chunk_sections(chunk)
+    }
+
+    fn bounding_box_min_y(&self) -> f64 {
+        self.inner.bounding_box_min_y()
+    }
+
+    fn block_x(&self) -> i32 {
+        self.inner.block_x()
+    }
+
+    fn eye_y(&mut self) -> Result<f64, Self::Error> {
+        self.inner.eye_y()
+    }
+
+    fn block_z(&self) -> i32 {
+        self.inner.block_z()
+    }
+
+    fn fluid_state(&mut self, position: BlockPos) -> Result<FluidState, Self::Error> {
+        let center = Self::cell_center(position);
+        let local = self.query.local_fluid_at_world(center);
+        if local.kind() != FluidKind::Empty {
+            return Ok(local);
+        }
+        if self.query.is_world_water_suppressed(center) {
+            return Ok(FluidState::EMPTY);
+        }
+        self.inner.fluid_state(position)
+    }
+
+    fn fluid_height(&mut self, state: FluidState, position: BlockPos) -> Result<f32, Self::Error> {
+        let center = Self::cell_center(position);
+        let local = self.query.local_fluid_at_world(center);
+        if local.kind() != FluidKind::Empty {
+            let above = [center[0], center[1] + 1.0, center[2]];
+            if local
+                .kind()
+                .same_family(self.query.local_fluid_at_world(above).kind())
+            {
+                return Ok(1.0);
+            }
+            return Ok(local.own_height());
+        }
+        self.inner.fluid_height(state, position)
+    }
+
+    fn camera_height(&mut self, state: FluidState, position: BlockPos) -> Result<f32, Self::Error> {
+        let center = Self::cell_center(position);
+        let local = self.query.local_fluid_at_world(center);
+        if local.kind() != FluidKind::Empty {
+            let above = [center[0], center[1] + 1.0, center[2]];
+            if local
+                .kind()
+                .same_family(self.query.local_fluid_at_world(above).kind())
+            {
+                return Ok(1.0);
+            }
+            return Ok(local.own_height());
+        }
+        self.inner.camera_height(state, position)
+    }
+
+    fn flow(&mut self, state: FluidState, position: BlockPos) -> Result<Vec3, Self::Error> {
+        let center = Self::cell_center(position);
+        if self.query.local_fluid_at_world(center).kind() != FluidKind::Empty {
+            return Ok(Vec3::ZERO);
+        }
+        self.inner.flow(state, position)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::BlockStateId;
+    use crate::subgrid::SubGrid;
+    use horizon_core::subgrid::{SubGridId, SubGridPose, quat_from_yaw_pitch_roll_deg};
 
     /// A body the accumulator pushes: the player flag and the velocity it
     /// reads are the only things `apply_to` asks for.
@@ -450,5 +613,172 @@ mod tests {
         acc.accumulate(Vec3::new(0.001, 0.0, 0.0));
         acc.apply_to(&mut body, 0.014).unwrap();
         assert_eq!(body.added, Vec3::ZERO);
+    }
+
+    struct OceanWorld {
+        bounds: Aabb,
+        eye_y: f64,
+        world_has_ocean: bool,
+        sections: [bool; 8],
+    }
+    impl FluidMembership for OceanWorld {
+        fn fluid_in_tag(&self, fluid: FluidKind, tag: FluidTagId) -> bool {
+            tag == FluidTagId(1) && matches!(fluid, FluidKind::Water | FluidKind::FlowingWater)
+        }
+    }
+    impl FluidInteractionWorld for OceanWorld {
+        type Error = std::convert::Infallible;
+        type Chunk = ();
+        fn interaction_box(&mut self) -> Result<Option<Aabb>, Self::Error> {
+            Ok(Some(self.bounds))
+        }
+        fn loaded_chunk(&mut self, _x: i32, _z: i32) -> Result<Option<Self::Chunk>, Self::Error> {
+            Ok(Some(()))
+        }
+        fn chunk_sections(&mut self, _chunk: Self::Chunk) -> Result<FluidSections<'_>, Self::Error> {
+            Ok(FluidSections {
+                minimum_section_y: -4,
+                has_fluid: &self.sections,
+            })
+        }
+        fn bounding_box_min_y(&self) -> f64 {
+            self.bounds.min_position().y
+        }
+        fn block_x(&self) -> i32 {
+            self.bounds.min_position().x.floor() as i32
+        }
+        fn eye_y(&mut self) -> Result<f64, Self::Error> {
+            Ok(self.eye_y)
+        }
+        fn block_z(&self) -> i32 {
+            self.bounds.min_position().z.floor() as i32
+        }
+        fn fluid_state(&mut self, _position: BlockPos) -> Result<FluidState, Self::Error> {
+            Ok(if self.world_has_ocean {
+                FluidState::WATER
+            } else {
+                FluidState::EMPTY
+            })
+        }
+        fn fluid_height(
+            &mut self,
+            state: FluidState,
+            _position: BlockPos,
+        ) -> Result<f32, Self::Error> {
+            Ok(if state.kind() == FluidKind::Empty { 0.0 } else { 1.0 })
+        }
+        fn camera_height(
+            &mut self,
+            state: FluidState,
+            _position: BlockPos,
+        ) -> Result<f32, Self::Error> {
+            Ok(if state.kind() == FluidKind::Empty { 0.0 } else { 1.0 })
+        }
+        fn flow(&mut self, _state: FluidState, _position: BlockPos) -> Result<Vec3, Self::Error> {
+            Ok(Vec3::ZERO)
+        }
+    }
+
+    struct SingleSubGridQuery<'a> {
+        grid: &'a SubGrid,
+        water_id: BlockStateId,
+    }
+    impl SubGridFluidQuery for SingleSubGridQuery<'_> {
+        fn is_world_water_suppressed(&self, world_pos: [f64; 3]) -> bool {
+            self.grid.dry_contains_world(world_pos, 1.0)
+        }
+        fn local_fluid_at_world(&self, world_pos: [f64; 3]) -> FluidState {
+            match self.grid.local_block_at_world(world_pos, 1.0) {
+                Some((_, st)) if st == self.water_id => FluidState::WATER,
+                _ => FluidState::EMPTY,
+            }
+        }
+        fn any_local_fluid_near(&self, _bounds: Aabb) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn subgrid_aware_fluid_suppresses_ocean_in_dry_cabin_and_unions_flooded_airlock() {
+        const HULL: BlockStateId = BlockStateId(1);
+        const WATER: BlockStateId = BlockStateId(3);
+        let pose = SubGridPose::at(
+            [0.0, 20.0, 0.0],
+            quat_from_yaw_pitch_roll_deg(37.4, 12.0, 0.0),
+            [0.5, 4.0, 0.5],
+        );
+        let mut sg = SubGrid::new(SubGridId(1), "minecraft:overworld", pose, [32, 16, 16], true, true);
+        for x in -12..=12 {
+            for y in 0..=8 {
+                for z in -4..=4 {
+                    if x == -12 || x == 12 || y == 0 || y == 8 || z == -4 || z == 4 {
+                        sg.set_block([x, y, z], HULL).unwrap();
+                    }
+                }
+            }
+        }
+        // Flood airlock cells around local x=9..=11, y=1..=5, z=-2..=2 with SubGrid-local water.
+        for x in 9..=11 {
+            for y in 1..=5 {
+                for z in -2..=2 {
+                    sg.set_block([x, y, z], WATER).unwrap();
+                }
+            }
+        }
+        sg.rebuild_dry_and_hull(|s| s == HULL, |s| s == HULL);
+        let query = SingleSubGridQuery {
+            grid: &sg,
+            water_id: WATER,
+        };
+        let water_tag = FluidTagId(1);
+
+        // 1. Inside dry cabin while submerged in Overworld ocean -> 0 immersion!
+        let cabin = sg.pose.local_to_world([0.5, 2.5, 0.5]);
+        let mut ocean = OceanWorld {
+            bounds: Aabb::new(
+                Vec3::new(cabin[0] - 0.3, cabin[1], cabin[2] - 0.3),
+                Vec3::new(cabin[0] + 0.3, cabin[1] + 1.8, cabin[2] + 0.3),
+            ),
+            eye_y: cabin[1] + 1.62,
+            world_has_ocean: true,
+            sections: [true; 8],
+        };
+        let mut tracker = EntityFluidInteraction::new([water_tag]);
+        let mut wrapped = SubGridAwareFluidWorld::new(&mut ocean, &query);
+        tracker.update(&mut wrapped, false, 10_000).unwrap();
+        assert!(!tracker.is_in_fluid(&wrapped, water_tag));
+        assert!(!tracker.is_eye_in_fluid(&wrapped, water_tag));
+
+        // 2. Inside flooded airlock even when Overworld is dry -> immersed & eyes underwater!
+        let lock = sg.pose.local_to_world([10.0, 2.0, 0.0]);
+        let mut dry_world = OceanWorld {
+            bounds: Aabb::new(
+                Vec3::new(lock[0] - 0.3, lock[1], lock[2] - 0.3),
+                Vec3::new(lock[0] + 0.3, lock[1] + 1.8, lock[2] + 0.3),
+            ),
+            eye_y: lock[1] + 1.62,
+            world_has_ocean: false,
+            sections: [false; 8],
+        };
+        let mut wrapped_lock = SubGridAwareFluidWorld::new(&mut dry_world, &query);
+        tracker.update(&mut wrapped_lock, false, 10_000).unwrap();
+        assert!(tracker.is_in_fluid(&wrapped_lock, water_tag));
+        assert!(tracker.is_eye_in_fluid(&wrapped_lock, water_tag));
+
+        // 3. Outside hull in Overworld ocean -> immersed!
+        let outside = sg.pose.local_to_world([0.5, 13.0, 0.5]);
+        let mut outer_ocean = OceanWorld {
+            bounds: Aabb::new(
+                Vec3::new(outside[0] - 0.3, outside[1], outside[2] - 0.3),
+                Vec3::new(outside[0] + 0.3, outside[1] + 1.8, outside[2] + 0.3),
+            ),
+            eye_y: outside[1] + 1.62,
+            world_has_ocean: true,
+            sections: [true; 8],
+        };
+        let mut wrapped_out = SubGridAwareFluidWorld::new(&mut outer_ocean, &query);
+        tracker.update(&mut wrapped_out, false, 10_000).unwrap();
+        assert!(tracker.is_in_fluid(&wrapped_out, water_tag));
+        assert!(tracker.is_eye_in_fluid(&wrapped_out, water_tag));
     }
 }

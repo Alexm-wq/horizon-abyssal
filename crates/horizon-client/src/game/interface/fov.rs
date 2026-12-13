@@ -187,6 +187,9 @@ impl Game<'_> {
     /// through the replaceable `fog_type`.
     pub(super) fn camera_fog_type(&self, camera: [f64; 3]) -> FogType {
         let (world, facts, near) = (&self.world, self.res.facts(), self.near_plane());
+        if let Some(subgrid_fog) = self.subgrid_camera_fog_type(camera, facts) {
+            return subgrid_fog;
+        }
         if !mod_api::__private::has_scoped_hook(mod_api::HookId::StateAtViewpoint) {
             return fog_type(world, facts, camera, &near, &|state, _| state);
         }

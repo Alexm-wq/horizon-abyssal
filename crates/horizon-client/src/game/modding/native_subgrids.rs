@@ -1143,8 +1143,7 @@ impl Game<'_> {
         if self.subgrids.store.is_empty() || !self.may_build() {
             return false;
         }
-        let alpha = self.subgrids.last_alpha;
-        let Some(hit) = self.pick_subgrid_closer_than_world(alpha) else {
+        let Some(hit) = self.pick_subgrid_closer_than_world(1.0) else {
             return false;
         };
         if self.remote.is_some() {
@@ -1186,21 +1185,29 @@ impl Game<'_> {
         if self.subgrids.store.is_empty() {
             return false;
         }
-        let alpha = self.subgrids.last_alpha;
-        let Some(hit) = self.pick_subgrid_closer_than_world(alpha) else {
+        let Some(hit) = self.pick_subgrid_closer_than_world(1.0) else {
             return false;
         };
         let held_places_block = self.held().is_some_and(|stack| {
-            self.pack
-                .assets
-                .registry
-                .default_state(&stack.item)
+            self.res
+                .items()
+                .get(&stack.item)
+                .and_then(|i| i.block)
+                .or_else(|| self.pack.assets.registry.default_state(&stack.item))
                 .is_some_and(|s| s.0 != 0)
+        });
+        let can_toggle_use = self.subgrids.store.get(hit.id).is_some_and(|sg| {
+            let cur = sg.get_block(hit.local_pos);
+            self.pack.assets.registry.state(cur).is_some_and(|desc| {
+                desc.properties.contains_key("open") || desc.properties.contains_key("powered")
+            })
         });
         let kind = if held_places_block && self.may_build() {
             InteractKind::Place
-        } else {
+        } else if can_toggle_use {
             InteractKind::Use
+        } else {
+            return false;
         };
         if self.remote.is_some() {
             let cursor = [
@@ -1301,7 +1308,13 @@ impl Game<'_> {
                 }
                 let place_state = self
                     .held()
-                    .and_then(|stack| self.pack.assets.registry.default_state(&stack.item))
+                    .and_then(|stack| {
+                        self.res
+                            .items()
+                            .get(&stack.item)
+                            .and_then(|i| i.block)
+                            .or_else(|| self.pack.assets.registry.default_state(&stack.item))
+                    })
                     .filter(|s| s.0 != 0);
                 let Some(place_state) = place_state else {
                     return false;
@@ -1709,9 +1722,23 @@ impl Game<'_> {
                 ..
             } => {
                 let dir = u8_to_direction(face);
-                self.as_guest(conn, |g| {
-                    g.apply_subgrid_block_interact(CoreSubGridId(id), kind, local_pos, dir, hand);
-                });
+                let acted = self
+                    .as_guest(conn, |g| {
+                        g.apply_subgrid_block_interact(
+                            CoreSubGridId(id),
+                            kind,
+                            local_pos,
+                            dir,
+                            hand,
+                        )
+                    })
+                    .unwrap_or(false);
+                if acted
+                    && let Some(gi) = self.guest_index(conn)
+                    && let Some(host) = self.lan.as_mut()
+                {
+                    host.hub.send_inventory(gi);
+                }
             }
             ActionMessage::RiderState {
                 id,

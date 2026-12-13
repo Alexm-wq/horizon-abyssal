@@ -960,9 +960,14 @@ struct SolidUncut {
 fn solid_uncut(in: TerrainOut) -> SolidUncut {
     let dx = dpdx(in.local);
     let dy = dpdy(in.local);
-    if faded(in.fade, in.local, dx, dy) { discard; }
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
+    if faded(in.fade, in.local, dx, dy) { discard; }
+    // Suppress Overworld cutout foliage (kelp, seagrass, coral fans) inside watertight SubGrid
+    // cabins without clipping opaque solid terrain (bit 15 = 1) or SubGrid blocks (is_world = 0).
+    if in.is_world > 0.5 && (in.layer & 0x8000u) == 0u && world_water_suppressed(in.cam_rel) {
+        discard;
+    }
     let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
     var color = texel * in.color;
     // terrain.fsh: the fade-in mixes toward the fog colour.

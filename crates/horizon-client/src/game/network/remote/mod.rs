@@ -2146,6 +2146,9 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
         self.0.remote_use_entity(Hand::Main)
     }
     fn use_block(&mut self) -> bool {
+        if self.0.try_use_subgrid_block() {
+            return true;
+        }
         self.0.remote_use_block(Hand::Main)
     }
     fn use_item(&mut self) {

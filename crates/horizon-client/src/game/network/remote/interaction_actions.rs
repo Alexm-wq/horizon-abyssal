@@ -119,6 +119,9 @@ impl Game<'_> {
             // a vehicle, frame, stand, painting, crystal, falling block or TNT it hurts: the
             // server decides; a mob is the one the held item's attack range must hold.
             self.remote_attack_entity(pick.id, pick.distance);
+        } else if !self.entity_targeted() && self.try_attack_subgrid_block() {
+            self.remote_swing_packet();
+            return true;
         } else if !self.entity_targeted()
             && let Some(hit) = self.pick()
         {

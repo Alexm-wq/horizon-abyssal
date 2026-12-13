@@ -185,6 +185,7 @@ impl Game<'_> {
         }
         self.save_level(wait)?;
         self.save_parked_levels(wait)?;
+        self.save_subgrids_to_disk();
         self.save_game_metadata()?;
         let _ = self.finish_player_autosaves(wait);
         self.native_world_saved(wait);

@@ -20,6 +20,7 @@ use horizon_protocol::{
         play,
     },
     passage_sync,
+    subgrid_sync,
 };
 use std::{
     collections::VecDeque,
@@ -1144,6 +1145,20 @@ impl Guest {
                 data,
             })),
             Err(e) => log::debug!("Horizon: passage sync not sent: {e}"),
+        }
+    }
+    /// Movable SubGrid snapshots, 20 Hz delta poses, section edits, and Moonpool dock updates
+    /// on `horizon:subgrid_sync` (Horizon clients only).
+    pub fn send_subgrid_sync(&self, message: &subgrid_sync::SyncMessage) {
+        if !(self.placed || self.held) || self.brand != "horizon" {
+            return;
+        }
+        match subgrid_sync::encode_sync(message) {
+            Ok(data) => self.send(&play::Clientbound::CustomPayload(CustomPayload {
+                channel: subgrid_sync::CHANNEL.into(),
+                data,
+            })),
+            Err(e) => log::debug!("Horizon: subgrid sync not sent: {e}"),
         }
     }
     /// [`Self::send`] of a `ChunksBiomes` whose body is `packet.encode()`, the same

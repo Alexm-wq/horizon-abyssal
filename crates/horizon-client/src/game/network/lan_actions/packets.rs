@@ -137,6 +137,11 @@ impl Game<'_> {
         {
             return self.guest_passage_cross(conn, &p.data);
         }
+        if let S::CustomPayload(p) = &packet
+            && p.channel == horizon_protocol::subgrid_sync::ACTION_CHANNEL
+        {
+            return self.guest_subgrid_action(conn, &p.data);
+        }
         let Some(host) = self.lan.as_ref() else {
             return;
         };

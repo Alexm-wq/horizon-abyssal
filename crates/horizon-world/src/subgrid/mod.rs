@@ -4,6 +4,8 @@
 pub mod collide;
 pub mod dock;
 pub mod dry_mask;
+pub mod persist;
+pub mod raycast;
 pub mod store;
 pub mod world_contact;
 

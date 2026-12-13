@@ -5,37 +5,61 @@
 
 use super::Game;
 use horizon_client::blocks::{BlockFacts, Fluid};
-use horizon_client::fast_hash::FxHashMap;
+use horizon_client::fast_hash::{FxHashMap, FxHashSet};
 use horizon_client::fog::FogType;
 use horizon_client::sprint::Keys;
 use horizon_client::world::World;
 use horizon_client_gameplay::rider_carry::{RiderCarryState, RiderTickOutcome};
 use horizon_client_gameplay::subgrid_collide::resolve_external_against_subgrids;
-use horizon_core::geometry::{Vec3 as CoreVec3, VoxelShape};
+use horizon_gameplay::dim::Dim;
+use horizon_core::geometry::{Direction, ShapeOp, Vec3 as CoreVec3, VoxelShape};
+use horizon_core::paletted::PalettedContainer;
 use horizon_core::position::BlockPos;
 use horizon_core::subgrid::{
-    MAX_SUBGRID_EXTENTS, SubGridId as CoreSubGridId, SubGridPose as CoreSubGridPose,
+    DryMask, MAX_SUBGRID_EXTENTS, SubGridId as CoreSubGridId, SubGridPose as CoreSubGridPose,
     quat_normalize, quat_rotate,
+};
+use horizon_protocol::packets::{configuration::CustomPayload, play::Serverbound as S};
+use horizon_protocol::subgrid_sync::{
+    self, ActionMessage, DryMaskPatch, InteractKind, SubGridPoseUpdate, SubGridSnapshot,
+    SyncMessage, WireSection, apply_pose_payload, build_pose_payload,
 };
 use horizon_world::block_collision::BlockCollisionRegistry;
 use horizon_world::collision_context::CollisionContext;
+use horizon_world::fluid::{FluidKind, FluidState};
 use horizon_world::registry::BlockStateId;
 use horizon_world::subgrid::{
-    SubGrid,
+    DEFAULT_SUBGRID_BLOCK_STRATEGY, SubGrid, SubGridSection,
     collide::SubGridShapeProvider,
     dock::{compute_docked_transforms, undock_with_release_velocity},
+    persist::{load_all_subgrids_from_dir, save_all_subgrids_in_dir},
+    raycast::{SubGridRayHit, SubGridRayShapeProvider, clip_subgrids},
+    section_and_index,
     store::SubGridStore,
     world_contact::{SolidWorldQuery, step_subgrid_world_contact},
 };
+use horizon_world::world_ray::{RayBlockMode, RayFluidMode};
 use mod_api::{
     DimensionKey, EntityRef, LevelRef, SubGridError, SubGridId, SubGridPose, SubGridRef,
     SubGridSpec, Vec3,
 };
+use std::path::{Path, PathBuf};
 
 /// Maximum simultaneous movable Sub-Grids per level.
 const MAX_SUBGRIDS_PER_LEVEL: usize = 64;
 
-/// World-level registry of active movable Sub-Grids, rider carry state, and GPU upload tracking.
+/// Pending rigid Moonpool dock/undock update to flush to LAN clients.
+#[derive(Clone, Copy)]
+struct PendingDockSync {
+    grid_id: CoreSubGridId,
+    entity_id: u32,
+    docked: bool,
+    local_pos: [f64; 3],
+    local_rot: [f32; 4],
+    lock_rotation: bool,
+}
+
+/// World-level registry of active movable Sub-Grids, rider carry state, LAN sync, and GPU tracking.
 #[derive(Default)]
 pub(crate) struct SubGrids {
     pub(crate) store: SubGridStore,
@@ -53,6 +77,22 @@ pub(crate) struct SubGrids {
     pub(crate) last_rider_yaw_delta: f32,
     /// Local-frame vertical velocity (blocks/tick) while riding a SubGrid.
     pub(crate) rider_vertical_vel: f64,
+    /// Monotonic tick counter driving 1 Hz keyframe / 19 Hz delta poses (~0.55 KB/s).
+    sync_tick: u32,
+    /// Per LAN guest connection ID: which SubGrid IDs have already received a full `Create` snapshot.
+    guest_known: FxHashMap<u32, FxHashSet<CoreSubGridId>>,
+    /// Server-side last keyframe world position per SubGrid for 25-byte delta pose encoding.
+    tx_keyframes: FxHashMap<CoreSubGridId, [f64; 3]>,
+    /// Client-side last keyframe world position per SubGrid for 25-byte delta pose decoding.
+    rx_keyframes: FxHashMap<CoreSubGridId, [f64; 3]>,
+    /// Sparse block edits pending `SectionDelta` broadcast: `(grid_id, sec_coord) -> [(idx, state)]`.
+    pending_edits: FxHashMap<(CoreSubGridId, [i32; 3]), Vec<(u16, u32)>>,
+    /// SubGrid IDs whose `DryMask` changed (e.g. airlock override) and need a `SectionDelta` dry patch.
+    pending_dry_sync: FxHashSet<CoreSubGridId>,
+    /// Queued Moonpool `DockSync` messages.
+    pending_docks: Vec<PendingDockSync>,
+    /// Queued SubGrid `Remove` messages for LAN guests.
+    pending_lan_removals: Vec<CoreSubGridId>,
 }
 
 impl SubGrids {
@@ -71,7 +111,14 @@ impl SubGrids {
             self.owners.remove(&id);
             self.store.remove(id);
             self.uploaded_versions.remove(&id);
+            self.tx_keyframes.remove(&id);
+            self.rx_keyframes.remove(&id);
+            self.pending_dry_sync.remove(&id);
             self.pending_gpu_removals.push(id);
+            self.pending_lan_removals.push(id);
+            for known in self.guest_known.values_mut() {
+                known.remove(&id);
+            }
         }
     }
 
@@ -86,10 +133,177 @@ impl SubGrids {
         self.rider_carry.clear();
         self.last_rider_yaw_delta = 0.0;
         self.rider_vertical_vel = 0.0;
+        self.sync_tick = 0;
+        self.guest_known.clear();
+        self.tx_keyframes.clear();
+        self.rx_keyframes.clear();
+        self.pending_edits.clear();
+        self.pending_dry_sync.clear();
+        self.pending_docks.clear();
+        self.pending_lan_removals.clear();
     }
 
     fn count_in_dimension(&self, key: DimensionKey) -> usize {
         self.owners.values().filter(|&&dim| dim == key).count()
+    }
+}
+
+/// [`SubGridRayShapeProvider`] backed by Horizon's exact [`BlockCollisionRegistry`] + [`BlockFacts`].
+struct RegistrySubGridRayShapes<'a> {
+    collision: &'a BlockCollisionRegistry<'a>,
+    facts: &'a BlockFacts,
+}
+
+impl SubGridRayShapeProvider for RegistrySubGridRayShapes<'_> {
+    fn fluid_state(&self, state: BlockStateId) -> FluidState {
+        match self.facts.get(state).fluid {
+            Fluid::Water => FluidState::WATER,
+            Fluid::Lava => FluidState::new(FluidKind::Lava, 8, false),
+            Fluid::None | Fluid::Modded => FluidState::EMPTY,
+        }
+    }
+
+    fn block_shape(
+        &self,
+        state: BlockStateId,
+        _pos: BlockPos,
+        _mode: RayBlockMode,
+    ) -> VoxelShape {
+        if state.0 == 0 || self.facts.is_air(state) {
+            return VoxelShape::empty();
+        }
+        let info = self.facts.get(state);
+        if info.fluid != Fluid::None && !info.waterlogged && !info.full_collision {
+            return VoxelShape::empty();
+        }
+        if let Ok(Some(shape)) = self.collision.cached_shapes().cached_shape(state) {
+            return shape.clone();
+        }
+        if !info.outline.is_empty() {
+            let mut shape = VoxelShape::empty();
+            for b in info.outline.iter() {
+                let aabb = horizon_core::geometry::Aabb::new(
+                    CoreVec3::new(b[0], b[1], b[2]),
+                    CoreVec3::new(b[3], b[4], b[5]),
+                );
+                if let Ok(part) = VoxelShape::from_box(aabb)
+                    && let Ok(joined) = shape.join_unoptimized(&part, ShapeOp::OR)
+                {
+                    shape = joined;
+                }
+            }
+            return shape;
+        }
+        VoxelShape::block()
+    }
+
+    fn interaction_shape(&self, state: BlockStateId, _pos: BlockPos) -> VoxelShape {
+        self.collision
+            .cached_shapes()
+            .interaction_shape(state)
+            .cloned()
+            .unwrap_or_else(VoxelShape::empty)
+    }
+
+    fn fluid_shape(&self, fluid: FluidState, _pos: BlockPos) -> VoxelShape {
+        if fluid.kind() == FluidKind::Empty {
+            VoxelShape::empty()
+        } else {
+            VoxelShape::block()
+        }
+    }
+}
+
+/// Resolve the per-dimension SubGrid save directory under `world_root` (`<world>/subgrids/`
+/// for Overworld, `DIM-1/subgrids/` for Nether, `DIM1/subgrids/` for End, or
+/// `dimensions/<ns>/<path>/subgrids/` for custom dimensions).
+fn subgrid_save_dir(world_root: &Path, dimension: &str) -> PathBuf {
+    match dimension {
+        "minecraft:overworld" => world_root.join("subgrids"),
+        "minecraft:the_nether" => world_root.join("DIM-1").join("subgrids"),
+        "minecraft:the_end" => world_root.join("DIM1").join("subgrids"),
+        other => {
+            let (ns, path) = other.split_once(':').unwrap_or(("minecraft", other));
+            world_root
+                .join("dimensions")
+                .join(ns)
+                .join(path)
+                .join("subgrids")
+        }
+    }
+}
+
+fn direction_to_u8(dir: Direction) -> u8 {
+    match dir {
+        Direction::Down => 0,
+        Direction::Up => 1,
+        Direction::North => 2,
+        Direction::South => 3,
+        Direction::West => 4,
+        Direction::East => 5,
+    }
+}
+
+fn u8_to_direction(v: u8) -> Direction {
+    match v {
+        0 => Direction::Down,
+        1 => Direction::Up,
+        2 => Direction::North,
+        3 => Direction::South,
+        4 => Direction::West,
+        _ => Direction::East,
+    }
+}
+
+fn snapshot_from_subgrid(sg: &SubGrid) -> SubGridSnapshot {
+    let mut sec_keys: Vec<[i32; 3]> = sg.sections.keys().copied().collect();
+    sec_keys.sort_unstable();
+    let sections = sec_keys
+        .into_iter()
+        .map(|coord| {
+            let sec = &sg.sections[&coord];
+            let (bits, palette, words) = sec.blocks.to_wire();
+            WireSection {
+                coord,
+                bits,
+                palette,
+                words: words.to_vec(),
+                block_light: sec.block_light.to_vec(),
+                sky_light: sec.sky_light.to_vec(),
+            }
+        })
+        .collect();
+    SubGridSnapshot {
+        id: sg.id.raw(),
+        dimension: sg.dimension.clone(),
+        pivot: sg.pose.pivot,
+        pos: sg.pose.pos,
+        rot: [
+            sg.pose.rot[0] as f32,
+            sg.pose.rot[1] as f32,
+            sg.pose.rot[2] as f32,
+            sg.pose.rot[3] as f32,
+        ],
+        vel: [
+            sg.pose.vel[0] as f32,
+            sg.pose.vel[1] as f32,
+            sg.pose.vel[2] as f32,
+        ],
+        ang_vel: [
+            sg.pose.ang_vel[0] as f32,
+            sg.pose.ang_vel[1] as f32,
+            sg.pose.ang_vel[2] as f32,
+        ],
+        local_min: sg.local_min,
+        local_max: sg.local_max,
+        max_extents: sg.max_extents,
+        watertight: sg.watertight,
+        collide_world: sg.collide_world,
+        sky_scale: sg.ambient_sky_scale,
+        sections,
+        dry_local_min: sg.dry_mask.local_min,
+        dry_dims: sg.dry_mask.dims,
+        dry_bytes: sg.dry_mask.to_le_bytes(),
     }
 }
 
@@ -387,10 +601,20 @@ impl Game<'_> {
         local: [i32; 3],
         state: BlockStateId,
     ) -> Result<bool, SubGridError> {
+        let core_id = CoreSubGridId(sub_grid.id().raw());
         let sg = self.resolve_subgrid_mut(sub_grid)?;
         let old = sg
             .set_block(local, state)
             .map_err(|_| SubGridError::OutOfBounds)?;
+        if old != state {
+            let (sec, idx) = section_and_index(local);
+            self.subgrids
+                .pending_edits
+                .entry((core_id, sec))
+                .or_default()
+                .push((idx as u16, state.0));
+            self.subgrids.pending_dry_sync.insert(core_id);
+        }
         Ok(old != state)
     }
 
@@ -401,8 +625,10 @@ impl Game<'_> {
         local: [i32; 3],
         dry: Option<bool>,
     ) -> Result<(), SubGridError> {
+        let core_id = CoreSubGridId(sub_grid.id().raw());
         let sg = self.resolve_subgrid_mut(sub_grid)?;
         sg.set_dry_cell_override(local, dry);
+        self.subgrids.pending_dry_sync.insert(core_id);
         Ok(())
     }
 
@@ -424,8 +650,17 @@ impl Game<'_> {
         if eid == 0 {
             return Err(SubGridError::InvalidEntity);
         }
+        let core_id = CoreSubGridId(sub_grid.id().raw());
         let sg = self.resolve_subgrid_mut(sub_grid)?;
         sg.dock_entity(u64::from(eid), lp, lr, lock_rotation);
+        self.subgrids.pending_docks.push(PendingDockSync {
+            grid_id: core_id,
+            entity_id: eid,
+            docked: true,
+            local_pos: lp,
+            local_rot: [lr[0] as f32, lr[1] as f32, lr[2] as f32, lr[3] as f32],
+            lock_rotation,
+        });
         Ok(())
     }
 
@@ -436,6 +671,7 @@ impl Game<'_> {
         entity: EntityRef,
     ) -> bool {
         let eid = entity.id();
+        let core_id = CoreSubGridId(sub_grid.id().raw());
         let release = match self.resolve_subgrid_mut(sub_grid) {
             Ok(sg) => undock_with_release_velocity(sg, u64::from(eid)),
             Err(_) => return false,
@@ -443,6 +679,14 @@ impl Game<'_> {
         let Some(release) = release else {
             return false;
         };
+        self.subgrids.pending_docks.push(PendingDockSync {
+            grid_id: core_id,
+            entity_id: eid,
+            docked: false,
+            local_pos: [0.0; 3],
+            local_rot: [0.0, 0.0, 0.0, 1.0],
+            lock_rotation: false,
+        });
         if let Some(mob) = self.mobs.iter_mut().find(|m| !m.removed && m.id == eid) {
             let (yaw, pitch) = quat_to_minecraft_yaw_pitch(release.world_rot);
             mob.position = CoreVec3::new(
@@ -480,7 +724,14 @@ impl Game<'_> {
         self.subgrids.owners.remove(&core_id);
         self.subgrids.store.remove(core_id);
         self.subgrids.uploaded_versions.remove(&core_id);
+        self.subgrids.tx_keyframes.remove(&core_id);
+        self.subgrids.rx_keyframes.remove(&core_id);
+        self.subgrids.pending_dry_sync.remove(&core_id);
         self.subgrids.pending_gpu_removals.push(core_id);
+        self.subgrids.pending_lan_removals.push(core_id);
+        for known in self.subgrids.guest_known.values_mut() {
+            known.remove(&core_id);
+        }
         true
     }
 
@@ -800,6 +1051,734 @@ impl Game<'_> {
             self.subgrids.last_rider_yaw_delta
         } else {
             0.0
+        }
+    }
+
+    /// Dual-space crosshair raycast against all movable SubGrids in the active dimension,
+    /// returning the hit ONLY when it is strictly closer than any Overworld block hit.
+    pub(in crate::game) fn pick_subgrid_closer_than_world(
+        &self,
+        alpha: f64,
+    ) -> Option<SubGridRayHit> {
+        if self.subgrids.store.is_empty() {
+            return None;
+        }
+        let (origin, dir) = self.aim()?;
+        let reach = self.block_reach;
+        let end = [
+            origin[0] + dir[0] * reach,
+            origin[1] + dir[1] * reach,
+            origin[2] + dir[2] * reach,
+        ];
+        let shapes = RegistrySubGridRayShapes {
+            collision: self.collision,
+            facts: self.res.facts(),
+        };
+        let sg_hit = clip_subgrids(
+            &self.subgrids.store,
+            self.dim.id(),
+            &shapes,
+            origin,
+            end,
+            alpha,
+            RayBlockMode::Outline,
+            RayFluidMode::None,
+            256,
+        )?;
+        let sg_dist = sg_hit.t * reach;
+        if let Some(world_hit) = self.pick() {
+            let d = [
+                world_hit.point[0] - origin[0],
+                world_hit.point[1] - origin[1],
+                world_hit.point[2] - origin[2],
+            ];
+            let world_dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if world_dist <= sg_dist {
+                return None;
+            }
+        }
+        Some(sg_hit)
+    }
+
+    /// Transform the hit SubGrid block's local outline wireframe edges into world space at
+    /// `alpha` so both native `vs_line` and resource-pack `CoreLines` draw a rotated 3D box!
+    pub(in crate::game) fn subgrid_outline_edges(
+        &self,
+        hit: &SubGridRayHit,
+        alpha: f64,
+    ) -> Vec<[f64; 6]> {
+        let Some(sg) = self.subgrids.store.get(hit.id) else {
+            return Vec::new();
+        };
+        let state = sg.get_block(hit.local_pos);
+        let facts = self.res.facts().get(state);
+        let p = hit.local_pos.map(f64::from);
+        let transform_edge = |e: &[f64; 6]| -> [f64; 6] {
+            let a = sg
+                .pose
+                .local_to_world_interpolated(alpha, [p[0] + e[0], p[1] + e[1], p[2] + e[2]]);
+            let b = sg
+                .pose
+                .local_to_world_interpolated(alpha, [p[0] + e[3], p[1] + e[4], p[2] + e[5]]);
+            [a[0], a[1], a[2], b[0], b[1], b[2]]
+        };
+        if let Some(edges) = self
+            .collision
+            .cached_shapes()
+            .context_outline_edges(state, self.outline_context_kind())
+        {
+            return edges.iter().map(transform_edge).collect();
+        }
+        if !facts.outline_edges.is_empty() {
+            return facts.outline_edges.iter().map(transform_edge).collect();
+        }
+        horizon_client::blocks::cube_edges()
+            .iter()
+            .map(transform_edge)
+            .collect()
+    }
+
+    /// Handle a left-click break against a rotated SubGrid block (local or remote client).
+    pub(in crate::game) fn try_attack_subgrid_block(&mut self) -> bool {
+        if self.subgrids.store.is_empty() || !self.may_build() {
+            return false;
+        }
+        let alpha = self.subgrids.last_alpha;
+        let Some(hit) = self.pick_subgrid_closer_than_world(alpha) else {
+            return false;
+        };
+        if self.remote.is_some() {
+            let cursor = [
+                ((hit.local_hit[0] - f64::from(hit.local_pos[0])).clamp(0.0, 1.0) * 255.0) as u8,
+                ((hit.local_hit[1] - f64::from(hit.local_pos[1])).clamp(0.0, 1.0) * 255.0) as u8,
+                ((hit.local_hit[2] - f64::from(hit.local_pos[2])).clamp(0.0, 1.0) * 255.0) as u8,
+            ];
+            let data = subgrid_sync::encode_action(&ActionMessage::BlockInteract {
+                id: hit.id.raw(),
+                kind: InteractKind::Break,
+                local_pos: hit.local_pos,
+                face: direction_to_u8(hit.face),
+                hand: 0,
+                cursor,
+            });
+            self.send(S::CustomPayload(CustomPayload {
+                channel: subgrid_sync::ACTION_CHANNEL.into(),
+                data,
+            }));
+            self.swing_arm();
+            return true;
+        }
+        let acted = self.apply_subgrid_block_interact(
+            hit.id,
+            InteractKind::Break,
+            hit.local_pos,
+            hit.face,
+            0,
+        );
+        if acted {
+            self.swing_arm();
+        }
+        acted
+    }
+
+    /// Handle a right-click use or block placement against a rotated SubGrid block.
+    pub(in crate::game) fn try_use_subgrid_block(&mut self) -> bool {
+        if self.subgrids.store.is_empty() {
+            return false;
+        }
+        let alpha = self.subgrids.last_alpha;
+        let Some(hit) = self.pick_subgrid_closer_than_world(alpha) else {
+            return false;
+        };
+        let held_places_block = self.held().is_some_and(|stack| {
+            self.pack
+                .assets
+                .registry
+                .default_state(&stack.item)
+                .is_some_and(|s| s.0 != 0)
+        });
+        let kind = if held_places_block && self.may_build() {
+            InteractKind::Place
+        } else {
+            InteractKind::Use
+        };
+        if self.remote.is_some() {
+            let cursor = [
+                ((hit.local_hit[0] - f64::from(hit.local_pos[0])).clamp(0.0, 1.0) * 255.0) as u8,
+                ((hit.local_hit[1] - f64::from(hit.local_pos[1])).clamp(0.0, 1.0) * 255.0) as u8,
+                ((hit.local_hit[2] - f64::from(hit.local_pos[2])).clamp(0.0, 1.0) * 255.0) as u8,
+            ];
+            let data = subgrid_sync::encode_action(&ActionMessage::BlockInteract {
+                id: hit.id.raw(),
+                kind,
+                local_pos: hit.local_pos,
+                face: direction_to_u8(hit.face),
+                hand: 0,
+                cursor,
+            });
+            self.send(S::CustomPayload(CustomPayload {
+                channel: subgrid_sync::ACTION_CHANNEL.into(),
+                data,
+            }));
+            self.swing_arm();
+            return true;
+        }
+        let acted = self.apply_subgrid_block_interact(hit.id, kind, hit.local_pos, hit.face, 0);
+        if acted {
+            self.swing_arm();
+        }
+        acted
+    }
+
+    /// Authoritatively validate world-space reach and execute a Break / Place / Use action on a
+    /// SubGrid block, triggering incremental `16^3` remeshing, local relighting, `DryMask`
+    /// update, and `SectionDelta` LAN broadcast.
+    fn apply_subgrid_block_interact(
+        &mut self,
+        id: CoreSubGridId,
+        kind: InteractKind,
+        local_pos: [i32; 3],
+        face: Direction,
+        _hand: u8,
+    ) -> bool {
+        let Some(eye) = self.eye_position() else {
+            return false;
+        };
+        let reach_limit = self.block_reach + 1.5;
+        let world_center = {
+            let Some(sg) = self.subgrids.store.get(id) else {
+                return false;
+            };
+            if sg.dimension != self.dim.id() {
+                return false;
+            }
+            let wc = sg.pose.local_to_world([
+                f64::from(local_pos[0]) + 0.5,
+                f64::from(local_pos[1]) + 0.5,
+                f64::from(local_pos[2]) + 0.5,
+            ]);
+            let d = [wc[0] - eye[0], wc[1] - eye[1], wc[2] - eye[2]];
+            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > reach_limit * reach_limit {
+                return false;
+            }
+            wc
+        };
+
+        match kind {
+            InteractKind::Break => {
+                if !self.may_build() {
+                    return false;
+                }
+                let old_state = {
+                    let Some(sg) = self.subgrids.store.get_mut(id) else {
+                        return false;
+                    };
+                    let cur = sg.get_block(local_pos);
+                    if cur.0 == 0 {
+                        return false;
+                    }
+                    if sg.set_block(local_pos, BlockStateId(0)).is_err() {
+                        return false;
+                    }
+                    cur
+                };
+                let (sec, idx) = section_and_index(local_pos);
+                self.subgrids
+                    .pending_edits
+                    .entry((id, sec))
+                    .or_default()
+                    .push((idx as u16, 0));
+                self.subgrids.pending_dry_sync.insert(id);
+                let sound = self.res.facts().get(old_state).sounds.break_sound.clone();
+                if !sound.is_empty() {
+                    self.audio.play(&sound, Some(world_center), 1.0, 0.8);
+                }
+                true
+            }
+            InteractKind::Place => {
+                if !self.may_build() {
+                    return false;
+                }
+                let place_state = self
+                    .held()
+                    .and_then(|stack| self.pack.assets.registry.default_state(&stack.item))
+                    .filter(|s| s.0 != 0);
+                let Some(place_state) = place_state else {
+                    return false;
+                };
+                let n = face.normal();
+                let target = [local_pos[0] + n[0], local_pos[1] + n[1], local_pos[2] + n[2]];
+                let placed = {
+                    let Some(sg) = self.subgrids.store.get_mut(id) else {
+                        return false;
+                    };
+                    let existing = sg.get_block(target);
+                    if existing.0 != 0 && self.res.facts().get(existing).fluid == Fluid::None {
+                        return false;
+                    }
+                    sg.set_block(target, place_state).is_ok()
+                };
+                if !placed {
+                    return false;
+                }
+                if !self.creative
+                    && let Some(slot) = self.inventory.get_mut(self.selected)
+                    && let Some(stack) = slot.as_mut()
+                {
+                    if stack.count > 1 {
+                        stack.count -= 1;
+                    } else {
+                        *slot = None;
+                    }
+                }
+                let (sec, idx) = section_and_index(target);
+                self.subgrids
+                    .pending_edits
+                    .entry((id, sec))
+                    .or_default()
+                    .push((idx as u16, place_state.0));
+                self.subgrids.pending_dry_sync.insert(id);
+                let sound = self.res.facts().get(place_state).sounds.place.clone();
+                if !sound.is_empty() {
+                    self.audio.play(&sound, Some(world_center), 1.0, 0.8);
+                }
+                true
+            }
+            InteractKind::Use => {
+                // Toggle open/powered states on doors, trapdoors, hatches, and levers if present.
+                let cur = match self.subgrids.store.get(id) {
+                    Some(sg) => sg.get_block(local_pos),
+                    None => return false,
+                };
+                let toggled = self.pack.assets.registry.state(cur).and_then(|desc| {
+                    let (prop, next_val) = if let Some(v) = desc.properties.get("open") {
+                        ("open", if v == "true" { "false" } else { "true" })
+                    } else if let Some(v) = desc.properties.get("powered") {
+                        ("powered", if v == "true" { "false" } else { "true" })
+                    } else {
+                        return None;
+                    };
+                    let mut next = desc.clone();
+                    next.properties.insert(prop.to_owned(), next_val.to_owned());
+                    self.pack.assets.registry.id(&next)
+                });
+                if let Some(next_state) = toggled
+                    && let Some(sg) = self.subgrids.store.get_mut(id)
+                    && sg.set_block(local_pos, next_state).is_ok()
+                {
+                    let (sec, idx) = section_and_index(local_pos);
+                    self.subgrids
+                        .pending_edits
+                        .entry((id, sec))
+                        .or_default()
+                        .push((idx as u16, next_state.0));
+                    self.subgrids.pending_dry_sync.insert(id);
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    /// Server-side 20 Hz LAN synchronization (`horizon:subgrid_sync`):
+    /// sends `Create` to newly joined guests, `Remove` for destroyed grids, `SectionDelta` for
+    /// sparse edits / airlock `DryMask` changes, `DockSync` for Moonpool clamps, and compact
+    /// `~0.55 KB/s` keyframe+delta `Pose` packets!
+    pub(in crate::game) fn flush_subgrids_lan(&mut self) {
+        let Some(host) = self.lan.as_ref() else {
+            self.subgrids.pending_edits.clear();
+            self.subgrids.pending_dry_sync.clear();
+            self.subgrids.pending_docks.clear();
+            self.subgrids.pending_lan_removals.clear();
+            return;
+        };
+        if host.hub.guests.is_empty() {
+            self.subgrids.guest_known.clear();
+            self.subgrids.pending_edits.clear();
+            self.subgrids.pending_dry_sync.clear();
+            self.subgrids.pending_docks.clear();
+            self.subgrids.pending_lan_removals.clear();
+            return;
+        }
+        let active_conns: FxHashSet<u32> = host.hub.guests.iter().map(|g| g.conn).collect();
+        self.subgrids
+            .guest_known
+            .retain(|conn, _| active_conns.contains(conn));
+
+        // 1. Broadcast removals.
+        for id in self.subgrids.pending_lan_removals.drain(..) {
+            let msg = SyncMessage::Remove { id: id.raw() };
+            for g in host.hub.guests.iter() {
+                g.send_subgrid_sync(&msg);
+            }
+        }
+
+        // 2. Ensure every guest in a SubGrid's dimension has received its `Create` snapshot.
+        let active_dim = self.dim.id();
+        for sg in self.subgrids.store.in_dimension(active_dim) {
+            let mut snap_cache: Option<SyncMessage> = None;
+            for g in host.hub.guests.iter() {
+                if g.dimension.as_str() != sg.dimension {
+                    continue;
+                }
+                let known = self.subgrids.guest_known.entry(g.conn).or_default();
+                if known.insert(sg.id) {
+                    let msg = snap_cache.get_or_insert_with(|| {
+                        SyncMessage::Create(Box::new(snapshot_from_subgrid(sg)))
+                    });
+                    g.send_subgrid_sync(msg);
+                }
+            }
+        }
+
+        // 3. Flush sparse `SectionDelta` edits + optional `DryMask` patch.
+        let mut dry_synced: FxHashSet<CoreSubGridId> = FxHashSet::default();
+        for ((grid_id, sec), edits) in self.subgrids.pending_edits.drain() {
+            let Some(sg) = self.subgrids.store.get(grid_id) else {
+                continue;
+            };
+            let include_dry =
+                self.subgrids.pending_dry_sync.contains(&grid_id) && dry_synced.insert(grid_id);
+            let dry_patch = include_dry.then(|| DryMaskPatch {
+                local_min: sg.dry_mask.local_min,
+                dims: sg.dry_mask.dims,
+                bytes: sg.dry_mask.to_le_bytes(),
+            });
+            let msg = SyncMessage::SectionDelta {
+                id: grid_id.raw(),
+                section: sec,
+                edits,
+                dry_patch,
+            };
+            for g in host.hub.guests.iter() {
+                if g.dimension.as_str() == sg.dimension {
+                    g.send_subgrid_sync(&msg);
+                }
+            }
+        }
+        // Flush any dry-only overrides (e.g. open outer hatch override with no block edit).
+        for grid_id in self.subgrids.pending_dry_sync.drain() {
+            if dry_synced.contains(&grid_id) {
+                continue;
+            }
+            let Some(sg) = self.subgrids.store.get(grid_id) else {
+                continue;
+            };
+            let msg = SyncMessage::SectionDelta {
+                id: grid_id.raw(),
+                section: [0; 3],
+                edits: Vec::new(),
+                dry_patch: Some(DryMaskPatch {
+                    local_min: sg.dry_mask.local_min,
+                    dims: sg.dry_mask.dims,
+                    bytes: sg.dry_mask.to_le_bytes(),
+                }),
+            };
+            for g in host.hub.guests.iter() {
+                if g.dimension.as_str() == sg.dimension {
+                    g.send_subgrid_sync(&msg);
+                }
+            }
+        }
+
+        // 4. Flush Moonpool `DockSync` messages.
+        for dock in self.subgrids.pending_docks.drain(..) {
+            let Some(sg) = self.subgrids.store.get(dock.grid_id) else {
+                continue;
+            };
+            let msg = SyncMessage::DockSync {
+                id: dock.grid_id.raw(),
+                entity_id: dock.entity_id,
+                docked: dock.docked,
+                local_pos: dock.local_pos,
+                local_rot: dock.local_rot,
+                lock_rotation: dock.lock_rotation,
+            };
+            for g in host.hub.guests.iter() {
+                if g.dimension.as_str() == sg.dimension {
+                    g.send_subgrid_sync(&msg);
+                }
+            }
+        }
+
+        // 5. Broadcast 20 Hz pose updates (keyframe every 20th tick / 1 Hz, 25 B delta otherwise!).
+        let tick = self.subgrids.sync_tick;
+        self.subgrids.sync_tick = self.subgrids.sync_tick.wrapping_add(1);
+        let force_keyframe = tick.is_multiple_of(20);
+        for sg in self.subgrids.store.in_dimension(active_dim) {
+            let prev_kf = self.subgrids.tx_keyframes.get(&sg.id).copied();
+            let (payload, new_kf) = build_pose_payload(&sg.pose, prev_kf, force_keyframe);
+            if let Some(kf) = new_kf {
+                self.subgrids.tx_keyframes.insert(sg.id, kf);
+            }
+            let msg = SyncMessage::Pose(SubGridPoseUpdate {
+                id: sg.id.raw(),
+                tick,
+                payload,
+                sky_scale: force_keyframe.then_some(sg.ambient_sky_scale),
+            });
+            for g in host.hub.guests.iter() {
+                if g.dimension.as_str() == sg.dimension {
+                    g.send_subgrid_sync(&msg);
+                }
+            }
+        }
+    }
+
+    /// Client-side handler for `horizon:subgrid_sync` payloads from the server.
+    pub(in crate::game) fn remote_subgrid_sync(&mut self, data: &[u8]) {
+        let msg = match subgrid_sync::decode_sync(data) {
+            Ok(m) => m,
+            Err(e) => {
+                log::debug!("Horizon: bad subgrid_sync payload: {e}");
+                return;
+            }
+        };
+        match msg {
+            SyncMessage::Create(snap) => {
+                let core_id = CoreSubGridId(snap.id);
+                let mut pose = CoreSubGridPose::at(
+                    snap.pos,
+                    quat_normalize([
+                        f64::from(snap.rot[0]),
+                        f64::from(snap.rot[1]),
+                        f64::from(snap.rot[2]),
+                        f64::from(snap.rot[3]),
+                    ]),
+                    snap.pivot,
+                );
+                pose.vel = [
+                    f64::from(snap.vel[0]),
+                    f64::from(snap.vel[1]),
+                    f64::from(snap.vel[2]),
+                ];
+                pose.ang_vel = [
+                    f64::from(snap.ang_vel[0]),
+                    f64::from(snap.ang_vel[1]),
+                    f64::from(snap.ang_vel[2]),
+                ];
+                let mut sg = SubGrid::new(
+                    core_id,
+                    snap.dimension.clone(),
+                    pose,
+                    snap.max_extents,
+                    snap.watertight,
+                    snap.collide_world,
+                );
+                sg.ambient_sky_scale = snap.sky_scale;
+                for ws in snap.sections {
+                    if let Ok(blocks) = PalettedContainer::from_wire(
+                        DEFAULT_SUBGRID_BLOCK_STRATEGY,
+                        ws.bits,
+                        ws.palette,
+                        ws.words,
+                    ) {
+                        let mut section = SubGridSection::from_blocks(blocks);
+                        if ws.block_light.len() == 2048 {
+                            section.block_light.copy_from_slice(&ws.block_light);
+                        }
+                        if ws.sky_light.len() == 2048 {
+                            section.sky_light.copy_from_slice(&ws.sky_light);
+                        }
+                        sg.sections.insert(ws.coord, section);
+                        sg.dirty_sections.insert(ws.coord);
+                    }
+                }
+                sg.recompute_bounds();
+                if let Some(mask) =
+                    DryMask::from_le_bytes(snap.dry_local_min, snap.dry_dims, &snap.dry_bytes)
+                {
+                    sg.dry_mask = mask;
+                    sg.dry_dirty = false;
+                } else {
+                    sg.dry_dirty = sg.has_blocks;
+                }
+                sg.light_dirty = false;
+                self.subgrids.uploaded_versions.remove(&core_id);
+                self.subgrids.rx_keyframes.insert(core_id, snap.pos);
+                let dim_key = Dim::from_id(&snap.dimension).key();
+                self.subgrids.owners.insert(core_id, dim_key);
+                self.subgrids.store.insert(sg);
+            }
+            SyncMessage::Pose(u) => {
+                let core_id = CoreSubGridId(u.id);
+                let Some(sg) = self.subgrids.store.get_mut(core_id) else {
+                    return;
+                };
+                let kf = self
+                    .subgrids
+                    .rx_keyframes
+                    .entry(core_id)
+                    .or_insert(sg.pose.pos);
+                let (pos, rot, vel, ang_vel) = apply_pose_payload(u.payload, kf);
+                sg.pose.set_target(pos, rot);
+                sg.pose.vel = vel;
+                sg.pose.ang_vel = ang_vel;
+                if let Some(sky) = u.sky_scale {
+                    sg.ambient_sky_scale = sky;
+                }
+            }
+            SyncMessage::SectionDelta {
+                id,
+                section,
+                edits,
+                dry_patch,
+            } => {
+                let core_id = CoreSubGridId(id);
+                let Some(sg) = self.subgrids.store.get_mut(core_id) else {
+                    return;
+                };
+                let bx = section[0] << 4;
+                let by = section[1] << 4;
+                let bz = section[2] << 4;
+                for (idx, state) in edits {
+                    let lx = bx + i32::from(idx & 15);
+                    let lz = bz + i32::from((idx >> 4) & 15);
+                    let ly = by + i32::from((idx >> 8) & 15);
+                    let _ = sg.set_block([lx, ly, lz], BlockStateId(state));
+                }
+                if let Some(patch) = dry_patch
+                    && let Some(mask) =
+                        DryMask::from_le_bytes(patch.local_min, patch.dims, &patch.bytes)
+                {
+                    sg.dry_mask = mask;
+                    sg.dry_dirty = false;
+                    sg.version = sg.version.wrapping_add(1);
+                }
+            }
+            SyncMessage::DockSync {
+                id,
+                entity_id,
+                docked,
+                local_pos,
+                local_rot,
+                lock_rotation,
+            } => {
+                let core_id = CoreSubGridId(id);
+                let Some(sg) = self.subgrids.store.get_mut(core_id) else {
+                    return;
+                };
+                if docked {
+                    sg.dock_entity(
+                        u64::from(entity_id),
+                        local_pos,
+                        [
+                            f64::from(local_rot[0]),
+                            f64::from(local_rot[1]),
+                            f64::from(local_rot[2]),
+                            f64::from(local_rot[3]),
+                        ],
+                        lock_rotation,
+                    );
+                } else {
+                    sg.undock_entity(u64::from(entity_id));
+                }
+            }
+            SyncMessage::Remove { id } => {
+                let core_id = CoreSubGridId(id);
+                if self.subgrids.rider_carry.attached_id() == Some(core_id) {
+                    self.subgrids.rider_carry.clear();
+                    self.subgrids.last_rider_yaw_delta = 0.0;
+                    self.subgrids.rider_vertical_vel = 0.0;
+                }
+                self.subgrids.owners.remove(&core_id);
+                self.subgrids.store.remove(core_id);
+                self.subgrids.uploaded_versions.remove(&core_id);
+                self.subgrids.rx_keyframes.remove(&core_id);
+                self.subgrids.pending_gpu_removals.push(core_id);
+            }
+        }
+    }
+
+    /// Server-side handler for `horizon:subgrid_action` payloads sent by LAN guests.
+    pub(in crate::game) fn guest_subgrid_action(&mut self, conn: u32, data: &[u8]) {
+        let msg = match subgrid_sync::decode_action(data) {
+            Ok(m) => m,
+            Err(e) => {
+                log::debug!("Horizon: bad subgrid_action payload from conn {conn}: {e}");
+                return;
+            }
+        };
+        match msg {
+            ActionMessage::BlockInteract {
+                id,
+                kind,
+                local_pos,
+                face,
+                hand,
+                ..
+            } => {
+                let dir = u8_to_direction(face);
+                self.as_guest(conn, |g| {
+                    g.apply_subgrid_block_interact(CoreSubGridId(id), kind, local_pos, dir, hand);
+                });
+            }
+            ActionMessage::RiderState {
+                id,
+                local_pos,
+                yaw,
+                pitch,
+                ..
+            } => {
+                let world_pos = self
+                    .subgrids
+                    .store
+                    .get(CoreSubGridId(id))
+                    .map(|sg| sg.pose.local_to_world(local_pos));
+                if let Some(pos) = world_pos
+                    && let Some(host) = self.lan.as_mut()
+                {
+                    let _ = host.hub.update_guest(conn, |g| {
+                        g.position = pos;
+                        g.yaw = yaw;
+                        g.pitch = pitch;
+                    });
+                }
+            }
+        }
+    }
+
+    /// Persist all live SubGrids to atomic gzipped `<world>/subgrids/<id>.nbt` files.
+    pub(in crate::game) fn save_subgrids_to_disk(&self) {
+        if self.world_root.as_os_str().is_empty() || self.remote.is_some() {
+            return;
+        }
+        let mut by_dim: FxHashMap<&str, Vec<&SubGrid>> = FxHashMap::default();
+        for sg in self.subgrids.store.iter() {
+            by_dim.entry(sg.dimension.as_str()).or_default().push(sg);
+        }
+        // Always include the active dimension so destroyed grids are pruned on disk.
+        by_dim.entry(self.dim.id()).or_default();
+        for (dim, grids) in by_dim {
+            let dir = subgrid_save_dir(&self.world_root, dim);
+            if let Err(e) = save_all_subgrids_in_dir(&dir, grids) {
+                log::warn!("Horizon: failed to save subgrids for {dim}: {e}");
+            }
+        }
+    }
+
+    /// Load persisted `<world>/subgrids/<id>.nbt` files on world open and restore them into
+    /// `self.subgrids.store` (regenerating `DryMask` and `hull_samples` cleanly).
+    pub(in crate::game) fn load_subgrids_from_disk(&mut self) {
+        if self.world_root.as_os_str().is_empty() || self.remote.is_some() {
+            return;
+        }
+        for dim in Dim::all() {
+            let dim_id = dim.id();
+            let dir = subgrid_save_dir(&self.world_root, dim_id);
+            match load_all_subgrids_from_dir(&dir) {
+                Ok(loaded) => {
+                    for sg in loaded {
+                        let id = sg.id;
+                        let dim_key = Dim::from_id(&sg.dimension).key();
+                        self.subgrids.owners.insert(id, dim_key);
+                        self.subgrids.store.insert(sg);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("Horizon: failed to load subgrids for {dim_id}: {e}");
+                }
+            }
         }
     }
 

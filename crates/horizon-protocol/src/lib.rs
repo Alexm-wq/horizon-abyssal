@@ -29,6 +29,7 @@ pub mod rsa;
 pub mod secure_chat;
 pub mod server_status;
 pub mod servers;
+pub mod subgrid_sync;
 pub mod text;
 pub mod viewed_levels;
 

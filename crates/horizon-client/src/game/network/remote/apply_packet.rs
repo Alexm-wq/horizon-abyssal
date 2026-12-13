@@ -56,6 +56,10 @@ impl Game<'_> {
             C::CustomPayload(p) if p.channel == horizon_protocol::passage_sync::CHANNEL => {
                 self.remote_passage_sync(&p.data);
             }
+            // Movable 360-degree / 6-DOF SubGrid snapshots, 20 Hz delta poses, and section edits.
+            C::CustomPayload(p) if p.channel == horizon_protocol::subgrid_sync::CHANNEL => {
+                self.remote_subgrid_sync(&p.data);
+            }
             // PingDebugMonitor.onPongReceived.
             C::PongResponse(p) => {
                 let delay = self.debug_millis() - p.time;

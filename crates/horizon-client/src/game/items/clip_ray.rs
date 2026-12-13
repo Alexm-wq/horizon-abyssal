@@ -146,6 +146,16 @@ impl Game<'_> {
                 && f.fluid != Fluid::None
                 && !self.res.facts().is_air(state)
                 && !self.collision.cached_shapes().has_context_shapes(state)
+                && (self.subgrids.store.is_empty()
+                    || !self.subgrids.store.dry_contains_world(
+                        self.dim.id(),
+                        [
+                            f64::from(pos[0]) + 0.5,
+                            f64::from(pos[1]) + 0.5,
+                            f64::from(pos[2]) + 0.5,
+                        ],
+                        self.subgrids.last_alpha,
+                    ))
             {
                 return Some(Hit {
                     pos,

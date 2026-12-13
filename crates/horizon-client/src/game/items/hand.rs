@@ -475,11 +475,15 @@ impl Game<'_> {
             }
             let attack_clicks = self.attack_clicks.take_tick();
             let use_clicks = self.use_clicks.take_tick();
+            let mut remaining_attacks = attack_clicks;
+            if remaining_attacks > 0 && !self.entity_targeted() && self.try_attack_subgrid_block() {
+                remaining_attacks -= 1;
+            }
             let mut world = GameHands {
                 game: self,
                 error: None,
             };
-            clicks.tick(&mut world, attack_clicks, 0, down, false);
+            clicks.tick(&mut world, remaining_attacks, 0, down, false);
             let error = world.error.take();
             self.clicks = clicks;
             if let Some(e) = error {
@@ -693,6 +697,9 @@ impl Game<'_> {
     /// started using it.
     pub(super) fn use_with_hand(&mut self) -> Result<()> {
         if self.clicks.destroying.active || self.hands_busy() {
+            return Ok(());
+        }
+        if !self.entity_targeted() && self.try_use_subgrid_block() {
             return Ok(());
         }
         let before = [self.stack_in(self.selected).cloned(), self.offhand.clone()];

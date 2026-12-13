@@ -79,12 +79,15 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
         crate::attachment_sync::CHANNEL
         | crate::anvil_cost::CHANNEL
         | crate::passage_sync::CHANNEL
+        | crate::subgrid_sync::CHANNEL
         | "horizon:recipe_content"
         | "horizon:selector_tokens" => play && clientbound,
         // Configuration both ways (the capability), play clientbound only.
         crate::menu_extra::CHANNEL => !play || clientbound,
         "horizon:recipe_transfer" => play,
-        crate::passage_sync::CROSS_CHANNEL => play && !clientbound,
+        crate::passage_sync::CROSS_CHANNEL | crate::subgrid_sync::ACTION_CHANNEL => {
+            play && !clientbound
+        }
         crate::custom_book::CHANNEL => play || clientbound,
         // Configuration both ways (the capability), play clientbound only.
         crate::viewed_levels::CHANNEL => !play || clientbound,
@@ -234,6 +237,8 @@ mod tests {
             ("horizon:anvil_cost", [false, false, false, true]),
             ("horizon:passage_sync", [false, false, false, true]),
             ("horizon:passage_cross", [false, false, true, false]),
+            ("horizon:subgrid_sync", [false, false, false, true]),
+            ("horizon:subgrid_action", [false, false, true, false]),
             ("horizon:lod", [false, true, true, true]),
             ("horizon:block_registry", [true, true, false, false]),
             ("horizon:recipe_content", [false, false, false, true]),

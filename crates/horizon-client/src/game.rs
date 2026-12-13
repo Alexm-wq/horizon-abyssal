@@ -5016,6 +5016,7 @@ impl Game<'_> {
         let mut stand_cutoff = horizon_client::join_seq::JoinSeq::MAX;
         if running {
             horizon_client::spans::time("tick_subgrids", || self.tick_subgrids());
+            horizon_client::spans::time("flush_subgrids_lan", || self.flush_subgrids_lan());
             horizon_client::spans::time("tick_paintings", || self.tick_paintings());
             horizon_client::spans::time("tick_item_frames", || self.tick_item_frames());
             self.tick_explicit_knots();
@@ -7055,6 +7056,9 @@ impl Game<'_> {
         self.creatures.cat = Default::default();
         self.creatures.custom_spawners.clear();
         self.portals = Default::default();
+        if self.remote.is_none() {
+            self.load_subgrids_from_disk();
+        }
         self.experience = Experience {
             level: self.level.xp_level,
             progress: self.level.xp_progress,
@@ -9244,6 +9248,9 @@ impl Game<'_> {
             can_build,
             self.shows_panorama(),
         ) {
+            if let Some(sg_hit) = self.pick_subgrid_closer_than_world(camera_alpha) {
+                self.subgrid_outline_edges(&sg_hit, camera_alpha)
+            } else {
             self.pick()
                 .filter(|h| {
                     self.may_build()
@@ -9306,6 +9313,7 @@ impl Game<'_> {
                         .collect()
                 })
                 .unwrap_or_default()
+            }
         } else {
             Vec::new()
         };

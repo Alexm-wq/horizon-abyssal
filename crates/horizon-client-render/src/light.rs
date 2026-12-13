@@ -29,6 +29,14 @@ use std::{
 };
 
 const W: usize = 48;
+/// Horizon-Abyssal: the most sections one light flood strip covers (its core). With the one
+/// section of halo above and below it, 66 sections of 48 x 48 columns (about 7.3 MB of
+/// scratch) is the most a worker ever holds, however tall the column (`light_chunk`).
+const MAX_STRIP_SECTIONS: usize = 64;
+pub mod sky_occluder;
+pub use sky_occluder::SkyOccluder;
+#[cfg(test)]
+mod abyssal_tests;
 /// Face ID 0: empty occlusion face; 1: the full square.
 const EMPTY: u16 = 0;
 const FULL: u16 = 1;
@@ -553,6 +561,8 @@ struct At<'a> {
     x: usize,
     y: usize,
     z: usize,
+    /// The section's index in its column (its `y` in the region may be offset by a strip).
+    section: usize,
     dynamic: &'a FxHashMap<u32, u8>,
 }
 impl At<'_> {
@@ -570,7 +580,7 @@ impl At<'_> {
         if info & DYNAMIC == 0 {
             return own;
         }
-        let cell = ((self.y >> 4) as u32) << 12 | i as u32;
+        let cell = (self.section as u32) << 12 | i as u32;
         self.dynamic.get(&cell).copied().unwrap_or(own)
     }
 }
@@ -691,6 +701,319 @@ fn light_chunk_with_scratch(
     sky_light: bool,
     scratch: &mut LightScratch,
 ) -> Vec<Light> {
+    let center = region[1][1].expect("centre chunk");
+    let sections = center.sections.len();
+    let mut result = Vec::with_capacity(sections);
+    if sections == 0 {
+        return result;
+    }
+    // Every column's lowest sky source over the 48-wide region (local Y from the
+    // column's bottom), the sky sources nearest the centre by Manhattan distance, and
+    // the sections that may hold an emitter: what decides which sections need a flood.
+    let mut sources = [u32::MAX; W * W];
+    let mut column = [0u16; 256];
+    let mut emissive = crate::section_mask::SectionMask::EMPTY;
+    let mut centre_max = 0u32;
+    let mut reach_min = u32::MAX;
+    for (dz, row) in region.iter().enumerate() {
+        for (dx, chunk) in row.iter().enumerate() {
+            let Some(chunk) = chunk else { continue };
+            emissive |= sky_occluder::emissive_sections(chunk, tables);
+            if !sky_light {
+                continue;
+            }
+            sky_occluder::column_sources(chunk, tables, &mut column);
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    let (x, z) = (dx * 16 + lx, dz * 16 + lz);
+                    let lss = u32::from(column[lz * 16 + lx]);
+                    sources[z * W + x] = lss;
+                    if (dz, dx) == (1, 1) {
+                        centre_max = centre_max.max(lss);
+                    }
+                    // Blocks from this column to the nearest centre column.
+                    let gap = |v: usize| (16usize.saturating_sub(v) + v.saturating_sub(31)) as u32;
+                    reach_min = reach_min.min(lss + gap(x) + gap(z));
+                }
+            }
+        }
+    }
+    // Block light reaches at most 14 blocks: an emitter lights its own section and
+    // the ones above and below it, never two sections away.
+    let mut flooded = crate::section_mask::SectionMask::EMPTY;
+    for s in emissive.iter() {
+        for t in s.saturating_sub(1)..=(s + 1).min(sections - 1) {
+            flooded.insert(t);
+        }
+    }
+    // A section without an emitter in reach is uniform when every centre column sees
+    // the sky in all of it (15), or no sky source lies within 15 blocks of it (0).
+    let uniform = |s: usize| -> Option<u8> {
+        if flooded.contains(s) {
+            return None;
+        }
+        if !sky_light {
+            return Some(0x00);
+        }
+        let (lo, hi) = ((s * 16) as u32, (s * 16 + 15) as u32);
+        if centre_max <= lo {
+            Some(0xF0)
+        } else if reach_min >= hi + 16 {
+            Some(0x00)
+        } else {
+            None
+        }
+    };
+    let mut s = 0;
+    while s < sections {
+        if let Some(v) = uniform(s) {
+            result.push(Light::Uniform(v));
+            s += 1;
+            continue;
+        }
+        let mut end = s + 1;
+        while end < sections && end - s < MAX_STRIP_SECTIONS && uniform(end).is_none() {
+            end += 1;
+        }
+        light_strip(region, tables, sky_light, scratch, &sources, s, end, &mut result);
+        s = end;
+    }
+    result
+}
+
+/// The light of sections `core_lo..core_hi` of the centre column, flooded over those
+/// sections and one more above and below them. Every flood step loses at least one
+/// level, so light from outside that padded region (16 blocks of halo) never reaches
+/// the core: every source inside it is reproduced exactly (sky sources from the
+/// columns' exact lowest sky source, emitters from the blocks), so the core is what a
+/// flood over the whole column gives, bit for bit.
+fn light_strip(
+    region: &[[Option<&Chunk>; 3]; 3],
+    tables: &LightTables,
+    sky_light: bool,
+    scratch: &mut LightScratch,
+    sources: &[u32; W * W],
+    core_lo: usize,
+    core_hi: usize,
+    out: &mut Vec<Light>,
+) {
+    let sections = region[1][1].expect("centre chunk").sections.len();
+    let pad_lo = core_lo.saturating_sub(1);
+    let pad_hi = (core_hi + 1).min(sections);
+    let base = pad_lo * 16;
+    let h = (pad_hi - pad_lo) * 16;
+    let total = W * W * h;
+    debug_assert!(h <= (1 << (32 - Y_SHIFT)));
+    scratch.states.clear();
+    scratch.states.reserve_exact(total);
+    scratch.states.resize(total, 0);
+    scratch.light.clear();
+    scratch.light.reserve_exact(total);
+    scratch.light.resize(total, 0);
+    scratch.clear_queues();
+    {
+        let states = &mut scratch.states[..total];
+        let light = &mut scratch.light[..total];
+        let buckets = &mut scratch.buckets;
+        let section_scratch = &mut scratch.section;
+        for (dz, row) in region.iter().enumerate() {
+            for (dx, chunk) in row.iter().enumerate() {
+                let Some(chunk) = chunk else { continue };
+                for si in pad_lo..pad_hi.min(chunk.sections.len()) {
+                    let section = &chunk.sections[si];
+                    if section.is_uniform(0) {
+                        continue;
+                    }
+                    let at = At {
+                        x: dx * 16,
+                        y: (si - pad_lo) * 16,
+                        z: dz * 16,
+                        section: si,
+                        dynamic: &chunk.dynamic_emission,
+                    };
+                    states_of(section, tables, at, states, light, buckets, section_scratch);
+                }
+            }
+        }
+    }
+    // Columns of missing neighbour chunks neither hold nor pass light.
+    scratch.present.resize(W * W, false);
+    for z in 0..W {
+        for x in 0..W {
+            scratch.present[z * W + x] = region[z / 16][x / 16].is_some();
+        }
+    }
+    let states = &scratch.states[..total];
+    let light = &mut scratch.light[..total];
+    let buckets = &mut scratch.buckets;
+    let present = &scratch.present[..W * W];
+    if buckets.iter().any(|b| !b.is_empty()) {
+        spread_light(light, buckets, 0, states, present, h, tables);
+    }
+    if sky_light {
+        scratch.lowest.resize(W * W, 0);
+        let lowest = &mut scratch.lowest[..W * W];
+        let mut max_lowest = 0usize;
+        for col in 0..W * W {
+            if !present[col] {
+                lowest[col] = h as i32;
+                continue;
+            }
+            // Sky sources below the region count as from its bottom, those above it
+            // as none: either way the core cannot tell (16 blocks of halo).
+            let own = (sources[col] as usize).saturating_sub(base).min(h);
+            lowest[col] = own as i32;
+            max_lowest = max_lowest.max(own);
+            for y in own..h {
+                light[y * (W * W) + col] |= 0xF0;
+            }
+        }
+        if max_lowest > 0 {
+            let sky_top = &mut buckets[13];
+            for z in 0..W {
+                for x in 0..W {
+                    let col = z * W + x;
+                    if !present[col] {
+                        continue;
+                    }
+                    let own = lowest[col] as usize;
+                    let mut deepest = own;
+                    if x > 0 && present[col - 1] {
+                        deepest = deepest.max(lowest[col - 1] as usize);
+                    }
+                    if x + 1 < W && present[col + 1] {
+                        deepest = deepest.max(lowest[col + 1] as usize);
+                    }
+                    if z > 0 && present[col - W] {
+                        deepest = deepest.max(lowest[col - W] as usize);
+                    }
+                    if z + 1 < W && present[col + W] {
+                        deepest = deepest.max(lowest[col + W] as usize);
+                    }
+                    // Seed propagation from source cells that border darker cells.
+                    if deepest > own {
+                        for y in own..deepest.min(h) {
+                            sky_top.push(pack_pos(x, y, z));
+                        }
+                    } else if own > 0 && own < h {
+                        // Flat column: can only propagate straight down if the block below
+                        // accepts light (dampening < 15 and unblocked downward face).
+                        let p = own * (W * W) + col;
+                        let below = states[p - (W * W)];
+                        if (below & 0xF) < 15 {
+                            let from = states[p];
+                            if (from | below) < 16
+                                || !tables.packed_blocked(from, below, Direction::Down as usize)
+                            {
+                                sky_top.push(pack_pos(x, own, z));
+                            }
+                        }
+                    }
+                }
+            }
+            if !buckets[13].is_empty() {
+                spread_light(light, buckets, 4, states, present, h, tables);
+            }
+        }
+    }
+    let mut data = [0u8; 4096];
+    for si in core_lo..core_hi {
+        let y0 = (si - pad_lo) * 16;
+        for ly in 0..16 {
+            let y_offset = (y0 + ly) * (W * W);
+            for lz in 0..16 {
+                let p_row = y_offset + (16 + lz) * W + 16;
+                let out_row = (ly << 8) | (lz << 4);
+                data[out_row..out_row + 16].copy_from_slice(&light[p_row..p_row + 16]);
+            }
+        }
+        out.push(Light::from_slice(&data));
+    }
+    scratch.clear_queues();
+}
+
+/// The 14-bucket descending flood (levels 15 down to 2) over a region `h` blocks
+/// high: every cell is expanded at most once at its final level. `shift` picks the
+/// nibble (0 block light, 4 sky light).
+fn spread_light(
+    light: &mut [u8],
+    buckets: &mut [Vec<u32>; 14],
+    shift: u32,
+    states: &[u16],
+    present: &[bool],
+    h: usize,
+    tables: &LightTables,
+) {
+    let block_masks = &tables.block_masks;
+    let types = tables.types;
+    for b in (0..14).rev() {
+        let level = (b + 2) as u8;
+        let min_threshold = level - 1;
+        let (lower, rest) = buckets.split_at_mut(b);
+        for &entry in &rest[0] {
+            let x = (entry & 63) as usize;
+            let z = ((entry >> Z_SHIFT) & 63) as usize;
+            let y = (entry >> Y_SHIFT) as usize;
+            let col = z * W + x;
+            let p = y * (W * W) + col;
+            if light[p] >> shift != level {
+                continue;
+            }
+            let from = states[p];
+            let from_row = (from >> 4) as usize * types;
+            macro_rules! step_neighbour {
+                ($d:expr, $q:expr, $next_entry:expr) => {{
+                    let q = $q;
+                    let cur = light[q] >> shift;
+                    if cur < min_threshold {
+                        let to = states[q];
+                        let damp = (to & 0xF).max(1) as u8;
+                        if level > cur + damp {
+                            let new_level = level - damp;
+                            if (from | to) < 16
+                                || block_masks[from_row + (to >> 4) as usize] & (1 << $d) == 0
+                            {
+                                light[q] = (light[q] & !(15 << shift)) | (new_level << shift);
+                                if new_level > 1 {
+                                    lower[(new_level - 2) as usize].push($next_entry);
+                                }
+                            }
+                        }
+                    }
+                }};
+            }
+            if y > 0 {
+                step_neighbour!(0, p - W * W, entry - Y_STEP);
+            }
+            if y + 1 < h {
+                step_neighbour!(1, p + W * W, entry + Y_STEP);
+            }
+            if z > 0 && present[col - W] {
+                step_neighbour!(2, p - W, entry - Z_STEP);
+            }
+            if z + 1 < W && present[col + W] {
+                step_neighbour!(3, p + W, entry + Z_STEP);
+            }
+            if x > 0 && present[col - 1] {
+                step_neighbour!(4, p - 1, entry - X_STEP);
+            }
+            if x + 1 < W && present[col + 1] {
+                step_neighbour!(5, p + 1, entry + X_STEP);
+            }
+        }
+        rest[0].clear();
+    }
+}
+
+/// The single flood over the whole column that `light_chunk` replaced with strips:
+/// kept for the tests, which hold the strips to it bit for bit.
+#[cfg(test)]
+fn light_chunk_full_with_scratch(
+    region: &[[Option<&Chunk>; 3]; 3],
+    tables: &LightTables,
+    sky_light: bool,
+    scratch: &mut LightScratch,
+) -> Vec<Light> {
     let sections = region[1][1].expect("centre chunk").sections.len();
     // Highest occupied section per chunk bounds both block unpack and sky raycast.
     let mut chunk_top = [0usize; 9];
@@ -749,6 +1072,7 @@ fn light_chunk_with_scratch(
                         x: x_base,
                         y: si * 16,
                         z: z_base,
+                        section: si,
                         dynamic: &chunk.dynamic_emission,
                     };
                     states_of(section, tables, at, states, light, buckets, section_scratch);
@@ -967,6 +1291,7 @@ fn light_chunk_with_scratch(
 
 /// Extract just the centre column's light (`sections` of it); never copy
 /// worker snapshot sections.
+#[cfg(test)]
 fn pack_lighting(sections: usize, h: usize, light: &[u8], sky_light: bool) -> Vec<Light> {
     let open = if sky_light { 0xF0 } else { 0x00 };
     let mut data = [open; 4096];
@@ -3244,6 +3569,7 @@ pub(crate) mod tests {
             x: 0,
             y: 0,
             z: 0,
+            section: 0,
             dynamic: &none,
         };
         let mut ids = Box::new([0u32; 4096]);

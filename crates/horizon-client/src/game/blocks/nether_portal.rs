@@ -642,7 +642,12 @@ impl Game<'_> {
         let radius = if to_nether { 16 } else { 128 };
         let border = self.border_bounds();
         let portals = self.portal_blocks(plan.approximate, radius);
-        let (min_section, max_section) = if to_nether { (0, 15) } else { (-4, 19) };
+        let (min_section, max_section) = if to_nether {
+            (0, 15)
+        } else {
+            let min_s = self.world.shape.min_section();
+            (min_s, min_s + self.world.shape.section_count() as i32 - 1)
+        };
         let Some(found) = closest_portal(
             &portals,
             plan.approximate,
@@ -814,7 +819,12 @@ impl Game<'_> {
     pub(super) fn arrival_centre(&self, plan: &Plan) -> Vec3 {
         let to_nether = plan.dim == Dim::Nether;
         let portals = self.portal_blocks(plan.approximate, if to_nether { 16 } else { 128 });
-        let (min_section, max_section) = if to_nether { (0, 15) } else { (-4, 19) };
+        let (min_section, max_section) = if to_nether {
+            (0, 15)
+        } else {
+            let min_s = self.world.shape.min_section();
+            (min_s, min_s + self.world.shape.section_count() as i32 - 1)
+        };
         let border = self.border_bounds();
         let found = closest_portal(
             &portals,

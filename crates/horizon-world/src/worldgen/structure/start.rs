@@ -329,8 +329,8 @@ fn jigsaw_depth_and_reach(v: &Value) -> (i32, [i32; 2]) {
             "horizontal",
             "vertical",
             80,
-            // DimensionType.Y_SIZE.
-            4064,
+            // Horizon-Abyssal extended DimensionType.Y_SIZE (510 sections).
+            8160,
         ),
     )
 }
@@ -339,7 +339,7 @@ fn jigsaw_depth_and_reach(v: &Value) -> (i32, [i32; 2]) {
 /// `Codec.intRange(1, 128)` beside `vertical`
 /// `ExtraCodecs.intRange(1, DimensionType.Y_SIZE)`.
 fn jigsaw_reach_in_range(depth: i32, [horizontal, vertical]: [i32; 2]) -> bool {
-    (0..=20).contains(&depth) && (1..=128).contains(&horizontal) && (1..=4064).contains(&vertical)
+    (0..=20).contains(&depth) && (1..=128).contains(&horizontal) && (1..=8160).contains(&vertical)
 }
 
 /// All structures and structure sets of a resource bundle, in registry
@@ -1252,7 +1252,7 @@ pub(crate) fn trim_starts(
             let kept = |piece: &Piece| {
                 let mut b = piece.bounding_box();
                 if let Piece::Legacy(_) = piece {
-                    (b.min[1], b.max[1]) = (-2032, 2031);
+                    (b.min[1], b.max[1]) = (-4096, 4063);
                 }
                 keeps(&b)
             };

@@ -5,13 +5,16 @@ const LEGACY_FILE: &str = "horizon-end-gateways.json";
 
 /// The block actually at an old entry, rather than a stale block entity.
 fn is_gateway(root: &Tag, pos: BlockPos) -> Result<bool> {
-    let Ok(y) = i8::try_from(pos.y >> 4) else {
-        return Ok(false);
-    };
+    let y = pos.y >> 4;
     let Some(Tag::List(sections)) = root.get("sections") else {
         return Err("gateway migration: missing chunk sections".into());
     };
-    let Some(section) = sections.iter().find(|s| s.get("Y") == Some(&Tag::Byte(y))) else {
+    let Some(section) = sections.iter().find(|s| match s.get("Y") {
+        Some(Tag::Byte(v)) => i32::from(*v) == y,
+        Some(Tag::Short(v)) => i32::from(*v) == y,
+        Some(Tag::Int(v)) => *v == y,
+        _ => false,
+    }) else {
         return Ok(false);
     };
     let Some(states) = section.get("block_states") else {

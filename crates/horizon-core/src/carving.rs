@@ -22,7 +22,7 @@ pub enum CarvingMaskError {
 impl std::fmt::Display for CarvingMaskError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::InvalidBounds => "carving mask height must be between 1 and 4064",
+            Self::InvalidBounds => "carving mask height must be between 1 and 8160",
             Self::NegativeIndex => "carving mask index is negative",
             Self::Capacity => "carving mask exceeds its bounded bit capacity",
         })
@@ -32,7 +32,7 @@ impl std::error::Error for CarvingMaskError {}
 
 /// Bits are contiguous in Y, then Z, then X. Coordinates retain Java's wrapping
 /// index arithmetic and positive out-of-range aliases. Growth is capped at
-/// 2^24 bits; valid chunk coordinates use at most 256 * 4064 bits.
+/// 2^24 bits; valid chunk coordinates use at most 256 * 8160 bits.
 #[derive(Clone, Debug)]
 pub struct CarvingMask {
     min_y: i32,
@@ -44,7 +44,7 @@ pub struct CarvingMask {
 impl CarvingMask {
     pub fn new(min_y: i32, max_y: i32) -> Result<Self, CarvingMaskError> {
         let height = i64::from(max_y) - i64::from(min_y) + 1;
-        if !(1..=4064).contains(&height) {
+        if !(1..=8160).contains(&height) {
             return Err(CarvingMaskError::InvalidBounds);
         }
         Ok(Self {

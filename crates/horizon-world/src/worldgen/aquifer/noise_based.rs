@@ -466,9 +466,8 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
                 .wrapping_shl(4)
                 .wrapping_add(random.next_int_bound(10).expect("positive bound"));
             let location = BlockPos::new(px, py, pz).pack();
-            let point = BlockPos::unpack(location);
             self.locations[index] = location;
-            self.points[index] = [point.x, point.y, point.z];
+            self.points[index] = [px, py, pz];
         }
         let [px, py, pz] = self.points[index];
         let (ax, az) = (px.wrapping_sub(x), pz.wrapping_sub(z));
@@ -1158,11 +1157,10 @@ mod tests {
                                     random.next_int_bound(10).expect("positive bound"),
                                 );
                                 this.locations[index] = BlockPos::new(px, py, pz).pack();
-                                // The status cache reads the unpacked location.
-                                let point = BlockPos::unpack(this.locations[index]);
-                                this.points[index] = [point.x, point.y, point.z];
+                                this.points[index] = [px, py, pz];
                             }
-                            entries[next] = (index, BlockPos::unpack(this.locations[index]));
+                            let [px, py, pz] = this.points[index];
+                            entries[next] = (index, BlockPos::new(px, py, pz));
                             next += 1;
                         }
                     }
@@ -1359,8 +1357,10 @@ mod tests {
             assert!(candidate.cached_cells().eq(reference.cached_cells()));
             for (location, point) in candidate.locations.iter().zip(&candidate.points) {
                 if *location != i64::MAX {
-                    let unpacked = BlockPos::unpack(*location);
-                    assert_eq!(*point, [unpacked.x, unpacked.y, unpacked.z]);
+                    assert_eq!(
+                        *location,
+                        BlockPos::new(point[0], point[1], point[2]).pack()
+                    );
                 }
             }
             let mut surfaces: Vec<_> = candidate.cached_surfaces().collect();

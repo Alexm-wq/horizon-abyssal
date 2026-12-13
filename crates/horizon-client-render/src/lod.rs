@@ -456,7 +456,7 @@ fn reduce_spans_into<'a>(
     let mut sky = [0i32; 16];
     let mut block = [0i32; 16];
     let mut occupied = 0;
-    let mut bottom = MIN_Y as i16;
+    let mut bottom = i16::MIN;
     for &(y, material, change) in events.iter() {
         if bottom < y {
             if occupied > 0
@@ -1153,14 +1153,21 @@ impl Column {
         }
     }
     pub fn from_surface(surface: Option<Surface>) -> Self {
+        let min_y = match surface {
+            Some(s) if s.height <= MIN_Y => crate::chunk::ColumnLayout::LOWEST_Y,
+            _ => MIN_Y,
+        };
+        Self::from_surface_with_min_y(surface, min_y)
+    }
+    pub fn from_surface_with_min_y(surface: Option<Surface>, min_y: i32) -> Self {
         let mut column = Self {
             surface,
             spans: Spans::new(),
         };
         if let Some(s) = surface {
-            if s.height > MIN_Y {
+            if s.height > min_y {
                 column.spans.push(Span {
-                    min: MIN_Y as i16,
+                    min: min_y as i16,
                     max: s.height as i16,
                     state: s.state,
                     biome: s.biome,

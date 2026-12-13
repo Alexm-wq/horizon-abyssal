@@ -1602,10 +1602,11 @@ pub(crate) fn effects_from_blocks(
     // parity change: the 0.2-block sampling over every box cell this replaced
     // visited blocks in another order; the walk's own commit carries it.)
     thread_local! {
-        static INSIDE_VISITED: std::cell::RefCell<crate::fast_hash::FxHashSet<i64>> =
-            std::cell::RefCell::new(crate::fast_hash::FxHashSet::default());
+        static INSIDE_VISITED: std::cell::RefCell<
+            crate::fast_hash::FxHashSet<horizon_core::position::BlockPos>,
+        > = std::cell::RefCell::new(crate::fast_hash::FxHashSet::default());
     }
-    struct VisitedGuard(crate::fast_hash::FxHashSet<i64>);
+    struct VisitedGuard(crate::fast_hash::FxHashSet<horizon_core::position::BlockPos>);
     impl Drop for VisitedGuard {
         fn drop(&mut self) {
             let mut set = std::mem::take(&mut self.0);
@@ -1665,7 +1666,7 @@ pub(crate) fn effects_from_blocks(
                     )
                 });
                 if solid
-                    && visited.insert(at.pack())
+                    && visited.insert(at)
                     && let Ok(()) = crate::block_contact::InsideWalk::entity_inside(
                         &mut inside,
                         at,

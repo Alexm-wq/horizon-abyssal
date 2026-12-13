@@ -8,23 +8,23 @@ const INLINE_VISITED_CAP: usize = 24;
 /// entity tick), spilling to a heap `FxHashSet` only on long sweeps.
 enum VisitedSet {
     Inline {
-        items: [i64; INLINE_VISITED_CAP],
+        items: [BlockPos; INLINE_VISITED_CAP],
         len: usize,
     },
-    Hashed(FxHashSet<i64>),
+    Hashed(FxHashSet<BlockPos>),
 }
 
 impl VisitedSet {
     #[inline]
     fn new() -> Self {
         Self::Inline {
-            items: [0; INLINE_VISITED_CAP],
+            items: [BlockPos::new(0, 0, 0); INLINE_VISITED_CAP],
             len: 0,
         }
     }
 
     #[inline]
-    fn insert(&mut self, value: i64) -> bool {
+    fn insert(&mut self, value: BlockPos) -> bool {
         match self {
             Self::Inline { items, len } => {
                 for &existing in &items[..*len] {
@@ -73,14 +73,14 @@ impl<V: FnMut(BlockPos, i32) -> bool> Sweep<'_, V> {
     ) -> Result<bool, TraversalError> {
         for pos in positions {
             self.spend()?;
-            if deduplicate && !self.visited.insert(pos.pack()) {
+            if deduplicate && !self.visited.insert(pos) {
                 continue;
             }
             if !(self.visitor)(pos, step) {
                 return Ok(false);
             }
             if !deduplicate {
-                self.visited.insert(pos.pack());
+                self.visited.insert(pos);
             }
         }
         Ok(true)

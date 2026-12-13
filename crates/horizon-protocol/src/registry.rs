@@ -488,14 +488,14 @@ pub struct DimensionType {
     pub default_clock: Option<String>,
 }
 impl DimensionType {
-    /// `DimensionType.MIN_Y`, `MAX_Y` and `MIN_HEIGHT`: a type's `min_y` and
-    /// `height` are multiples of 16, at least 16 high, inside -2032..=2031.
+    /// Horizon-Abyssal extended dimension bounds: multiples of 16, `16..=8160`
+    /// high, inside `-4096..=4063`.
     pub fn valid_shape(min_y: i32, height: i32) -> bool {
         min_y % 16 == 0
             && height % 16 == 0
-            && height >= 16
-            && min_y >= -2032
-            && i64::from(min_y) + i64::from(height) <= 2032
+            && (16..=8160).contains(&height)
+            && min_y >= -4096
+            && i64::from(min_y) + i64::from(height) <= 4064
     }
     pub fn vanilla(name: &str) -> Self {
         let (min_y, height, logical_height, has_skylight, has_ceiling, default_clock) = match name {
@@ -783,13 +783,15 @@ mod tests {
             let t = d.dimension(0);
             (t.min_y, t.height)
         };
-        // The tallest the codec takes, and a few it refuses.
+        // The tallest the codec takes, and a few it refuses (Horizon-Abyssal: -4096..=4063).
         assert_eq!(shape(-2032, 4064), (-2032, 4064));
+        assert_eq!(shape(-4096, 6016), (-4096, 6016));
+        assert_eq!(shape(-4096, 8160), (-4096, 8160));
         assert_eq!(shape(0, 2_147_483_632), (-64, 384));
         assert_eq!(shape(0, 8), (-64, 384));
         assert_eq!(shape(-64, 100), (-64, 384));
-        assert_eq!(shape(-2048, 256), (-64, 384));
-        assert_eq!(shape(1024, 1024), (-64, 384));
+        assert_eq!(shape(-4112, 256), (-64, 384));
+        assert_eq!(shape(2048, 2048), (-64, 384));
     }
 
     #[test]

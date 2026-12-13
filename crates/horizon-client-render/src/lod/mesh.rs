@@ -478,8 +478,13 @@ fn heightmap(column: &[Span], mut fluid: impl FnMut(&Span) -> bool) -> Spans {
     let Some((top, below)) = column.split_last() else {
         return Spans::new();
     };
+    let floor_min = column
+        .first()
+        .map_or(crate::chunk::MIN_Y as i16, |first| {
+            first.min.min(crate::chunk::MIN_Y as i16)
+        });
     let ground = |span: &Span| Span {
-        min: crate::chunk::MIN_Y as i16,
+        min: floor_min,
         ..*span
     };
     let mut spans = Spans::with_capacity(2);

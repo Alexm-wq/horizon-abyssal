@@ -164,17 +164,18 @@ impl LevelHeight {
         })
     }
     /// A dimension type's JSON, if its codec accepts the range: multiples
-    /// of 16, at least 16 high, within `DimensionType.MIN_Y` (-2032) and
-    /// `MAX_Y` (2031), and a logical height within the height.
+    /// of 16, at least 16 high, within Horizon-Abyssal's extended range
+    /// `[-4096..=4063]` (up to 8160 blocks / 510 sections), and a logical
+    /// height within the height.
     pub fn of_json(v: &Value) -> Option<Self> {
         let int = |k: &str| i32::try_from(v[k].as_i64()?).ok();
         let (min_y, height) = (int("min_y")?, int("height")?);
         let logical_height = int("logical_height").unwrap_or(height);
         let valid = min_y % 16 == 0
             && height % 16 == 0
-            && height >= 16
-            && min_y >= -2032
-            && i64::from(min_y) + i64::from(height) <= 2032
+            && (16..=8160).contains(&height)
+            && min_y >= -4096
+            && i64::from(min_y) + i64::from(height) <= 4064
             && (0..=height).contains(&logical_height);
         valid.then_some(Self {
             min_y,
@@ -698,10 +699,19 @@ mod tests {
             r#"{"type":"minecraft:overworld"}"#.into(),
         );
         assert_eq!(o.level_height("minecraft:the_end"), Some(tall));
-        // Ranges the codec refuses.
+        // Horizon-Abyssal's 6016-block Overworld is inside the widened codec range.
+        o.set(
+            DIMENSION_TYPES,
+            "minecraft:overworld",
+            r#"{"min_y":-4096,"height":6016,"logical_height":6016,"has_skylight":true,"has_ceiling":false}"#.into(),
+        );
+        let abyssal = o.level_height("minecraft:overworld").unwrap();
+        assert_eq!((abyssal.min_y, abyssal.height), (-4096, 6016));
+        // Ranges the codec refuses (above +4063, below -4096, unaligned, empty).
         for bad in [
             r#"{"min_y":-60,"height":384}"#,
-            r#"{"min_y":-64,"height":2112}"#,
+            r#"{"min_y":-64,"height":4144}"#,
+            r#"{"min_y":-4112,"height":64}"#,
             r#"{"min_y":0,"height":0}"#,
             r#"{"min_y":0,"height":256,"logical_height":300}"#,
         ] {

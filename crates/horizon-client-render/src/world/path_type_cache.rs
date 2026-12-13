@@ -3,7 +3,7 @@ use super::World;
 use horizon_core::position::BlockPos;
 use mod_api::PathType;
 use std::hint::spin_loop;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 const SLOTS: usize = 4096;
 /// Sentinel stored in [`Entry::kind`] when a slot is empty or invalidated.
@@ -12,36 +12,55 @@ const _: () = assert!(PathType::COUNT < EMPTY as usize);
 /// Bounded optimistic retry count for seqlock readers and cache-fill writers.
 const MAX_OPTIMISTIC_RETRIES: usize = 4;
 
+#[repr(C)]
 struct Entry {
     /// Seqlock generation: even = stable snapshot, odd = writer in progress.
     seq: AtomicU64,
-    /// `BlockPos::pack() as u64`.
-    packed: AtomicU64,
-    /// `PathType as u8`, or [`EMPTY`].
-    kind: AtomicU8,
+    /// Full exact `x` (upper 32 bits) and `z` (lower 32 bits).
+    packed_xz: AtomicU64,
+    /// Full exact `y: i16` in bits `8..24` (`(y as i16 as u16 as u32) << 8`) and
+    /// `PathType as u8` (or [`EMPTY`]) in bits `0..8`.
+    y_and_kind: AtomicU32,
 }
 const _: () = assert!(std::mem::size_of::<Entry>() <= 24);
+
+#[inline]
+fn pack_xz(pos: BlockPos) -> u64 {
+    ((pos.x as u32 as u64) << 32) | (pos.z as u32 as u64)
+}
+#[inline]
+fn pack_y_kind(y: i16, kind: u8) -> u32 {
+    (u32::from(y as u16) << 8) | u32::from(kind)
+}
+#[inline]
+fn slot_key(pos: BlockPos) -> u64 {
+    let hi_y = pos.y.wrapping_add(2048) >> 12;
+    (pos.pack() as u64) ^ (hi_y as u64).wrapping_mul(0x517C_C1B7_2722_0A95)
+}
+
 impl Entry {
     fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            packed: AtomicU64::new(0),
-            kind: AtomicU8::new(EMPTY),
+            packed_xz: AtomicU64::new(0),
+            y_and_kind: AtomicU32::new(u32::from(EMPTY)),
         }
     }
     #[inline]
-    fn try_get(&self, packed: u64) -> Option<PathType> {
+    fn try_get(&self, xz: u64, y: i16) -> Option<PathType> {
+        let want_y = u32::from(y as u16);
         for _ in 0..MAX_OPTIMISTIC_RETRIES {
             let s1 = self.seq.load(Ordering::Acquire);
             if s1 & 1 != 0 {
                 spin_loop();
                 continue;
             }
-            let p = self.packed.load(Ordering::Relaxed);
-            let k = self.kind.load(Ordering::Relaxed);
+            let p = self.packed_xz.load(Ordering::Relaxed);
+            let yk = self.y_and_kind.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
             if self.seq.load(Ordering::Relaxed) == s1 {
-                return if p == packed && usize::from(k) < PathType::COUNT {
+                let k = (yk & 0xFF) as u8;
+                return if p == xz && (yk >> 8) == want_y && usize::from(k) < PathType::COUNT {
                     Some(PathType::ALL[usize::from(k)])
                 } else {
                     None
@@ -52,7 +71,8 @@ impl Entry {
         None
     }
     #[inline]
-    fn try_store(&self, packed: u64, kind: PathType) {
+    fn try_store(&self, xz: u64, y: i16, kind: PathType) {
+        let yk = pack_y_kind(y, kind as u8);
         let mut s = self.seq.load(Ordering::Relaxed);
         for _ in 0..MAX_OPTIMISTIC_RETRIES {
             if s & 1 != 0 {
@@ -70,8 +90,8 @@ impl Entry {
                     // Release fence orders the odd-seq publication before payload writes
                     // so concurrent readers' acquire fence + seq re-read detects any tear.
                     fence(Ordering::Release);
-                    self.packed.store(packed, Ordering::Relaxed);
-                    self.kind.store(kind as u8, Ordering::Relaxed);
+                    self.packed_xz.store(xz, Ordering::Relaxed);
+                    self.y_and_kind.store(yk, Ordering::Relaxed);
                     self.seq.store(s.wrapping_add(2), Ordering::Release);
                     return;
                 }
@@ -83,15 +103,18 @@ impl Entry {
         }
     }
     #[inline]
-    fn invalidate(&self, packed: u64) {
+    fn invalidate(&self, xz: u64, y: i16) {
+        let want_y = u32::from(y as u16);
         // Fast lock-free check: an unrelated or already-empty stable slot needs
         // no RMW and dirties no cache line.
         let s1 = self.seq.load(Ordering::Acquire);
         if s1 & 1 == 0 {
-            let p = self.packed.load(Ordering::Relaxed);
-            let k = self.kind.load(Ordering::Relaxed);
+            let p = self.packed_xz.load(Ordering::Relaxed);
+            let yk = self.y_and_kind.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
-            if self.seq.load(Ordering::Relaxed) == s1 && (p != packed || k == EMPTY) {
+            if self.seq.load(Ordering::Relaxed) == s1
+                && (p != xz || (yk >> 8) != want_y || (yk & 0xFF) as u8 == EMPTY)
+            {
                 return;
             }
         }
@@ -109,11 +132,13 @@ impl Entry {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    if self.packed.load(Ordering::Relaxed) == packed
-                        && self.kind.load(Ordering::Relaxed) != EMPTY
+                    let yk = self.y_and_kind.load(Ordering::Relaxed);
+                    if self.packed_xz.load(Ordering::Relaxed) == xz
+                        && (yk >> 8) == want_y
+                        && (yk & 0xFF) as u8 != EMPTY
                     {
                         fence(Ordering::Release);
-                        self.kind.store(EMPTY, Ordering::Relaxed);
+                        self.y_and_kind.store(u32::from(EMPTY), Ordering::Relaxed);
                     }
                     self.seq.store(s.wrapping_add(2), Ordering::Release);
                     return;
@@ -142,19 +167,24 @@ impl PathTypeCache {
         }
     }
     fn get_or_compute(&self, pos: BlockPos, compute: impl FnOnce() -> PathType) -> PathType {
-        let packed = pos.pack() as u64;
-        let cell = &self.slots[slot(packed)];
-        if let Some(kind) = cell.try_get(packed) {
+        let Ok(y) = i16::try_from(pos.y) else {
+            return compute();
+        };
+        let xz = pack_xz(pos);
+        let cell = &self.slots[slot(slot_key(pos))];
+        if let Some(kind) = cell.try_get(xz, y) {
             return kind;
         }
         // In particular, never hold a slot write sequence while a mod runs, even on a miss.
         let kind = compute();
-        cell.try_store(packed, kind);
+        cell.try_store(xz, y, kind);
         kind
     }
     fn invalidate(&self, pos: BlockPos) {
-        let packed = pos.pack() as u64;
-        self.slots[slot(packed)].invalidate(packed);
+        let Ok(y) = i16::try_from(pos.y) else {
+            return;
+        };
+        self.slots[slot(slot_key(pos))].invalidate(pack_xz(pos), y);
     }
 }
 impl World {
@@ -275,7 +305,7 @@ mod tests {
         // Origin packs to 0; verify EMPTY sentinel distinguishes an empty slot from (0, 0, 0).
         let origin = BlockPos::new(0, 0, 0);
         assert_eq!(origin.pack(), 0);
-        assert_eq!(cache.slots[slot(0)].try_get(0), None);
+        assert_eq!(cache.slots[slot(0)].try_get(0, 0), None);
         for (i, &kind) in PathType::ALL.iter().enumerate() {
             let pos = if i == 0 {
                 origin
@@ -362,6 +392,36 @@ mod tests {
                 PathType::WaterBorder
             );
             cache.invalidate(pos);
+        }
+    }
+    #[test]
+    fn extended_height_and_world_border_coordinates_never_alias() {
+        assert!(
+            std::mem::size_of::<Entry>() <= 24,
+            "Entry grew past 24 bytes: {}",
+            std::mem::size_of::<Entry>()
+        );
+        let cache = PathTypeCache::new();
+        let ys = [-4096, -2049, -2048, 0, 1919, 2047, 2048];
+        let xzs = [-30_000_000, 0, 30_000_000];
+        // Crucially, (x, y, z) and (x, y + 4096, z) share the exact same 12-bit packed Y,
+        // so storing both must NEVER collide or return a stale value.
+        for &x in &xzs {
+            for &z in &xzs {
+                for (i, &y) in ys.iter().enumerate() {
+                    let a = BlockPos::new(x, y, z);
+                    let b = BlockPos::new(x, y + 4096, z);
+                    let kind_a = PathType::ALL[i % PathType::COUNT];
+                    let kind_b = PathType::ALL[(i + 7) % PathType::COUNT];
+                    assert_ne!(kind_a, kind_b);
+                    assert_eq!(cache.get_or_compute(a, || kind_a), kind_a);
+                    assert_eq!(cache.get_or_compute(b, || kind_b), kind_b);
+                    // Even if they hash to the same bucket, querying `a` must never read `b`'s kind!
+                    assert_eq!(cache.get_or_compute(a, || kind_a), kind_a);
+                    cache.invalidate(a);
+                    cache.invalidate(b);
+                }
+            }
         }
     }
 }

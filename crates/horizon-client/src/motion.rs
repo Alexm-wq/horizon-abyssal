@@ -2062,7 +2062,7 @@ impl MotionWorld<'_, '_, '_> {
         thread_local! {
             static SCRATCH: std::cell::RefCell<(
                 Vec<MovementRecord>,
-                crate::fast_hash::FxHashSet<i64>,
+                crate::fast_hash::FxHashSet<horizon_core::position::BlockPos>,
                 mod_api::InsideEffects,
             )> = std::cell::RefCell::new((
                 Vec::new(),
@@ -2081,7 +2081,7 @@ impl MotionWorld<'_, '_, '_> {
         });
         struct Restore(
             Vec<MovementRecord>,
-            crate::fast_hash::FxHashSet<i64>,
+            crate::fast_hash::FxHashSet<horizon_core::position::BlockPos>,
             mod_api::InsideEffects,
         );
         impl Drop for Restore {

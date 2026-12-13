@@ -132,6 +132,29 @@ impl ChunkAccess for Filling<'_, '_> {
             && (self.min_y..self.min_y + self.height).contains(&y)
             && self.chunk.set_block_raw(x, y, z, state).is_ok()
     }
+    fn fill_section(&mut self, section_y: i32, state: BlockStateId) -> bool {
+        let Some(base_y) = section_y.checked_mul(16) else {
+            return false;
+        };
+        if base_y < self.min_y || base_y + 16 > self.min_y + self.height {
+            return false;
+        }
+        self.chunk.fill_section_uniform(section_y, state).is_ok()
+    }
+    fn fill_run(&mut self, x: i32, y_start: i32, len: i32, z: i32, state: BlockStateId) -> bool {
+        let pos = self.chunk.position();
+        if len <= 0 || x >> 4 != pos.x || z >> 4 != pos.z {
+            return false;
+        }
+        let lo = y_start.max(self.min_y);
+        let hi = y_start.saturating_add(len).min(self.min_y + self.height);
+        if lo >= hi {
+            return false;
+        }
+        self.chunk
+            .fill_run_exact(x, lo, hi - lo, z, state)
+            .is_ok()
+    }
     fn biome_at(&self, [x, y, z]: [i32; 3]) -> Option<String> {
         let pos = self.chunk.position();
         let inside = x >> 4 == pos.x

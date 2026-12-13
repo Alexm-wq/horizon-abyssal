@@ -26,8 +26,8 @@ pub struct FlatSettings {
     /// `lakes`: the lava lakes (`createLakesList`) take the biome's lakes step.
     pub lakes: bool,
 }
-/// `DimensionType.Y_SIZE`: the most layers `FlatLevelGeneratorSettings` takes.
-const Y_SIZE: i32 = 4064;
+/// Horizon-Abyssal extended `Y_SIZE`: the most layers `FlatLevelGeneratorSettings` takes.
+const Y_SIZE: i32 = 8160;
 
 impl OverworldGenerator {
     /// A superflat overworld (`FlatLevelSource`): the layers where the terrain would be, a

@@ -1,11 +1,10 @@
 use super::*;
-use crate::position::BlockPos;
 
 #[derive(Debug)]
 pub(super) struct CacheCell {
     volume: Option<DensityVolume>,
     buffer: Vec<f32>,
-    value_key: i64,
+    value_key: [i32; 3],
     value: f32,
     active: bool,
 }
@@ -14,7 +13,7 @@ impl Default for CacheCell {
         Self {
             volume: None,
             buffer: Vec::new(),
-            value_key: 0,
+            value_key: [0; 3],
             value: f32::NAN,
             active: false,
         }
@@ -107,7 +106,7 @@ impl DensitySampler for CachingDensitySampler {
         if !context.prepare_cache(self.id)? {
             return self.input.sample_value(context, position);
         }
-        let key = BlockPos::new(position[0], position[1], position[2]).pack();
+        let key = position;
         let cell = &mut context.caches.as_mut().unwrap()[self.id];
         if cell.value_key == key && !cell.value.is_nan() {
             return Ok(cell.value);

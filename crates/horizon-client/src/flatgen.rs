@@ -257,8 +257,8 @@ impl FlatTerrain {
         self.shape.min_y + self.layers.len().min(self.shape.height as usize) as i32
     }
 }
-/// DimensionType.Y_SIZE: the most layers FlatLevelGeneratorSettings takes.
-const Y_SIZE: i64 = 4064;
+/// Horizon-Abyssal extended `Y_SIZE`: the most layers FlatLevelGeneratorSettings takes.
+const Y_SIZE: i64 = 8160;
 
 /// Check layer block identifiers and heights before `from_settings` expands them.
 pub(crate) fn valid_layer_heights(settings: &Tag) -> bool {
@@ -623,9 +623,9 @@ mod tests {
         // validateHeight.
         assert_eq!(
             read(
-                r#"{"layers":[{"block":"stone","height":4000},{"block":"stone","height":100}],"biome":"plains"}"#
+                r#"{"layers":[{"block":"stone","height":8100},{"block":"stone","height":100}],"biome":"plains"}"#
             ),
-            (None, vec!["Sum of layer heights is > 4064".into()])
+            (None, vec!["Sum of layer heights is > 8160".into()])
         );
     }
 

@@ -630,3 +630,43 @@ fn rest_nbt_that_is_not_a_full_chunk_rejected() {
     damaged.extend(new);
     assert_error(&codec, &with_checksum(damaged), "not a full chunk");
 }
+
+/// Horizon-Abyssal: a 6016-block column's 376 sections (more than a byte counts) round
+/// trip through a native record (version 2, a 16-bit section count) and through the Anvil
+/// export, whose sections below Y -2048 carry a Short `Y` (and the chunk a marker).
+#[test]
+fn abyssal_376_section_columns_round_trip() {
+    let shape = LevelShape::new(-4096, 6016, 6016, true, false).unwrap();
+    let ctx = BackendContext { shape, ..context() };
+    let column = shape.column();
+    assert_eq!((column.min_y(), column.sections()), (-4096, 376));
+    let mut chunk = Chunk::with_layout(5, -7, column);
+    Arc::make_mut(&mut chunk.sections[0]).blocks.set(0, 1);
+    Arc::make_mut(&mut chunk.sections[127]).blocks.set(9, 2);
+    Arc::make_mut(&mut chunk.sections[255]).blocks.set(17, 3);
+    Arc::make_mut(&mut chunk.sections[375]).blocks.set(4095, 3);
+    for codec in [Codec::None, Codec::default()] {
+        let codec = ChunkCodec::new(BackendContext { shape, ..context() }, codec).unwrap();
+        let record = codec.encode_chunk(&chunk, None).unwrap();
+        let decoded = full(&codec, &record);
+        assert_eq!((decoded.min_y(), decoded.sections.len()), (-4096, 376));
+        for (s, i, v) in [(0, 0, 1), (127, 9, 2), (255, 17, 3), (375, 4095, 3), (200, 5, 0)] {
+            assert_eq!(decoded.sections[s].blocks.get(i), v, "section {s}");
+        }
+    }
+    let root = save::encode_with(&chunk, ctx.registry, ctx.biomes, ctx.tables, shape);
+    let Some(Tag::List(sections)) = root.tag.get("sections") else {
+        panic!("no sections");
+    };
+    assert_eq!(sections.len(), 376);
+    assert_eq!(sections[0].get("Y"), Some(&Tag::Short(-256)));
+    assert_eq!(sections[127].get("Y"), Some(&Tag::Short(-129)));
+    assert_eq!(sections[128].get("Y"), Some(&Tag::Byte(-128)));
+    assert_eq!(sections[375].get("Y"), Some(&Tag::Byte(119)));
+    assert_eq!(root.tag.get("horizon_extended_y"), Some(&Tag::Byte(1)));
+    let back = save::decode_with(&root, ctx.registry, ctx.biomes, ctx.tables, column).unwrap();
+    assert_eq!(back.sections.len(), 376);
+    for (s, i, v) in [(0, 0, 1), (127, 9, 2), (255, 17, 3), (375, 4095, 3)] {
+        assert_eq!(back.sections[s].blocks.get(i), v, "exported section {s}");
+    }
+}

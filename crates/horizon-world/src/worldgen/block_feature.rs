@@ -464,7 +464,7 @@ impl FillLayerFeature {
             return Err(DecodeError::Field("fill-layer feature type"));
         }
         Ok(Self {
-            height: int_range(required(&object, "height")?, "fill-layer height", 0, 4064)?,
+            height: int_range(required(&object, "height")?, "fill-layer height", 0, 8160)?,
             state: bindings
                 .codec
                 .decode(required(&object, "state")?.get(), false)

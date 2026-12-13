@@ -58,6 +58,8 @@ fn a_jigsaw_structures_reach_stays_inside_vanillas() {
         json!({"max_distance_from_center": 128}),
         json!({"max_distance_from_center": {"horizontal": 1, "vertical": 1}}),
         json!({"max_distance_from_center": {"horizontal": 128, "vertical": 4064}}),
+        json!({"max_distance_from_center": {"horizontal": 128, "vertical": 6016}}),
+        json!({"max_distance_from_center": {"horizontal": 128, "vertical": 8160}}),
         // Absent, the reach stays at the 80 by 80 it had.
         json!({}),
     ] {
@@ -69,7 +71,7 @@ fn a_jigsaw_structures_reach_stays_inside_vanillas() {
         json!({"max_distance_from_center": -8}),
         json!({"max_distance_from_center": {"horizontal": 0, "vertical": 100}}),
         json!({"max_distance_from_center": {"horizontal": 64, "vertical": 0}}),
-        json!({"max_distance_from_center": {"horizontal": 128, "vertical": 4065}}),
+        json!({"max_distance_from_center": {"horizontal": 128, "vertical": 8161}}),
     ] {
         assert!(!places(bad.clone()), "{bad}");
     }

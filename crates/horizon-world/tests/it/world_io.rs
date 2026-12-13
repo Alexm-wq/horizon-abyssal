@@ -325,6 +325,68 @@ fn a_stub_without_its_mcc_is_an_absent_chunk() {
     assert!(reader.read(pos).unwrap().is_none());
 }
 
+/// Horizon-Abyssal: a 6016-block column's sections below -2048 (section Y below -128)
+/// are saved with a Short `Y`, those inside vanilla's range keep their Byte one, and
+/// both are found again at the block's own height, -4096 to +1919, never aliased.
+#[test]
+fn extended_section_y_round_trips_at_6016_blocks() {
+    let palette = |name: &str| {
+        PalettedContainer::uniform(Tag::String(JavaString::from(name)), 4096, 4).unwrap()
+    };
+    let section = |y: Tag, name: &str| {
+        Tag::compound([("Y", y), ("block_states", palette(name).to_nbt())])
+    };
+    let root = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("xPos", Tag::Int(0)),
+            ("zPos", Tag::Int(0)),
+            ("yPos", Tag::Int(-256)),
+            (
+                "sections",
+                Tag::List(vec![
+                    section(Tag::Short(-256), "minecraft:bedrock"),
+                    section(Tag::Short(-129), "minecraft:deepslate"),
+                    section(Tag::Byte(-128), "minecraft:stone"),
+                    section(Tag::Byte(0), "minecraft:water"),
+                    section(Tag::Byte(119), "minecraft:snow_block"),
+                ]),
+            ),
+        ]),
+    };
+    let chunk = ChunkData::new(root).unwrap();
+    for (y, name) in [
+        (-4096, "minecraft:bedrock"),
+        (-4081, "minecraft:bedrock"),
+        (-2064, "minecraft:deepslate"),
+        (-2048, "minecraft:stone"),
+        (0, "minecraft:water"),
+        (1919, "minecraft:snow_block"),
+    ] {
+        let found = chunk.block(BlockPos::new(3, y, 5)).unwrap().unwrap();
+        assert_eq!(found.name, name, "block at y {y}");
+    }
+    // Section -256 is not section 0 (an i8 cast would wrap it there).
+    assert_eq!(chunk.block(BlockPos::new(3, 8, 5)).unwrap().unwrap().name, "minecraft:water");
+    assert!(chunk.block(BlockPos::new(3, -3000, 5)).unwrap().is_none());
+    // Two sections at one height are refused, whatever integer tag names them.
+    let duplicate = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            (
+                "sections",
+                Tag::List(vec![
+                    section(Tag::Byte(-4), "minecraft:stone"),
+                    section(Tag::Short(-4), "minecraft:stone"),
+                ]),
+            ),
+        ]),
+    };
+    assert!(ChunkData::new(duplicate).is_err());
+}
+
 #[test]
 fn chunk_storage_edit_preserves_unknown_fields_and_other_blocks() {
     let palette =

@@ -15,7 +15,8 @@ use horizon_core::{
 use horizon_world::{DATA_VERSION, chunk::legacy_entities, worldgen::blending::BlendingData};
 use std::{io, sync::Arc};
 
-const VERSION: u8 = 1;
+const VERSION_V1: u8 = 1;
+const VERSION: u8 = 2;
 const FLAG_LIT: u8 = 1;
 const FLAG_DELTA: u8 = 2;
 const TAIL_FIELD: usize = 22;
@@ -72,19 +73,25 @@ impl<'a> ChunkCodec<'a> {
         check_coords(chunk.x, chunk.z)?;
         let first =
             i16::try_from(chunk.min_y() >> 4).map_err(|_| invalid("section Y out of range"))?;
-        let count = u8::try_from(chunk.sections.len()).map_err(|_| invalid("too many sections"))?;
+        let count = u16::try_from(chunk.sections.len()).map_err(|_| invalid("too many sections"))?;
+        let extended = count > u16::from(u8::MAX);
+        let version = if extended { VERSION } else { VERSION_V1 };
         let states =
             u32::try_from(context.registry.len()).map_err(|_| invalid("too many block states"))?;
         let fluids = tables::fluids();
         let flags = (u8::from(chunk.lit) * FLAG_LIT) | (u8::from(mask.is_some()) * FLAG_DELTA);
-        let mut payload = vec![VERSION, flags];
+        let mut payload = vec![version, flags];
         payload.extend(chunk.x.to_le_bytes());
         payload.extend(chunk.z.to_le_bytes());
         payload.extend(states.to_le_bytes());
         payload.extend(stamp.to_le_bytes());
         payload.extend(0u32.to_le_bytes());
         payload.extend(first.to_le_bytes());
-        payload.push(count);
+        if extended {
+            payload.extend(count.to_le_bytes());
+        } else {
+            payload.push(count as u8);
+        }
         for hash in [self.blocks.1, self.biomes.1, fluids.1] {
             payload.extend(hash.to_le_bytes());
         }
@@ -565,7 +572,8 @@ impl<'a> Header<'a> {
 
     fn split(payload: &'a [u8]) -> io::Result<(Self, Reader<'a>, Reader<'a>)> {
         let mut reader = Reader(payload);
-        if reader.byte()? != VERSION {
+        let version = reader.byte()?;
+        if version != VERSION && version != VERSION_V1 {
             return Err(invalid("unsupported native chunk version"));
         }
         let flags = reader.byte()?;
@@ -579,7 +587,11 @@ impl<'a> Header<'a> {
         let stamp = u64::from_le_bytes(reader.array()?);
         let tail_at = u32::from_le_bytes(reader.array()?) as usize;
         let first = i32::from(i16::from_le_bytes(reader.array()?));
-        let count = usize::from(reader.byte()?);
+        let count = if version == VERSION_V1 {
+            usize::from(reader.byte()?)
+        } else {
+            usize::from(u16::from_le_bytes(reader.array()?))
+        };
         let mut hashes = [0; 3];
         for hash in &mut hashes {
             *hash = u64::from_le_bytes(reader.array()?);

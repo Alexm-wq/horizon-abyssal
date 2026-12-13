@@ -510,6 +510,19 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
     pub fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
         self.blocks.block(x, y, z)
     }
+    /// The state of every block in the 16-block section starting at block `y`,
+    /// when the whole section holds only one state (no 4,096-entry unpack).
+    pub fn uniform_section_state(&self, y: i32) -> Option<BlockStateId> {
+        let index = self.blocks.section_index(y)?;
+        if y & 15 != 0 {
+            return None;
+        }
+        if self.blocks.non_air[index] == 0 {
+            Some(self.blocks.air)
+        } else {
+            self.blocks.sections[index].uniform_state()
+        }
+    }
     /// The states of the 16-block section starting at block `y` (a multiple
     /// of 16 inside this chunk), in `(y << 8) | (z << 4) | x` order, read in
     /// one pass; false (and `out` untouched) when `y` is not such a start.
@@ -692,6 +705,75 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             left -= take;
         }
         Ok(added)
+    }
+    /// Replace an entire 16x16x16 section (`section_y` in world section coordinates) with a
+    /// single uniform state in O(1) without allocating a 4,096-entry packed buffer.
+    pub fn fill_section_uniform(
+        &mut self,
+        section_y: i32,
+        state: BlockStateId,
+    ) -> Result<(), TerrainError> {
+        let base_y = section_y
+            .checked_mul(16)
+            .ok_or(TerrainError::OutsideBuildHeight)?;
+        let section = self
+            .blocks
+            .section_index(base_y)
+            .ok_or(TerrainError::OutsideBuildHeight)?;
+        self.blocks.sections[section] = BlockSection::uniform(state, self.blocks.registry)?;
+        self.blocks.non_air[section] = if self.blocks.properties.heightmap_state(state).is_air() {
+            0
+        } else {
+            4096
+        };
+        Ok(())
+    }
+    /// Fill a vertical column run `(x, y_start..y_start+len, z)` with `state` while keeping
+    /// per-section `non_air` counts exact for both air and non-air states.
+    pub fn fill_run_exact(
+        &mut self,
+        x: i32,
+        y_start: i32,
+        len: i32,
+        z: i32,
+        state: BlockStateId,
+    ) -> Result<(), TerrainError> {
+        if len <= 0 {
+            return Ok(());
+        }
+        let air = self.blocks.air;
+        let state_is_air = self.blocks.properties.heightmap_state(state).is_air();
+        let mut y = y_start;
+        let mut left = len;
+        while left > 0 {
+            let section = self
+                .blocks
+                .section_index(y)
+                .ok_or(TerrainError::OutsideBuildHeight)?;
+            let local_start = y & 15;
+            let take = (16 - local_start).min(left);
+            if !state_is_air
+                && !self.blocks.sections[section]
+                    .any_state(|s| s != air && self.blocks.properties.heightmap_state(s).is_air())
+            {
+                let now = self.blocks.sections[section].fill_run(
+                    x & 15,
+                    local_start,
+                    z & 15,
+                    take,
+                    state,
+                    air,
+                )?;
+                self.blocks.non_air[section] = self.blocks.non_air[section].saturating_add(now);
+            } else {
+                for dy in 0..take {
+                    self.set_block_raw(x, y + dy, z, state)?;
+                }
+            }
+            y += take;
+            left -= take;
+        }
+        Ok(())
     }
     pub fn update_heightmap(
         &mut self,

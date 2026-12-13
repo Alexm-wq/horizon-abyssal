@@ -56,7 +56,7 @@ impl FluidPicker for GlobalFluidPicker {
         let y = position[1];
         if self.disabled {
             FluidStatus {
-                level: -4064,
+                level: -8192,
                 state: self.air,
             }
         } else if y < (-54).min(self.sea_level) {

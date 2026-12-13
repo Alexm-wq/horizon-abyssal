@@ -63,7 +63,7 @@ impl VerticalAnchor {
         let object: Object = serde_json::from_str(json)?;
         let field = |name| {
             required(&object, name)
-                .and_then(|raw| int_range(raw, name, -2032, 2031))
+                .and_then(|raw| int_range(raw, name, -4096, 4063))
                 .ok()
         };
         // The codec nests exclusive alternatives. An ambiguous inner choice
@@ -94,7 +94,7 @@ impl VerticalAnchor {
             Self::BelowTop(offset) => ("below_top", offset),
             Self::RelativeToSeaLevel(offset) => ("relative_to_sea_level", offset),
         };
-        if !(-2032..=2031).contains(&value) {
+        if !(-4096..=4063).contains(&value) {
             return Err(DecodeError::Field("vertical anchor"));
         }
         Ok(format!("{{\"{name}\":{value}}}"))

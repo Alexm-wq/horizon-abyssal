@@ -710,7 +710,7 @@ mod native_post;
 use crate::render_slots as native_render;
 mod native_shadow;
 mod native_sky;
-mod occlusion;
+pub(crate) mod occlusion;
 mod oit;
 mod oit_features;
 pub(crate) mod output;
@@ -738,7 +738,7 @@ pub use not_drawn::NotDrawn;
 mod page_runs;
 pub mod panorama;
 mod readback;
-mod resident;
+pub(crate) mod resident;
 mod reuse;
 mod rt;
 mod screenshot;
@@ -6669,6 +6669,56 @@ impl Renderer {
             looks: self.look_groups.as_ref(),
         };
         lists.draw(pass, indirect, base, first, count, pulled);
+    }
+    /// Horizon-Abyssal Pillar 2: gives back the video memory of every resident section
+    /// outside the vertical `window` (and its column's surface band, `band`), so a dive
+    /// through a 6016-block column never piles up meshes: what is resident stays within
+    /// the window around the camera. Only meshes go: the sections' cave-culling
+    /// visibility and their detail bits stay (they describe the blocks, not what is
+    /// resident), so occlusion and far terrain's cutout do not change. Returns the
+    /// evicted sections, for the streamer to mesh again once the window comes back.
+    pub fn evict_vertical_window(
+        &mut self,
+        window: &crate::streaming::VerticalWindow,
+        band: impl Fn(i32, i32) -> Option<(i32, i32)>,
+    ) -> Vec<SectionKey> {
+        let (lo, hi) = window.band();
+        let mut bands: crate::fast_hash::FxHashMap<(i32, i32), Option<(i32, i32)>> =
+            Default::default();
+        let keys = self.sections.keys_outside(lo, hi, |(x, sy, z)| {
+            let column_band = *bands.entry((x, z)).or_insert_with(|| band(x, z));
+            !window.contains(sy, column_band)
+        });
+        let mut released = Vec::with_capacity(keys.len());
+        for &key in &keys {
+            if let Some(section) = self.sections.remove(key) {
+                released.push(section);
+            }
+            self.ray_mark(key);
+            // Fades in again when it comes back.
+            self.section_uploaded.remove(&key);
+            self.lod_retiring.remove(&key);
+            self.upload_retries.uploaded(key);
+        }
+        self.release_meshes(released);
+        keys
+    }
+    /// Sections the streamer set aside outside the vertical window count as known for
+    /// far terrain's cutout (`lod_detail_columns`): a column is drawn by its sections
+    /// once those the window holds are meshed.
+    pub fn mark_detail_known(&mut self, keys: &[SectionKey]) {
+        for &key in keys {
+            self.set_detail(key, true);
+        }
+    }
+    /// Bytes of vertices the resident sections hold in video memory, counting every quad
+    /// at the full vertex layout (an upper bound when solid quads are packed).
+    pub fn resident_section_bytes(&self) -> u64 {
+        let vertex = std::mem::size_of::<TerrainVertex>() as u64;
+        self.sections
+            .values()
+            .map(|s| (u64::from(s.solid) + u64::from(s.translucent)) * 4 * vertex)
+            .sum()
     }
     fn release_section(&mut self, key: SectionKey) {
         if let Some(s) = self.sections.remove(key) {

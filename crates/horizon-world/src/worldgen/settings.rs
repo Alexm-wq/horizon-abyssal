@@ -14,7 +14,7 @@ impl NoiseSettings {
     /// Vanilla's create helper checks the wrapped upper bound, then height
     /// alignment, then minimum alignment. JSON adds stricter field bounds.
     pub fn create(min_y: i32, height: i32) -> Result<Self, DecodeError> {
-        if min_y.wrapping_add(height) > 2032 {
+        if min_y.wrapping_add(height) > 4064 {
             return Err(DecodeError::Field("noise upper bound"));
         }
         if height % 16 != 0 {
@@ -27,8 +27,8 @@ impl NoiseSettings {
     }
     pub fn from_json(json: &str) -> Result<Self, DecodeError> {
         let object: Object = serde_json::from_str(json)?;
-        let min_y = int_range(required(&object, "min_y")?, "noise minimum", -2032, 2031)?;
-        let height = int_range(required(&object, "height")?, "noise height", 0, 4064)?;
+        let min_y = int_range(required(&object, "min_y")?, "noise minimum", -4096, 4063)?;
+        let height = int_range(required(&object, "height")?, "noise height", 0, 8160)?;
         Self::create(min_y, height)
     }
     /// Accessor maximum is minimum + height - 1 with Java integer wrapping.

@@ -377,6 +377,29 @@ impl<T> Resident<T> {
         }
         removed
     }
+    /// The keys of the resident sections `evict` picks, among the columns whose
+    /// sections reach past `lo..=hi` (Horizon-Abyssal's vertical window): a column
+    /// lying wholly inside it is passed over on its header alone.
+    pub fn keys_outside(
+        &self,
+        lo: i32,
+        hi: i32,
+        mut evict: impl FnMut(SectionKey) -> bool,
+    ) -> Vec<SectionKey> {
+        let mut keys = Vec::new();
+        for (header, column) in self.column_headers.iter().zip(&self.columns) {
+            if header.low >= lo && header.high <= hi {
+                continue;
+            }
+            for &(sy, _) in &column.sections {
+                let key = (header.x, sy, header.z);
+                if evict(key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
+    }
     pub fn remove(&mut self, key: SectionKey) -> Option<T> {
         let slot = self.slots.remove(&key)?;
         self.removals += 1;

@@ -276,6 +276,10 @@ impl Game<'_> {
                 .remote
                 .as_ref()
                 .map_or(own, |r| view_center(own, r.chunk_center));
+            // Horizon-Abyssal: the camera's section, for the vertical mesh window.
+            let bottom = f64::from(self.world.bottom_y());
+            self.streaming.camera_section_y =
+                Some(((p.position.y - bottom) / 16.0).floor() as i32);
         }
         horizon_client::spans::time("tick_pregen", || self.tick_pregen());
         // A headless game has nothing to draw sections with: like a server's, they aren't
@@ -482,6 +486,15 @@ impl Game<'_> {
     /// nothing, drops the meshes it was handed and only runs the
     /// headless release at the end.
     fn present_chunks(&mut self, uploads: Uploads, unloaded: &[Arc<horizon_client::chunk::Chunk>]) {
+        // Horizon-Abyssal: meshes of sections the vertical window left while they were
+        // meshed wait for it to come back instead of taking video memory.
+        let mut uploads = uploads;
+        let outside = self
+            .streaming
+            .defer_outside_window(&self.world, &mut uploads);
+        if !outside.is_empty() {
+            self.streaming.free(outside);
+        }
         let (far_distance, far_reduced) =
             horizon_client::spans::time("far_terrain_choice", || self.far_terrain_choice());
         // Terrain still on its way from the server (single player's integrated one
@@ -577,6 +590,27 @@ impl Game<'_> {
                 self.streaming.free(spent);
             }
             renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
+            // Horizon-Abyssal Pillar 2: once the camera has moved two sections, the meshes
+            // outside the vertical window (and the surface band) give their video memory
+            // back, to be meshed again when the window returns; sections set aside outside
+            // it count as known for far terrain's cutout.
+            if let Some(window) = self.streaming.take_vertical_eviction(&self.world) {
+                let world = &self.world;
+                let evicted = renderer.evict_vertical_window(&window, |x, z| {
+                    horizon_client::streaming::vertical_surface_band(world, &window, x, z)
+                });
+                if !evicted.is_empty() {
+                    let mut spent = Vec::new();
+                    self.pending_uploads
+                        .remove_keys(evicted.iter().copied(), &mut spent);
+                    self.streaming.defer_evicted(evicted);
+                    self.streaming.free(spent);
+                }
+            }
+            let known = self.streaming.take_deferred_known();
+            if !known.is_empty() {
+                renderer.mark_detail_known(&known);
+            }
             // Sections whose mesh the arena refused: meshed again, as an edit's section
             // is, once their retry comes due. The mesh is dropped with the uploads above,
             // so this is the only way back for them.

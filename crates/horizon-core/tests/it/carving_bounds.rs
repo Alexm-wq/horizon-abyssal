@@ -2,12 +2,14 @@ use horizon_core::carving::{CarvingMask, CarvingMaskError};
 
 #[test]
 fn invalid_bounds_and_growth_fail_without_changing_existing_cells() {
-    for (min, max) in [(0, -1), (0, 4064), (i32::MIN, i32::MAX)] {
+    for (min, max) in [(0, -1), (0, 8160), (i32::MIN, i32::MAX)] {
         assert!(matches!(
             CarvingMask::new(min, max),
             Err(CarvingMaskError::InvalidBounds)
         ));
     }
+    let abyssal = CarvingMask::new(-4096, 1919).unwrap();
+    assert_eq!((abyssal.min_y(), abyssal.max_y()), (-4096, 1919));
     let mut mask = CarvingMask::new(-64, 319).unwrap();
     mask.carve(0, -64, 0).unwrap();
     mask.carve(15, 319, 15).unwrap();

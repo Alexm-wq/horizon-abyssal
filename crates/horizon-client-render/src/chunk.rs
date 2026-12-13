@@ -191,9 +191,11 @@ impl ColumnLayout {
             sections: ((high - low) / 16) as usize,
         }
     }
-    /// `DimensionType.MIN_Y`, `MAX_Y`: 12 bits of `BlockPos` Y, less 32.
-    pub const LOWEST_Y: i32 = -2032;
-    pub const HIGHEST_Y: i32 = 2031;
+    /// Horizon-Abyssal extended vertical range: up to 510 world sections
+    /// (`8160` blocks, leaving `+2` light sections inside 512-bit `SectionMask`).
+    pub const LOWEST_Y: i32 = -4096;
+    pub const HIGHEST_Y: i32 = 4063;
+    pub const MAX_HEIGHT: i32 = 8160;
     /// A dimension type's `min_y` and `height`, as its codec accepts them:
     /// multiples of 16, at least 16 high, within `LOWEST_Y..=HIGHEST_Y`.
     pub fn new(min_y: i32, height: i32) -> Result<Self, String> {
@@ -1730,7 +1732,16 @@ mod tests {
         let tall = ColumnLayout::new(-64, 2096).unwrap();
         assert_eq!((tall.sections(), tall.max_y()), (131, 2032));
         assert!(ColumnLayout::new(-2032, 4064).is_ok());
-        for (min_y, height) in [(-64, 2112), (-2048, 64), (-60, 384), (0, 250), (0, 0)] {
+        // Horizon-Abyssal 6016-block Overworld (-4096..+1919, 376 sections) and full 8160 cap.
+        let abyssal = ColumnLayout::new(-4096, 6016).unwrap();
+        assert_eq!((abyssal.sections(), abyssal.min_y(), abyssal.max_y()), (376, -4096, 1920));
+        assert_eq!(abyssal.section_index(-4096), Some(0));
+        assert_eq!(abyssal.section_index(1919), Some(375));
+        assert_eq!(abyssal.section_index(1920), None);
+        assert_eq!(abyssal.section_y(0), -4096);
+        assert_eq!(abyssal.section_y(375), 1904);
+        assert!(ColumnLayout::new(-4096, 8160).is_ok());
+        for (min_y, height) in [(-64, 4144), (-4112, 64), (-4096, 8176), (-60, 384), (0, 250), (0, 0)] {
             assert!(
                 ColumnLayout::new(min_y, height).is_err(),
                 "{min_y} {height}"

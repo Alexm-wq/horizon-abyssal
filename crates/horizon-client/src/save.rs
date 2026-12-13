@@ -1835,8 +1835,13 @@ fn encode_sections(
         }
         let (block_states, biomes_tag) =
             section_nbt::palettes(section, registry, biomes, tables, palette_cache);
+        let y_tag = if (-128..=127).contains(&y) {
+            Tag::Byte(y as i8)
+        } else {
+            Tag::Short(y as i16)
+        };
         let mut entries = vec![
-            ("Y", Tag::Byte(y as i8)),
+            ("Y", y_tag),
             ("block_states", block_states),
             ("biomes", biomes_tag),
         ];
@@ -1965,6 +1970,9 @@ fn encode_root(
     let mut root = extras
         .map(|e| Tag::Compound(e.root.clone()))
         .unwrap_or_else(|| Tag::Compound(Compound::new()));
+    let extended_y = sections
+        .iter()
+        .any(|s| matches!(s.get("Y"), Some(Tag::Short(_))));
     for (key, value) in [
         ("DataVersion", Tag::Int(DATA_VERSION)),
         ("xPos", Tag::Int(chunk.x)),
@@ -1977,6 +1985,9 @@ fn encode_root(
         ("block_entities", Tag::List(block_entities)),
     ] {
         put(&mut root, key, value);
+    }
+    if extended_y {
+        put(&mut root, "horizon_extended_y", Tag::Byte(1));
     }
     if let Some(Tag::Compound(map)) = Some(&mut root) {
         if let Some(extras) = extras

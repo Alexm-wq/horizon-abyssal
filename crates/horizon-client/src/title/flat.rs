@@ -14,8 +14,8 @@ use horizon_core::nbt::Tag;
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
-/// DimensionType.Y_SIZE: the most blocks a flat generator takes.
-const Y_SIZE: i32 = 4064;
+/// Horizon-Abyssal extended `Y_SIZE`: the most blocks a flat generator takes.
+const Y_SIZE: i32 = 8160;
 /// The list's row width (ObjectSelectionList.getRowWidth).
 const ROW_WIDTH: f32 = 220.0;
 /// The header row above the layers.
@@ -1203,12 +1203,12 @@ mod tests {
             "zero-height layers stay"
         );
         assert_eq!(
-            layers("4000*stone,100*dirt,grass_block"),
-            Some(vec![layer("stone", 4000), layer("dirt", 64)]),
+            layers("8100*stone,100*dirt,grass_block"),
+            Some(vec![layer("stone", 8100), layer("dirt", 60)]),
             "layers past Y_SIZE are dropped"
         );
         assert_eq!(
-            parse("4064*stone,Stone"),
+            parse("8160*stone,Stone"),
             None,
             "a dropped layer is still checked"
         );

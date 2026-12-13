@@ -1,23 +1,23 @@
 //! Sets of section indexes in a chunk column, a bit per section.
 //!
-//! Vanilla's tallest level has 254 sections (`DimensionType.Y_SIZE / 16`), and
-//! light data adds a section below and above it: 256 bits hold every layout a
-//! dimension type allows.
+//! Horizon-Abyssal supports up to 510 world sections (`8160` blocks,
+//! `-4096..=4063`), and light data adds a section below and above it: 512 bits
+//! (`[u64; 8]`, one 64-byte cache line) hold every layout a dimension type allows.
 
 /// Section indexes of one column, 0 being the lowest.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SectionMask([u64; 4]);
+pub struct SectionMask([u64; 8]);
 
 impl SectionMask {
-    pub const CAPACITY: usize = 256;
-    pub const EMPTY: Self = Self([0; 4]);
-    pub const ALL: Self = Self([u64::MAX; 4]);
+    pub const CAPACITY: usize = 512;
+    pub const EMPTY: Self = Self([0; 8]);
+    pub const ALL: Self = Self([u64::MAX; 8]);
 
     /// The indexes `0..n`.
     pub const fn below(n: usize) -> Self {
-        let mut words = [0; 4];
+        let mut words = [0; 8];
         let mut w = 0;
-        while w < 4 {
+        while w < 8 {
             let bits = n.saturating_sub(w * 64);
             words[w] = if bits >= 64 {
                 u64::MAX
@@ -46,7 +46,7 @@ impl SectionMask {
         self.0[i >> 6] &= !(1 << (i & 63));
     }
     pub fn is_empty(&self) -> bool {
-        self.0 == [0; 4]
+        self.0 == [0; 8]
     }
     pub fn len(&self) -> usize {
         self.0.iter().map(|w| w.count_ones() as usize).sum()
@@ -126,22 +126,29 @@ mod tests {
     #[test]
     fn sets_across_words() {
         let mut mask = SectionMask::EMPTY;
-        for i in [0, 23, 63, 64, 130, 255] {
+        for i in [0, 23, 63, 64, 130, 255, 256, 375, 377, 511] {
             mask.insert(i);
         }
-        assert_eq!(mask.iter().collect::<Vec<_>>(), [0, 23, 63, 64, 130, 255]);
-        assert_eq!(mask.len(), 6);
-        assert!(mask.contains(130) && !mask.contains(131) && !mask.contains(300));
+        assert_eq!(
+            mask.iter().collect::<Vec<_>>(),
+            [0, 23, 63, 64, 130, 255, 256, 375, 377, 511]
+        );
+        assert_eq!(mask.len(), 10);
+        assert!(mask.contains(130) && !mask.contains(131) && !mask.contains(600));
+        assert!(mask.contains(256) && mask.contains(375) && mask.contains(511));
         mask.remove(64);
-        assert_eq!(mask.from(24).iter().collect::<Vec<_>>(), [63, 130, 255]);
-        assert_eq!(mask.from(256), SectionMask::EMPTY);
+        assert_eq!(
+            mask.from(24).iter().collect::<Vec<_>>(),
+            [63, 130, 255, 256, 375, 377, 511]
+        );
+        assert_eq!(mask.from(512), SectionMask::EMPTY);
         assert_eq!(mask.from(0), mask);
         assert!(SectionMask::EMPTY.is_empty() && !mask.is_empty());
     }
 
     #[test]
     fn below_counts_whole_and_partial_words() {
-        for n in [0, 1, 24, 63, 64, 65, 131, 254, 256] {
+        for n in [0, 1, 24, 63, 64, 65, 131, 254, 256, 376, 378, 510, 512] {
             let mask = SectionMask::below(n);
             assert_eq!(mask.len(), n);
             assert_eq!(mask.iter().collect::<Vec<_>>(), (0..n).collect::<Vec<_>>());

@@ -89,7 +89,7 @@ impl CanyonCarver {
         let thickness = self.shape.thickness.sample(random);
         let end = (112f32 * self.shape.distance_factor.sample(random)) as i32;
         let mut local = LegacyRandom::new(random.next_long());
-        if !(1..=4064).contains(&context.height)
+        if !(1..=8160).contains(&context.height)
             || output.min_y() < context.min_y
             || i64::from(output.max_y()) > i64::from(context.min_y) + i64::from(context.height)
         {

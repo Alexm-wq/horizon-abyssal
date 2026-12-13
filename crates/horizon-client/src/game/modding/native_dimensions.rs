@@ -519,9 +519,11 @@ mod tests {
             }
         }
         for (min_y, height, logical_height) in [
+            (-4096, 6016, 6016),
+            (-4096, 8160, 8160),
             (-2032, 16, 0),
             (-2032, 4064, 4064),
-            (2016, 16, 16),
+            (4048, 16, 16),
             (-64, 384, 384),
         ] {
             let settings = DimensionSettings {
@@ -542,13 +544,13 @@ mod tests {
         }
         let retained = mod_api::__private::dimension_declarations();
         for (min_y, height, logical_height) in [
-            (-2048, 16, 0),
+            (-4112, 16, 0),
             (-63, 16, 0),
             (0, 0, 0),
             (0, 17, 0),
             (0, 16, -1),
             (0, 16, 17),
-            (2016, 32, 0),
+            (4048, 32, 0),
             (2016, 2147483632, 0),
         ] {
             let settings = DimensionSettings {

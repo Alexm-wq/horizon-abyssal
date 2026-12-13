@@ -389,7 +389,7 @@ pub fn sweep_inside_blocks<W: InsideWalk>(
     walk: &mut W,
     from: horizon_core::geometry::Vec3,
     to: horizon_core::geometry::Vec3,
-    visited: &mut crate::fast_hash::FxHashSet<i64>,
+    visited: &mut crate::fast_hash::FxHashSet<horizon_core::position::BlockPos>,
     effects: &mut mod_api::InsideEffects,
     max_iterations: i32,
 ) -> Result<i32, W::Error> {
@@ -409,7 +409,7 @@ pub fn sweep_inside_blocks_shared<W: InsideWalk>(
     walk: &mut W,
     from: horizon_core::geometry::Vec3,
     to: horizon_core::geometry::Vec3,
-    visited: &mut crate::fast_hash::FxHashSet<i64>,
+    visited: &mut crate::fast_hash::FxHashSet<horizon_core::position::BlockPos>,
     effects: &mut mod_api::InsideEffects,
     max_iterations: i32,
     share: &mut Share<'_>,
@@ -506,7 +506,7 @@ pub fn sweep_inside_blocks_shared<W: InsideWalk>(
                 .collided_along_vector(to.subtract(from), &boxes),
         };
         let inside_fluid = walk.collided_with_fluid(p, from, to);
-        if !(inside_block || inside_fluid) || !visited.insert(p.pack()) {
+        if !(inside_block || inside_fluid) || !visited.insert(p) {
             continue;
         }
         if inside_block {
@@ -530,7 +530,7 @@ pub fn sweep_inside_blocks_shared<W: InsideWalk>(
 pub fn sweep_movements<W: InsideWalk>(
     walk: &mut W,
     movements: &[horizon_world::entity_move::MovementRecord],
-    visited: &mut crate::fast_hash::FxHashSet<i64>,
+    visited: &mut crate::fast_hash::FxHashSet<horizon_core::position::BlockPos>,
     effects: &mut mod_api::InsideEffects,
 ) -> Result<(), W::Error> {
     sweep_movements_shared(walk, movements, visited, effects, &mut Share::Off)
@@ -541,7 +541,7 @@ pub fn sweep_movements<W: InsideWalk>(
 pub fn sweep_movements_shared<W: InsideWalk>(
     walk: &mut W,
     movements: &[horizon_world::entity_move::MovementRecord],
-    visited: &mut crate::fast_hash::FxHashSet<i64>,
+    visited: &mut crate::fast_hash::FxHashSet<horizon_core::position::BlockPos>,
     effects: &mut mod_api::InsideEffects,
     share: &mut Share<'_>,
 ) -> Result<(), W::Error> {

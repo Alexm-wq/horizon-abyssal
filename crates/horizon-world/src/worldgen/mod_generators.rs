@@ -33,6 +33,41 @@ pub trait ChunkAccess {
     /// `setBlockState`: write `state` at `pos`, answering whether it was
     /// written. A position outside the chunk or that range is skipped.
     fn set_block(&mut self, pos: [i32; 3], state: BlockStateId) -> bool;
+    /// Fill an entire 16x16x16 section (`section_y` in world section coordinates) with a
+    /// uniform `state`, returning whether the section lay inside the chunk's fill range.
+    /// Generators producing tall uniform water/air/stone columns avoid transient 4,096-entry
+    /// allocations by calling this instead of looping over every block.
+    fn fill_section(&mut self, section_y: i32, state: BlockStateId) -> bool {
+        let Some(base_y) = section_y.checked_mul(16) else {
+            return false;
+        };
+        if base_y < self.min_y() || base_y + 16 > self.min_y() + self.height() {
+            return false;
+        }
+        let bx = self.pos().x * 16;
+        let bz = self.pos().z * 16;
+        let mut ok = true;
+        for dy in 0..16 {
+            for dz in 0..16 {
+                for dx in 0..16 {
+                    ok &= self.set_block([bx + dx, base_y + dy, bz + dz], state);
+                }
+            }
+        }
+        ok
+    }
+    /// Fill a vertical run `(x, y_start..y_start+len, z)` with `state`, skipping blocks
+    /// outside the chunk or its fill range. Returns whether at least one block was written.
+    fn fill_run(&mut self, x: i32, y_start: i32, len: i32, z: i32, state: BlockStateId) -> bool {
+        if len <= 0 {
+            return false;
+        }
+        let mut any = false;
+        for dy in 0..len {
+            any |= self.set_block([x, y_start + dy, z], state);
+        }
+        any
+    }
     /// The name of the biome stored at block `pos` of this chunk (`minecraft:plains`), read from
     /// the chunk's biome cells, which are filled before the terrain. None for a position outside
     /// the chunk or its range, and for a chunk whose level has no named biome table.

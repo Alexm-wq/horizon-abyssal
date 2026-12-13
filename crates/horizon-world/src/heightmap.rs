@@ -107,13 +107,13 @@ impl Heightmap {
     pub fn heap_bytes(&self) -> usize {
         self.data.heap_bytes()
     }
-    /// Bounded to the vanilla codec's positive, aligned vertical ranges.
+    /// Bounded to Horizon-Abyssal's extended aligned vertical range (`-4096..=4063`, up to `8160`).
     pub fn new(kind: HeightmapType, min_y: i32, height: i32) -> Result<Self, HeightmapError> {
-        if !(-2032..=2031).contains(&min_y)
-            || !(16..=4064).contains(&height)
+        if !(-4096..=4063).contains(&min_y)
+            || !(16..=8160).contains(&height)
             || min_y % 16 != 0
             || height % 16 != 0
-            || min_y + height > 2032
+            || i64::from(min_y) + i64::from(height) > 4064
         {
             return Err(HeightmapError::InvalidBounds);
         }
@@ -276,5 +276,79 @@ impl Heightmap {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct TestState(bool);
+    impl HeightmapState for TestState {
+        fn is_air(self) -> bool {
+            !self.0
+        }
+        fn is_air_block(self) -> bool {
+            !self.0
+        }
+        fn has_fluid(self) -> bool {
+            false
+        }
+        fn blocks_motion_in_heightmap(self) -> bool {
+            self.0
+        }
+        fn blocks_motion_in_heightmap_no_leaves(self) -> bool {
+            self.0
+        }
+    }
+
+    struct SingleColumnChunk {
+        min_y: i32,
+        height: i32,
+        top_solid_y: Option<i32>,
+    }
+    impl HeightmapChunk for SingleColumnChunk {
+        type State = TestState;
+        fn min_y(&self) -> i32 {
+            self.min_y
+        }
+        fn height(&self) -> i32 {
+            self.height
+        }
+        fn highest_section_y(&self) -> i32 {
+            self.min_y + self.height - 16
+        }
+        fn block_state(&self, x: i32, y: i32, z: i32) -> Self::State {
+            TestState(x == 3 && z == 5 && self.top_solid_y.is_some_and(|top| y <= top))
+        }
+    }
+
+    /// Blueprint §6 Test 1: a 6,016-block heightmap (`-4096..+1919`) packs 256 entries at
+    /// 13 bits/entry into 64 u64 longs and tracks heights across the entire depth range.
+    #[test]
+    fn heightmap_at_6016_blocks_uses_13_bits_and_64_longs() {
+        let mut hm = Heightmap::new(HeightmapType::WorldSurface, -4096, 6016).unwrap();
+        assert_eq!(hm.data.bits(), 13);
+        assert_eq!(hm.raw_data().len(), 64);
+        let mut chunk = SingleColumnChunk {
+            min_y: -4096,
+            height: 6016,
+            top_solid_y: Some(1919),
+        };
+        assert!(hm.update(&chunk, 3, 1919, 5, TestState(true)).unwrap());
+        assert_eq!(hm.first_available(3, 5).unwrap(), 1920);
+        assert_eq!(hm.highest_taken(3, 5).unwrap(), 1919);
+        // Remove ceiling down to deep abyssal floor y = -4096.
+        chunk.top_solid_y = Some(-4096);
+        assert!(hm.update(&chunk, 3, 1919, 5, TestState(false)).unwrap());
+        assert_eq!(hm.first_available(3, 5).unwrap(), -4095);
+        assert_eq!(hm.highest_taken(3, 5).unwrap(), -4096);
+        // Full engine cap 8,160 (-4096..+4063) still fits in 13 bits/entry (8160 <= 8191, 64 longs).
+        let cap = Heightmap::new(HeightmapType::WorldSurface, -4096, 8160).unwrap();
+        assert_eq!(cap.data.bits(), 13);
+        assert_eq!(cap.raw_data().len(), 64);
+        assert!(Heightmap::new(HeightmapType::WorldSurface, -4112, 6016).is_err());
+        assert!(Heightmap::new(HeightmapType::WorldSurface, -4096, 8176).is_err());
     }
 }

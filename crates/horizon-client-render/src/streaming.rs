@@ -1073,6 +1073,22 @@ pub struct Streaming {
     immediate_scratch: MeshScratch,
     /// Frames left before nearby sections are meshed synchronously again (`NEARBY_COOLDOWN_FRAMES`).
     nearby_cooldown: immediate_mesh::NearbyCooldown,
+    /// Horizon-Abyssal Pillar 2: the camera's section index (from the column's bottom), set
+    /// by the game each frame; with `vertical_render_sections`, the vertical window.
+    pub camera_section_y: Option<i32>,
+    /// Sections meshed above and below the camera's (`VerticalWindow::v_rd`).
+    pub vertical_render_sections: i32,
+    /// Dirty or evicted sections outside the vertical window, meshed once it reaches them.
+    outside_window: FxHashMap<(i32, i32), SectionMask>,
+    /// The camera section the outside sections were last brought back for, and the one
+    /// the renderer last evicted for.
+    window_requeued_at: Option<i32>,
+    window_evicted_at: Option<i32>,
+    /// Sections newly set aside outside the window, for the renderer to count as known
+    /// (`Renderer::mark_detail_known`).
+    newly_deferred: Vec<(i32, i32, i32)>,
+    /// Sections handed to the renderer as empty without a mesh job (`PreMesh::skip`).
+    pub uniform_skipped_total: u64,
 }
 /// Snapshot only after a scan found no missing candidates. Public range fields
 /// and `World::chunks` can change without going through Streaming, so compare
@@ -1557,6 +1573,8 @@ mod mesh_job;
 mod regenerate;
 mod relight_now;
 mod viewed_meshing;
+#[cfg(test)]
+mod vertical_window_tests;
 use bounded::nearest_first;
 use dynamic_emission::light_region_ready;
 use forced_cover::ForcedCover;
@@ -1703,6 +1721,13 @@ impl Streaming {
             immediate_faces: None,
             immediate_scratch: MeshScratch::default(),
             nearby_cooldown: Default::default(),
+            camera_section_y: None,
+            vertical_render_sections: vertical_render_sections_setting(),
+            outside_window: Default::default(),
+            window_requeued_at: None,
+            window_evicted_at: None,
+            newly_deferred: Vec::new(),
+            uniform_skipped_total: 0,
         }
     }
     /// Shares generation resources, but gives distant work its own worker state.
@@ -1726,6 +1751,10 @@ impl Streaming {
             .retain(|job| !matches!(job.job, Job::Mesh(..)));
         self.meshing.clear();
         self.compile_started.clear();
+        self.outside_window.clear();
+        self.newly_deferred.clear();
+        self.window_requeued_at = None;
+        self.window_evicted_at = None;
         Self::mark_loaded_sections_dirty(world, &self.lit);
     }
     /// The resident sections `LevelExtractor.allChanged` queues again. An
@@ -1825,6 +1854,10 @@ impl Streaming {
             self.meshing.clear();
             self.compile_started.clear();
             self.waiting.clear();
+            self.outside_window.clear();
+            self.newly_deferred.clear();
+            self.window_requeued_at = None;
+            self.window_evicted_at = None;
         } else {
             forget_pending_sections(
                 &mut self.meshing,
@@ -1833,6 +1866,13 @@ impl Streaming {
                 gone,
                 world.layout().sections() as i32,
             );
+            for key in gone {
+                self.outside_window.remove(key);
+            }
+            if !self.newly_deferred.is_empty() {
+                self.newly_deferred
+                    .retain(|&(x, _, z)| !gone.contains(&(x, z)));
+            }
         }
         // `ChunkTaskPriorityQueue.release` for each of them (`ChunkTaskDispatcher`'s
         // `release(col, true)` from the chunk's unload): the jobs still queued for a
@@ -2451,9 +2491,14 @@ impl Streaming {
                     self.meshed.remove(key);
                     self.lighting.remove(key);
                     self.light_snapshots.remove(key);
+                    self.outside_window.remove(key);
                     world.dirty_sections.take_column(key.0, key.1);
                 }
                 let far_set: FxHashSet<(i32, i32)> = far.iter().copied().collect();
+                if !self.newly_deferred.is_empty() {
+                    self.newly_deferred
+                        .retain(|&(x, _, z)| !far_set.contains(&(x, z)));
+                }
                 forget_pending_sections(
                     &mut self.meshing,
                     &mut self.compile_started,
@@ -2538,7 +2583,7 @@ impl Streaming {
         commit: StreamingCommit,
     ) -> (Vec<((i32, i32, i32), SectionMesh)>, Vec<Arc<Chunk>>) {
         let StreamingCommit {
-            uploads,
+            mut uploads,
             removed,
             paused,
         } = commit;
@@ -2846,6 +2891,8 @@ impl Streaming {
         // low frame rate at a wide distance), meshing on held gigabytes of
         // them until the system swapped.
         let room = (self.workers * 32).saturating_sub(self.meshing.len() + self.upload_backlog);
+        let window = self.vertical_window(world);
+        self.requeue_window(world, window);
         // Column by column: skip scanning dirty columns entirely when no mesh
         // room is available or nothing is dirty.
         if room > 0 && !world.dirty_sections.is_empty() {
@@ -2897,6 +2944,21 @@ impl Streaming {
             // columns and building their regions under this lock held every worker that
             // finished a job meanwhile, whatever it would have run next.
             let mut batch = std::mem::take(&mut self.mesh_jobs_scratch);
+            let context = self.shared.context.read().unwrap().clone();
+            let hidden_empty = context.hidden_states.is_empty();
+            let skip_fn = |region: &[[Option<&Chunk>; 3]; 3], sy: i32| {
+                context
+                    .tables
+                    .uniform_skip_visibility(region, sy, hidden_empty)
+            };
+            let mut skipped = Vec::new();
+            let mut pre = PreMesh {
+                window,
+                skip: Some(&skip_fn),
+                skipped: &mut skipped,
+                deferred: &mut self.outside_window,
+                newly_deferred: &mut self.newly_deferred,
+            };
             let submitted = submit_mesh_candidates(
                 world,
                 &mut candidates,
@@ -2907,7 +2969,23 @@ impl Streaming {
                 &mut self.sequence,
                 &mut self.order,
                 &mut batch,
+                &mut pre,
             );
+            // Their empty meshes go to the renderer as a worker's would: the old mesh is
+            // released and the visibility recorded, with no job and no video memory.
+            for (key, visibility) in skipped {
+                self.sequence += 1;
+                self.compile_started.insert(key, self.sequence);
+                self.meshed_total += 1;
+                self.uniform_skipped_total += 1;
+                uploads.push((
+                    key,
+                    SectionMesh {
+                        visibility,
+                        ..SectionMesh::default()
+                    },
+                ));
+            }
             if !batch.is_empty() {
                 self.shared.queue.lock().unwrap().extend(batch.drain(..));
             }
@@ -3110,6 +3188,10 @@ impl Streaming {
         self.waiting.clear();
         self.meshing.clear();
         self.lighting.clear();
+        self.outside_window.clear();
+        self.newly_deferred.clear();
+        self.window_requeued_at = None;
+        self.window_evicted_at = None;
         self.jobs.notify_all();
     }
     /// `abort_generation` for a crash stop: a worker that panicked cannot
@@ -3152,6 +3234,8 @@ impl Streaming {
         self.mesh_candidates_scratch.shrink_to_fit();
         self.mesh_columns_scratch.shrink_to_fit();
         self.light_log.shrink_to_fit();
+        self.outside_window.shrink_to_fit();
+        self.newly_deferred.shrink_to_fit();
     }
     /// Save what generation holds outside the world: the proto chunks
     /// decoration wrote to. With `wait`, the decorations, columns and saves
@@ -4414,14 +4498,269 @@ fn blocked_by_a_failed_generation(
     })
 }
 
+/// Horizon-Abyssal Pillar 2: the sections around the camera that are meshed and kept in
+/// video memory, so a tall column's terrain costs `O(RD² × V_RD)` rather than growing
+/// with its height. A section is in it within `v_rd` sections of the camera's, or in its
+/// column's high-altitude surface band when the camera is above the surface (so the sea
+/// and canyon walls stay visible from a peak 1,000 blocks up, while diving deep below
+/// the surface evicts surface meshes cleanly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerticalWindow {
+    /// The camera's section index (from the column's bottom).
+    pub camera: i32,
+    /// Sections kept above and below the camera's.
+    pub v_rd: i32,
+    /// Extra margin added by [`Self::evicting`]: strictly widens both the camera band
+    /// and the surface-band activation threshold so `active ⊆ evicting` always holds.
+    pub evict_margin: i32,
+}
+impl VerticalWindow {
+    /// Sections kept around the camera by default (320 blocks each way).
+    pub const DEFAULT_SECTIONS: i32 = 20;
+    /// Extra sections a resident mesh may drift past the window before it is evicted,
+    /// so a camera bobbing at a section border does not mesh and evict the same ones.
+    pub const HYSTERESIS: i32 = 4;
+    /// The window for a column of `sections`, or none when it would hold every section
+    /// anyway (vanilla's 24-section columns): nothing changes there.
+    pub fn new(camera: i32, v_rd: i32, sections: usize) -> Option<Self> {
+        (v_rd >= 0 && sections as i64 > 2 * i64::from(v_rd) + 1).then_some(Self {
+            camera,
+            v_rd,
+            evict_margin: 0,
+        })
+    }
+    /// The same window widened by [`Self::HYSTERESIS`]: what eviction keeps.
+    pub fn evicting(self) -> Self {
+        Self {
+            evict_margin: self.evict_margin + Self::HYSTERESIS,
+            ..self
+        }
+    }
+    /// The effective vertical half-extent around the camera.
+    #[inline]
+    pub fn reach(self) -> i32 {
+        self.v_rd + self.evict_margin
+    }
+    /// The lowest and highest section of the camera band.
+    pub fn band(self) -> (i32, i32) {
+        let r = self.reach();
+        (self.camera - r, self.camera + r)
+    }
+    /// The high-altitude surface band of a column whose highest non-air section is `surface`
+    /// and whose 3x3 neighbourhood's lowest such section is `lowest` (a canyon's walls show
+    /// down to its floor): active only when the camera sits above the surface, never when
+    /// diving deep underwater/underground. Widening `evict_margin` only lowers the activation
+    /// threshold, preserving `active ⊆ evicting` with zero hysteresis thrashing.
+    pub fn surface_band(self, surface: i32, lowest: i32) -> Option<(i32, i32)> {
+        let base = lowest.min(surface);
+        (self.camera > base + self.v_rd - 2 - self.evict_margin).then_some((base - 2, surface + 2))
+    }
+    /// Whether section `sy` is in the window, with its column's `surface_band`.
+    pub fn contains(self, sy: i32, surface_band: Option<(i32, i32)>) -> bool {
+        (sy - self.camera).abs() <= self.reach()
+            || surface_band.is_some_and(|(lo, hi)| (lo..=hi).contains(&sy))
+    }
+}
+
+/// The highest section of `chunk` holding anything but `air`.
+fn surface_section(chunk: &Chunk, air: u32) -> Option<i32> {
+    chunk
+        .sections
+        .iter()
+        .rposition(|s| !s.is_uniform(air))
+        .map(|s| s as i32)
+}
+
+/// The surface band (`VerticalWindow::surface_band`) of column (`x`, `z`) of `world`, from
+/// its own surface and the lowest surface of the loaded columns around it.
+pub fn vertical_surface_band(
+    world: &World,
+    window: &VerticalWindow,
+    x: i32,
+    z: i32,
+) -> Option<(i32, i32)> {
+    let air = world.air.0;
+    let surface = surface_section(world.chunks.get(&(x, z))?, air)?;
+    let mut lowest = surface;
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            if let Some(s) = world
+                .chunks
+                .get(&(x + dx, z + dz))
+                .and_then(|c| surface_section(c, air))
+            {
+                lowest = lowest.min(s);
+            }
+        }
+    }
+    window.surface_band(surface, lowest)
+}
+
+/// The vertical window's sections around the camera: `HORIZON_VERTICAL_SECTIONS` when it
+/// names a number, else [`VerticalWindow::DEFAULT_SECTIONS`].
+fn vertical_render_sections_setting() -> i32 {
+    std::env::var("HORIZON_VERTICAL_SECTIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|v| *v >= 2)
+        .unwrap_or(VerticalWindow::DEFAULT_SECTIONS)
+}
+
+impl Streaming {
+    /// The vertical window of `world`'s columns around the camera, if they are taller
+    /// than it (Pillar 2).
+    pub fn vertical_window(&self, world: &World) -> Option<VerticalWindow> {
+        VerticalWindow::new(
+            self.camera_section_y?,
+            self.vertical_render_sections,
+            world.layout().sections(),
+        )
+    }
+    /// Once the camera has moved two sections or more since the last time, the sections
+    /// set aside outside the window that it reaches now are dirty again (and those of
+    /// unloaded columns forgotten).
+    fn requeue_window(&mut self, world: &mut World, window: Option<VerticalWindow>) {
+        let Some(window) = window else {
+            if !self.outside_window.is_empty() {
+                // The window grew past the column (a shorter level, a wider setting).
+                for ((x, z), mask) in self.outside_window.drain() {
+                    if world.chunks.contains_key(&(x, z)) {
+                        world.dirty_sections.insert_column_mask((x, z), mask);
+                    }
+                }
+            }
+            self.window_requeued_at = None;
+            return;
+        };
+        if self
+            .window_requeued_at
+            .is_some_and(|at| (at - window.camera).abs() < 2)
+        {
+            return;
+        }
+        self.window_requeued_at = Some(window.camera);
+        let mut columns = std::mem::take(&mut self.outside_window);
+        columns.retain(|&(x, z), mask| {
+            if !world.chunks.contains_key(&(x, z)) {
+                return false;
+            }
+            let band = vertical_surface_band(world, &window, x, z);
+            let mut entering = SectionMask::EMPTY;
+            for sy in mask.iter() {
+                if window.contains(sy as i32, band) {
+                    entering.insert(sy);
+                }
+            }
+            if !entering.is_empty() {
+                world.dirty_sections.insert_column_mask((x, z), entering);
+                *mask = *mask & !entering;
+            }
+            !mask.is_empty()
+        });
+        self.outside_window = columns;
+    }
+    /// The window the renderer should evict its resident meshes outside of
+    /// (`Renderer::evict_vertical_window`, widened by `VerticalWindow::HYSTERESIS`), once
+    /// the camera has moved two sections or more since the last eviction.
+    pub fn take_vertical_eviction(&mut self, world: &World) -> Option<VerticalWindow> {
+        let window = self.vertical_window(world)?;
+        if self
+            .window_evicted_at
+            .is_some_and(|at| (at - window.camera).abs() < 2)
+        {
+            return None;
+        }
+        self.window_evicted_at = Some(window.camera);
+        Some(window.evicting())
+    }
+    /// Sections whose meshes the renderer evicted: meshed again once the window
+    /// reaches them.
+    pub fn defer_evicted(&mut self, keys: impl IntoIterator<Item = (i32, i32, i32)>) {
+        for (x, sy, z) in keys {
+            if (0..SectionMask::CAPACITY as i32).contains(&sy) {
+                self.outside_window
+                    .entry((x, z))
+                    .or_default()
+                    .insert(sy as usize);
+            }
+        }
+    }
+    /// The sections set aside outside the window since the last call, for the renderer
+    /// to count as known (`Renderer::mark_detail_known`), so far terrain's cutout of a
+    /// column never waits on sections the window does not draw.
+    pub fn take_deferred_known(&mut self) -> Vec<(i32, i32, i32)> {
+        std::mem::take(&mut self.newly_deferred)
+    }
+    /// Takes out of `uploads` the meshes of sections the window has left since they
+    /// were meshed: set aside for when it comes back, never uploaded. Returns them for
+    /// `free`.
+    pub fn defer_outside_window(
+        &mut self,
+        world: &World,
+        uploads: &mut Vec<((i32, i32, i32), SectionMesh)>,
+    ) -> Vec<((i32, i32, i32), SectionMesh)> {
+        let Some(window) = self.vertical_window(world) else {
+            return Vec::new();
+        };
+        let window = window.evicting();
+        let mut bands: FxHashMap<(i32, i32), Option<(i32, i32)>> = FxHashMap::default();
+        let outside: Vec<_> = uploads
+            .extract_if(.., |((x, sy, z), mesh)| {
+                // An empty mesh costs no video memory and carries the section's exact
+                // visibility: it always goes in.
+                if upload_mesh_bytes(mesh) == 0 {
+                    return false;
+                }
+                let band = *bands
+                    .entry((*x, *z))
+                    .or_insert_with(|| vertical_surface_band(world, &window, *x, *z));
+                !window.contains(*sy, band)
+            })
+            .collect();
+        self.defer_evicted(outside.iter().map(|(key, _)| *key));
+        self.newly_deferred.extend(outside.iter().map(|(key, _)| *key));
+        outside
+    }
+}
+
+/// What `submit_mesh_candidates` does before a section gets a mesh job (Pillar 2): a
+/// section known to mesh empty gets its visibility at once (`skip`, into `skipped`), and
+/// one outside the vertical `window` waits in `deferred` until the camera comes near.
+pub(crate) struct PreMesh<'a> {
+    pub window: Option<VerticalWindow>,
+    pub skip: Option<&'a dyn Fn(&[[Option<&Chunk>; 3]; 3], i32) -> Option<u64>>,
+    pub skipped: &'a mut Vec<((i32, i32, i32), u64)>,
+    pub deferred: &'a mut FxHashMap<(i32, i32), SectionMask>,
+    pub newly_deferred: &'a mut Vec<(i32, i32, i32)>,
+}
+#[cfg(test)]
+impl<'a> PreMesh<'a> {
+    /// No skipping and no window: every dirty section gets its job, as before Pillar 2.
+    fn none(
+        skipped: &'a mut Vec<((i32, i32, i32), u64)>,
+        deferred: &'a mut FxHashMap<(i32, i32), SectionMask>,
+        newly_deferred: &'a mut Vec<(i32, i32, i32)>,
+    ) -> Self {
+        Self {
+            window: None,
+            skip: None,
+            skipped,
+            deferred,
+            newly_deferred,
+        }
+    }
+}
+
 /// Orders dirty section indices of a column so the visible surface section
 /// (highest non-air section) and its immediate neighbours mesh first, before
-/// deep underground caves and empty sky sections. Returns how many indices were
+/// deep underground caves and empty sky sections; with a vertical window, the
+/// sections nearest the camera's go first instead. Returns how many indices were
 /// written into `out`.
 fn order_column_sections(
     sections: SectionMask,
     center: Option<&Chunk>,
     air: u32,
+    camera: Option<i32>,
     out: &mut [i32; SectionMask::CAPACITY],
 ) -> usize {
     let mut count = 0usize;
@@ -4429,12 +4768,15 @@ fn order_column_sections(
         out[count] = sy as i32;
         count += 1;
     }
-    if count > 1
-        && let Some(chunk) = center
-        && let Some(surface) = chunk.sections.iter().rposition(|s| !s.is_uniform(air))
-    {
-        let surface = surface as i32;
-        out[..count].sort_unstable_by_key(|&sy| ((sy - surface).abs(), sy));
+    if count > 1 {
+        if let Some(camera) = camera {
+            out[..count].sort_unstable_by_key(|&sy| ((sy - camera).abs(), sy));
+        } else if let Some(chunk) = center
+            && let Some(surface) = chunk.sections.iter().rposition(|s| !s.is_uniform(air))
+        {
+            let surface = surface as i32;
+            out[..count].sort_unstable_by_key(|&sy| ((sy - surface).abs(), sy));
+        }
     }
     count
 }
@@ -4454,6 +4796,7 @@ fn submit_mesh_candidates(
     sequence: &mut u64,
     order: &mut u64,
     jobs: &mut Vec<Queued>,
+    pre: &mut PreMesh<'_>,
 ) -> usize {
     if room == 0 || candidates.is_empty() {
         return 0;
@@ -4476,7 +4819,43 @@ fn submit_mesh_candidates(
             continue;
         };
         world.dirty_sections.take_column(x, z);
-        let count = order_column_sections(sections, region[1][1].as_deref(), air, &mut order_buf);
+        let mut sections = sections;
+        // Sections known to mesh empty take no job and no video memory: their
+        // visibility goes to the renderer at once (in or out of the window, so cave
+        // culling stays exact). A job still in flight for one is stale now.
+        if let Some(skip) = pre.skip {
+            let borrowed = borrow(&region);
+            for sy in sections.iter() {
+                if let Some(visibility) = skip(&borrowed, sy as i32) {
+                    sections.remove(sy);
+                    meshing.remove(&(x, sy as i32, z));
+                    pre.skipped.push(((x, sy as i32, z), visibility));
+                }
+            }
+        }
+        // Sections out of the vertical window wait until the camera comes near.
+        if let Some(window) = pre.window {
+            let band = vertical_surface_band(world, &window, x, z);
+            let mut outside = SectionMask::EMPTY;
+            for sy in sections.iter() {
+                if !window.contains(sy as i32, band) {
+                    outside.insert(sy);
+                }
+            }
+            if !outside.is_empty() {
+                sections = sections & !outside;
+                *pre.deferred.entry((x, z)).or_default() |= outside;
+                pre.newly_deferred
+                    .extend(outside.iter().map(|sy| (x, sy as i32, z)));
+            }
+        }
+        let count = order_column_sections(
+            sections,
+            region[1][1].as_deref(),
+            air,
+            pre.window.map(|w| w.camera),
+            &mut order_buf,
+        );
         if count == 0 {
             continue;
         }
@@ -5526,14 +5905,14 @@ mod tests {
         // Place ocean surface block in section 7 (y = 62 -> sy = (62 - (-64)) / 16 = 7).
         chunk.set(0, 62, 0, 1);
         let mut buf = [0i32; SectionMask::CAPACITY];
-        let count = order_column_sections(SectionMask::below(24), Some(&chunk), 0, &mut buf);
+        let count = order_column_sections(SectionMask::below(24), Some(&chunk), 0, None, &mut buf);
         assert_eq!(count, 24);
         assert_eq!(buf[0], 7);
         assert_eq!(&buf[1..3], &[6, 8]);
         assert_eq!(&buf[3..5], &[5, 9]);
         // All-air column falls back to ascending section order.
         let empty = Chunk::empty(0, 0);
-        let count = order_column_sections(SectionMask::below(4), Some(&empty), 0, &mut buf);
+        let count = order_column_sections(SectionMask::below(4), Some(&empty), 0, None, &mut buf);
         assert_eq!(&buf[..count], &[0, 1, 2, 3]);
     }
 
@@ -5611,6 +5990,7 @@ mod tests {
         let mut sequence = 0u64;
         let mut order = 0u64;
         let mut jobs = Vec::new();
+        let (mut skipped, mut deferred, mut newly) = (Vec::new(), FxHashMap::default(), Vec::new());
 
         // A pass's jobs in the order the queue runs them once they are in it.
         let drain_sections = |jobs: &mut Vec<Queued>| -> Vec<(i32, i32, i32)> {
@@ -5640,6 +6020,7 @@ mod tests {
             &mut sequence,
             &mut order,
             &mut jobs,
+            &mut PreMesh::none(&mut skipped, &mut deferred, &mut newly),
         );
         assert_eq!(submitted, 3);
         let first_batch = drain_sections(&mut jobs);
@@ -5672,6 +6053,7 @@ mod tests {
             &mut sequence,
             &mut order,
             &mut jobs,
+            &mut PreMesh::none(&mut skipped, &mut deferred, &mut newly),
         );
         assert_eq!(submitted, 22);
         let second_batch = drain_sections(&mut jobs);
@@ -5699,6 +6081,7 @@ mod tests {
             &mut sequence,
             &mut order,
             &mut jobs,
+            &mut PreMesh::none(&mut skipped, &mut deferred, &mut newly),
         );
         assert_eq!(submitted, 3);
         let third_batch = drain_sections(&mut jobs);

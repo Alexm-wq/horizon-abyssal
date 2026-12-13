@@ -1254,6 +1254,72 @@ fn world_tint(tint: Tint, tints: &mut Tints, [x, y, z]: [i32; 3]) -> Option<u32>
     })
 }
 impl MeshTables {
+    /// The cave-culling visibility of section `sy` of `region`'s centre when it is a
+    /// uniform section the mesher draws no quad for: one state that is not air, has no
+    /// block entity and emits no light, either solid and surrounded by uniform solid
+    /// sections (`0`, every face shut) or a fluid surrounded by the same fluid (every
+    /// face open). `hidden_states_empty`: no mod hides states from the mesher. A missing
+    /// horizontal neighbour counts as the section itself, as the mesher's padding copies
+    /// the centre's edge column there. `Mesher::mesh_reusing` returns early on exactly
+    /// these sections.
+    pub fn uniform_visibility(
+        &self,
+        region: &[[Option<&Chunk>; 3]; 3],
+        sy: i32,
+        hidden_states_empty: bool,
+    ) -> Option<u64> {
+        let center = region[1][1]?;
+        let section: &crate::chunk::Section = center.sections.get(usize::try_from(sy).ok()?)?;
+        if !hidden_states_empty || section.blocks.bits() != 0 || section.is_uniform(0) {
+            return None;
+        }
+        let id = section.blocks.get(0);
+        let state = &self.info[id as usize];
+        if state.block_entity || state.emission != 0 {
+            return None;
+        }
+        let base_y = center.min_y() + sy * 16;
+        let neighbors = [
+            center.section_at(base_y - 1).ok(),
+            center.section_at(base_y + 16).ok(),
+            region[0][1].map_or(Some(section), |c| c.section_at(base_y).ok()),
+            region[2][1].map_or(Some(section), |c| c.section_at(base_y).ok()),
+            region[1][0].map_or(Some(section), |c| c.section_at(base_y).ok()),
+            region[1][2].map_or(Some(section), |c| c.section_at(base_y).ok()),
+        ];
+        if state.solid && state.fluid.kind() == FluidKind::Empty {
+            let surrounded = neighbors.into_iter().all(|n| {
+                n.is_some_and(|s| s.blocks.bits() == 0 && self.solid[s.blocks.get(0) as usize])
+            });
+            surrounded.then_some(0u64)
+        } else if !state.solid && !state.model && state.fluid.kind() != FluidKind::Empty {
+            let surrounded = neighbors
+                .into_iter()
+                .all(|n| n.is_some_and(|s| s.is_uniform(id)));
+            surrounded.then_some(ALL_VISIBLE)
+        } else {
+            None
+        }
+    }
+    /// Horizon-Abyssal Pillar 2: the visibility of a section whose mesh is known to be
+    /// empty before any worker meshes it (uniform air, buried uniform solid, surrounded
+    /// uniform fluid), when no mod adds section geometry: the streamer hands the
+    /// renderer an empty mesh for it at once, which takes no mesh job and no GPU memory.
+    pub fn uniform_skip_visibility(
+        &self,
+        region: &[[Option<&Chunk>; 3]; 3],
+        sy: i32,
+        hidden_states_empty: bool,
+    ) -> Option<u64> {
+        if !self.section_geometry.is_empty() {
+            return None;
+        }
+        let section = region[1][1]?.sections.get(usize::try_from(sy).ok()?)?;
+        if section.is_uniform(0) {
+            return Some(ALL_VISIBLE);
+        }
+        self.uniform_visibility(region, sy, hidden_states_empty)
+    }
     pub fn new(
         assets: &Assets,
         render: &RenderAssets,
@@ -2638,54 +2704,26 @@ impl Mesher<'_> {
             }
             return out;
         }
-        if self.hidden_states.is_empty() && section.blocks.bits() == 0 {
-            let id = section.blocks.get(0);
-            let state = &self.tables.info[id as usize];
-            if !state.block_entity && state.emission == 0 {
-                // Check the six orthogonal neighbour sections (a missing horizontal
-                // chunk copies the centre's edge column, which is `section` itself).
-                let neighbors = [
-                    center.section_at(base_y - 1).ok(),
-                    center.section_at(base_y + 16).ok(),
-                    region[0][1].map_or(Some(section), |c| c.section_at(base_y).ok()),
-                    region[2][1].map_or(Some(section), |c| c.section_at(base_y).ok()),
-                    region[1][0].map_or(Some(section), |c| c.section_at(base_y).ok()),
-                    region[1][2].map_or(Some(section), |c| c.section_at(base_y).ok()),
-                ];
-                let uniform_skip = if state.solid && state.fluid.kind() == FluidKind::Empty {
-                    let surrounded = neighbors.into_iter().all(|n| {
-                        n.is_some_and(|s| {
-                            s.blocks.bits() == 0 && self.tables.solid[s.blocks.get(0) as usize]
-                        })
-                    });
-                    surrounded.then_some(0u64)
-                } else if !state.solid && !state.model && state.fluid.kind() != FluidKind::Empty {
-                    let surrounded = neighbors
-                        .into_iter()
-                        .all(|n| n.is_some_and(|s| s.is_uniform(id)));
-                    surrounded.then_some(ALL_VISIBLE)
-                } else {
-                    None
-                };
-                if let Some(visibility) = uniform_skip {
-                    out.visibility = visibility;
-                    if !self.tables.section_geometry.is_empty() {
-                        let mut tints = Tints::take_from(
-                            &mut scratch.tints,
-                            region,
-                            self.biomes,
-                            self.zoom,
-                            self.blend_radius,
-                            [center.x, center.z, base_y],
-                        )
-                        .with_colormaps(self.tables);
-                        mod_geometry::add(self, &mut tints, &mut out);
-                        tints.return_to(&mut scratch.tints);
-                        out.finish_sprite_layers();
-                    }
-                    return out;
-                }
+        if let Some(visibility) =
+            self.tables
+                .uniform_visibility(region, sy, self.hidden_states.is_empty())
+        {
+            out.visibility = visibility;
+            if !self.tables.section_geometry.is_empty() {
+                let mut tints = Tints::take_from(
+                    &mut scratch.tints,
+                    region,
+                    self.biomes,
+                    self.zoom,
+                    self.blend_radius,
+                    [center.x, center.z, base_y],
+                )
+                .with_colormaps(self.tables);
+                mod_geometry::add(self, &mut tints, &mut out);
+                tints.return_to(&mut scratch.tints);
+                out.finish_sprite_layers();
             }
+            return out;
         }
         let own = scratch.own.get_or_insert_with(|| Box::new([0; 4096]));
         scratch.padded.fill(region, sy, own);

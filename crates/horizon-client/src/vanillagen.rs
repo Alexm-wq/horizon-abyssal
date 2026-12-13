@@ -2,7 +2,7 @@
 //! aquifers, surface rules, carvers and placed features) to chunk streaming.
 use crate::{
     biome::Biomes,
-    chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Section},
+    chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Section, block_strategy, share_uniform},
     save::SavedProto,
     streaming::{ChunkGenerator, LodSampler, Proto},
 };
@@ -613,6 +613,18 @@ impl VanillaTerrain {
             if base + 16 <= lo || base >= hi {
                 continue;
             }
+            // Uniform generated sections (air, deep ocean water, solid stone) copy in O(1)
+            // without unpacking 4,096 block states into a temporary buffer.
+            if base >= lo
+                && base + 16 <= hi
+                && let Some(state) = chunk.terrain.uniform_section_state(base)
+            {
+                if state.0 != 0 {
+                    Arc::make_mut(&mut out.sections[si as usize]).blocks =
+                        PalettedContainer::new(block_strategy(), state.0);
+                }
+                continue;
+            }
             let mut any = false;
             // A whole generated section is read in one pass (it runs on the
             // server thread for every light view); a partly generated one
@@ -636,6 +648,7 @@ impl VanillaTerrain {
                     Section::from_blocks(&values);
             }
         }
+        share_uniform(&mut out.sections);
         out
     }
     /// A proto chunk's blocks, biomes, scheduled ticks and post-processing
@@ -709,6 +722,7 @@ impl VanillaTerrain {
             Arc::make_mut(&mut out.sections[si as usize]).biomes =
                 PalettedContainer::from_values(BIOME_STRATEGY, &cells);
         }
+        share_uniform(&mut out.sections);
         out
     }
     /// The structure starts owned by a chunk (cached by the generator).

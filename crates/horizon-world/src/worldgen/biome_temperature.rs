@@ -119,8 +119,8 @@ impl BiomeTemperatureSettings {
 #[derive(Debug)]
 pub struct BiomeTemperature {
     settings: BiomeTemperatureSettings,
-    values: FxHashMap<i64, f32>,
-    order: VecDeque<i64>,
+    values: FxHashMap<BlockPos, f32>,
+    order: VecDeque<BlockPos>,
     /// Entries kept before the oldest goes: vanilla's 1,024 ([`Self::new`]).
     limit: usize,
 }
@@ -152,7 +152,7 @@ impl BiomeTemperature {
         self.settings
     }
     pub fn temperature(&mut self, position: BlockPos, sea_level: i32) -> f32 {
-        let key = position.pack();
+        let key = position;
         if let Some(value) = self
             .values
             .get(&key)
@@ -202,7 +202,7 @@ impl BiomeTemperature {
         }
     }
     pub fn cached_temperatures(&self) -> impl ExactSizeIterator<Item = (i64, f32)> + '_ {
-        self.order.iter().map(|key| (*key, self.values[key]))
+        self.order.iter().map(|key| (key.pack(), self.values[key]))
     }
 }
 

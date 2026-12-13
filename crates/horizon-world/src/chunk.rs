@@ -385,12 +385,12 @@ impl ChunkData {
         let Tag::List(sections) = root.tag.get("sections").unwrap() else {
             unreachable!()
         };
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::<i32>::new();
         for section in sections {
-            let Some(Tag::Byte(y)) = section.get("Y") else {
-                return Err(invalid("section is missing byte Y"));
+            let Some(y) = Self::section_y_tag(section.get("Y")) else {
+                return Err(invalid("section is missing integer Y"));
             };
-            if !seen.insert(*y) {
+            if !seen.insert(y) {
                 return Err(invalid("duplicate section Y"));
             }
         }
@@ -436,18 +436,26 @@ impl ChunkData {
         Ok(())
     }
 
+    fn section_y_tag(tag: Option<&Tag>) -> Option<i32> {
+        match tag {
+            Some(Tag::Byte(v)) => Some(i32::from(*v)),
+            Some(Tag::Short(v)) => Some(i32::from(*v)),
+            Some(Tag::Int(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
     fn section_index(&self, block: BlockPos) -> io::Result<Option<usize>> {
         if block.chunk() != self.position {
             return Err(invalid("block is outside this chunk"));
         }
-        let section_y = i8::try_from(block.y >> 4)
-            .map_err(|_| invalid("block height outside saved section range"))?;
+        let section_y = block.y >> 4;
         let Tag::List(sections) = self.root.tag.get("sections").unwrap() else {
             unreachable!()
         };
         Ok(sections
             .iter()
-            .position(|s| s.get("Y") == Some(&Tag::Byte(section_y))))
+            .position(|s| Self::section_y_tag(s.get("Y")) == Some(section_y)))
     }
 
     pub fn block(&self, block: BlockPos) -> io::Result<Option<BlockState>> {

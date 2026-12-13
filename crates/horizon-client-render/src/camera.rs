@@ -807,10 +807,13 @@ impl Camera {
         modify_fov_based_on_death_or_fluid(partial, 70.0, effect_scale, dead, fluid)
     }
 }
-/// `Camera.update`: the far plane covers four times the render distance and
-/// the whole cloud range (`depthFar`).
+/// `Camera.update`: the far plane covers four times the render distance, the
+/// whole cloud range (`depthFar`), and vertical headroom for tall dimensions
+/// (e.g., viewing the `+912` sea surface from `+1919` peaks; safe under reversed-Z).
 pub fn depth_far(render_distance_chunks: i32, cloud_range_chunks: i32) -> f32 {
-    (render_distance_chunks as f32 * 16.0 * 4.0).max((cloud_range_chunks * 16) as f32)
+    (render_distance_chunks as f32 * 16.0 * 4.0)
+        .max((cloud_range_chunks * 16) as f32)
+        .max(2048.0)
 }
 
 /// `Projection.getMatrix` for a perspective set up by `setupPerspective`:

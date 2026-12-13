@@ -399,8 +399,8 @@ impl Loader {
                     lower: int_range(
                         required(&object, "lower_bound")?,
                         "lower_bound",
-                        -4064,
-                        4062,
+                        -8192,
+                        8190,
                     )?,
                     height: int_range(
                         required(&object, "cell_height")?,

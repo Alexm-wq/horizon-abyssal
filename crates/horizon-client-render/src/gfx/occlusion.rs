@@ -106,9 +106,8 @@ struct ColumnSlab {
     stride: usize,
     /// Contiguous `[slot * stride + y]` visibility masks.
     rows: Vec<u64>,
-    /// Per-slot highest `y` whose visibility mask is not `ALL_VISIBLE`,
-    /// saturated at `u8::MAX` when `stride > 256`.
-    max_non_air: Vec<u8>,
+    /// Per-slot highest `y` whose visibility mask is not `ALL_VISIBLE`.
+    max_non_air: Vec<u16>,
     /// Recycled slot indices freed when columns become fully open or unload.
     free_slots: Vec<u32>,
 }
@@ -153,22 +152,7 @@ impl ColumnSlab {
     /// Number of bottom sections that may differ from `ALL_VISIBLE`.
     #[inline]
     fn scan_len(&self, slot: u32) -> usize {
-        let m = usize::from(self.max_non_air[slot as usize]);
-        if m == usize::from(u8::MAX) && self.stride > 256 {
-            self.stride
-        } else {
-            m + 1
-        }
-    }
-
-    /// Exact highest non-air section `y` for `slot` when `stride > 256` and
-    /// `max_non_air[slot]` saturated at `u8::MAX`.
-    #[cold]
-    fn exact_max_non_air_y(&self, slot: u32) -> i32 {
-        self.column(slot)
-            .iter()
-            .rposition(|&v| v != ALL_VISIBLE)
-            .unwrap_or(0) as i32
+        usize::from(self.max_non_air[slot as usize]) + 1
     }
 
     fn clear(&mut self) {
@@ -299,7 +283,7 @@ impl Columns {
             let new_slot = self.slab.alloc();
             let base = new_slot as usize * self.slab.stride;
             self.slab.rows[base + y] = vis;
-            self.slab.max_non_air[new_slot as usize] = y.min(usize::from(u8::MAX)) as u8;
+            self.slab.max_non_air[new_slot as usize] = y.min(usize::from(u16::MAX)) as u16;
             self.map.insert((key.0, key.2), new_slot);
             self.insert_grid_new(key.0, key.2, new_slot);
             return true;
@@ -313,7 +297,7 @@ impl Columns {
         if vis != ALL_VISIBLE {
             let max_y = &mut self.slab.max_non_air[slot as usize];
             if y > usize::from(*max_y) {
-                *max_y = y.min(usize::from(u8::MAX)) as u8;
+                *max_y = y.min(usize::from(u16::MAX)) as u16;
             }
             // Opportunistically promote an overflowed column into an empty
             // toroidal cell so future lookups avoid `map`.
@@ -333,17 +317,13 @@ impl Columns {
         if y < cur_max {
             return true;
         }
-        let scan_end = if cur_max == usize::from(u8::MAX) && self.slab.stride > 256 {
-            self.slab.stride
-        } else {
-            y
-        };
+        let scan_end = y;
         match self.slab.rows[base..base + scan_end]
             .iter()
             .rposition(|&v| v != ALL_VISIBLE)
         {
             Some(new_max) => {
-                self.slab.max_non_air[slot as usize] = new_max.min(usize::from(u8::MAX)) as u8;
+                self.slab.max_non_air[slot as usize] = new_max.min(usize::from(u16::MAX)) as u16;
             }
             None => {
                 debug_assert!(
@@ -424,12 +404,9 @@ impl Columns {
                 .expect("live column has at least one non-air section");
             assert_eq!(
                 usize::from(self.slab.max_non_air[slot as usize]),
-                exact_max.min(usize::from(u8::MAX)),
+                exact_max.min(usize::from(u16::MAX)),
                 "max_non_air mismatch for ({wx}, {wz})"
             );
-            if self.slab.max_non_air[slot as usize] == u8::MAX && self.slab.stride > 256 {
-                assert_eq!(self.slab.exact_max_non_air_y(slot), exact_max as i32);
-            }
             assert_eq!(self.get_slot(wx, wz), slot);
         }
         if self.grid_mask == 0 {
@@ -631,7 +608,6 @@ impl Graph {
             let grid = &columns.grid;
             let mask = columns.grid_mask;
             let shift = columns.grid_shift;
-            let wide_sections = columns.sections > 256;
             for dz in 0..side {
                 let wz = origin_z + dz as i32;
                 let z_base = ((wz & mask) as usize) << shift;
@@ -651,12 +627,7 @@ impl Graph {
                     };
                     *slot_out = slot;
                     if compute_clamp && slot != EMPTY_SLOT {
-                        let m = columns.slab.max_non_air[slot as usize];
-                        let col_max = if wide_sections && m == u8::MAX {
-                            columns.slab.exact_max_non_air_y(slot)
-                        } else {
-                            i32::from(m)
-                        };
+                        let col_max = i32::from(columns.slab.max_non_air[slot as usize]);
                         if col_max > max_non_air_y {
                             max_non_air_y = col_max;
                         }
@@ -1455,7 +1426,7 @@ impl Occlusion {
     /// Wait for the running search: tests, and A/B timing of the old
     /// blocking search.
     #[cfg(test)]
-    fn settle(&mut self, camera: DVec3, radius: i32) {
+    pub(crate) fn settle(&mut self, camera: DVec3, radius: i32) {
         self.update(camera, radius);
         self.collect(true);
         self.propagate_changes(camera);

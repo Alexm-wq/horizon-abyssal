@@ -11,7 +11,11 @@ use std::collections::VecDeque;
 /// A `25 x 9 x 9` Leviathan has ~450 exterior surface blocks, keeping every
 /// block center directly; much larger SubGrids preserve extreme bounding
 /// corners and subsample the remaining surface deterministically.
-pub const MAX_HULL_SAMPLES: usize = 512;
+pub const MAX_HULL_SAMPLES: usize = 1536;
+
+/// Maximum exterior edge/corner zero-radius point samples retained to cover 45-degree
+/// yaw/pitch cube corners that protrude slightly past the inscribed `r = 0.5` sphere.
+pub const MAX_HULL_CORNER_SAMPLES: usize = 768;
 
 /// Default hull-sealing predicate over a [`BlockRegistry`].
 ///
@@ -187,8 +191,23 @@ pub fn compute_hull_samples(
     local_max: [i32; 3],
     is_solid: impl Fn(BlockStateId) -> bool,
 ) -> Vec<[f64; 3]> {
+    compute_exterior_hull_samples(get_block, local_min, local_max, None, is_solid).0
+}
+
+/// Collect exterior-exposed solid hull block centers (treated as `r = 0.5` spheres) and
+/// inset outer edge/corner point samples (covering 45-degree cube corners).
+///
+/// When `dry_mask` is provided (watertight hulls), interior-only faces bordering `dry = true`
+/// hollow cabins are excluded so the full sample budget covers the exterior hull armor.
+pub fn compute_exterior_hull_samples(
+    get_block: impl Fn([i32; 3]) -> BlockStateId,
+    local_min: [i32; 3],
+    local_max: [i32; 3],
+    dry_mask: Option<&DryMask>,
+    is_solid: impl Fn(BlockStateId) -> bool,
+) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
     if local_min[0] > local_max[0] || local_min[1] > local_max[1] || local_min[2] > local_max[2] {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let dx = (local_max[0] - local_min[0] + 1) as usize;
     let dy = (local_max[1] - local_min[1] + 1) as usize;
@@ -207,8 +226,27 @@ pub fn compute_hull_samples(
         }
     }
 
-    let mut surface = Vec::new();
-    let mut corners = Vec::new();
+    let is_exterior_open = |nx: i32, ny: i32, nz: i32| -> bool {
+        if nx < local_min[0]
+            || nx > local_max[0]
+            || ny < local_min[1]
+            || ny > local_max[1]
+            || nz < local_min[2]
+            || nz > local_max[2]
+        {
+            return true;
+        }
+        let ux = (nx - local_min[0]) as usize;
+        let uy = (ny - local_min[1]) as usize;
+        let uz = (nz - local_min[2]) as usize;
+        if solid[idx(ux, uy, uz)] {
+            return false;
+        }
+        dry_mask.is_none_or(|mask| !mask.get([nx, ny, nz]))
+    };
+
+    let mut centers: Vec<([f64; 3], u8)> = Vec::new();
+    let mut corners: Vec<([f64; 3], u8)> = Vec::new();
     for z in 0..dz {
         let lz = local_min[2] + z as i32;
         for y in 0..dy {
@@ -217,47 +255,103 @@ pub fn compute_hull_samples(
                 if !solid[idx(x, y, z)] {
                     continue;
                 }
-                let exposed = x == 0
-                    || x + 1 == dx
-                    || y == 0
-                    || y + 1 == dy
-                    || z == 0
-                    || z + 1 == dz
-                    || !solid[idx(x - 1, y, z)]
-                    || !solid[idx(x + 1, y, z)]
-                    || !solid[idx(x, y - 1, z)]
-                    || !solid[idx(x, y + 1, z)]
-                    || !solid[idx(x, y, z - 1)]
-                    || !solid[idx(x, y, z + 1)];
-                if exposed {
-                    let p = [f64::from(local_min[0] + x as i32) + 0.5, f64::from(ly) + 0.5, f64::from(lz) + 0.5];
-                    let is_extreme = (x == 0 || x + 1 == dx)
-                        && (y == 0 || y + 1 == dy)
-                        && (z == 0 || z + 1 == dz);
-                    if is_extreme {
-                        corners.push(p);
-                    } else {
-                        surface.push(p);
+                let lx = local_min[0] + x as i32;
+                let exp_nx = is_exterior_open(lx - 1, ly, lz);
+                let exp_px = is_exterior_open(lx + 1, ly, lz);
+                let exp_ny = is_exterior_open(lx, ly - 1, lz);
+                let exp_py = is_exterior_open(lx, ly + 1, lz);
+                let exp_nz = is_exterior_open(lx, ly, lz - 1);
+                let exp_pz = is_exterior_open(lx, ly, lz + 1);
+                let exp_count = u8::from(exp_nx)
+                    + u8::from(exp_px)
+                    + u8::from(exp_ny)
+                    + u8::from(exp_py)
+                    + u8::from(exp_nz)
+                    + u8::from(exp_pz);
+                if exp_count == 0 {
+                    continue;
+                }
+
+                let cx = f64::from(lx) + 0.5;
+                let cy = f64::from(ly) + 0.5;
+                let cz = f64::from(lz) + 0.5;
+                centers.push(([cx, cy, cz], exp_count));
+
+                // Emit inset outer edge/corner points for blocks with >= 2 exposed exterior faces
+                // so 45-degree yaw/pitch hull edges cannot clip into rock past the r=0.5 sphere.
+                if exp_count >= 2 {
+                    const INSET: f64 = 0.48;
+                    let xs: &[f64] = match (exp_nx, exp_px) {
+                        (true, true) => &[-INSET, INSET],
+                        (true, false) => &[-INSET],
+                        (false, true) => &[INSET],
+                        (false, false) => &[0.0],
+                    };
+                    let ys: &[f64] = match (exp_ny, exp_py) {
+                        (true, true) => &[-INSET, INSET],
+                        (true, false) => &[-INSET],
+                        (false, true) => &[INSET],
+                        (false, false) => &[0.0],
+                    };
+                    let zs: &[f64] = match (exp_nz, exp_pz) {
+                        (true, true) => &[-INSET, INSET],
+                        (true, false) => &[-INSET],
+                        (false, true) => &[INSET],
+                        (false, false) => &[0.0],
+                    };
+                    for &ox in xs {
+                        for &oy in ys {
+                            for &oz in zs {
+                                let axes = u8::from(ox != 0.0)
+                                    + u8::from(oy != 0.0)
+                                    + u8::from(oz != 0.0);
+                                if axes >= 2 {
+                                    corners.push(([cx + ox, cy + oy, cz + oz], axes));
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    if corners.len() + surface.len() <= MAX_HULL_SAMPLES {
-        corners.extend(surface);
-        return corners;
-    }
-
-    let budget = MAX_HULL_SAMPLES.saturating_sub(corners.len()).max(1);
-    let step = (surface.len() as f64) / (budget as f64);
-    for k in 0..budget {
-        let pick = ((k as f64) * step) as usize;
-        if let Some(&p) = surface.get(pick) {
-            corners.push(p);
+    let select_top = |items: Vec<([f64; 3], u8)>, cap: usize| -> Vec<[f64; 3]> {
+        if items.len() <= cap {
+            return items.into_iter().map(|(p, _)| p).collect();
         }
-    }
-    corners
+        // Keep highest-exposure corner/edge tiers whole, and uniformly stride-subsample the
+        // first tier that exceeds the remaining budget so flat hull faces stay evenly covered.
+        let mut out = Vec::with_capacity(cap);
+        for tier in (1u8..=6).rev() {
+            let remaining = cap.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            let tier_pts: Vec<[f64; 3]> = items
+                .iter()
+                .filter_map(|&(p, exp)| (exp == tier).then_some(p))
+                .collect();
+            if tier_pts.len() <= remaining {
+                out.extend_from_slice(&tier_pts);
+            } else {
+                let step = (tier_pts.len() as f64) / (remaining as f64);
+                for k in 0..remaining {
+                    let pick = ((k as f64) * step) as usize;
+                    if let Some(&p) = tier_pts.get(pick) {
+                        out.push(p);
+                    }
+                }
+                break;
+            }
+        }
+        out
+    };
+
+    (
+        select_top(centers, MAX_HULL_SAMPLES),
+        select_top(corners, MAX_HULL_CORNER_SAMPLES),
+    )
 }
 
 /// Propagate local block-light and local sky-light across `[local_min ..= local_max]`

@@ -168,27 +168,31 @@ pub fn mesh_subgrid_section(
         [Some(&cols[2][0]), Some(&cols[2][1]), Some(&cols[2][2])],
     ];
     let mut mesh = mesher.mesh(&region, 1);
-    if grid.dry_overrides.values().any(|&dry| !dry) {
+    if grid.watertight && grid.submerged {
         strip_open_hatch_seam_quads(grid, sec, &mut mesh);
     }
     mesh
 }
 
-/// Blueprint §5.1 360° `Druckschleuse` open-hatch seam culling:
+/// Submerged exterior fluid seam culling for watertight [`SubGrid`]s (airlocks, Moonpools,
+/// and any local water cell touching exterior ocean air):
 ///
-/// When an outer airlock hatch opens (`FloodedOuterOpen`), the doorway cells hold local
-/// `minecraft:water` with `dry_overrides[cell] == Some(false)` while the chamber behind is
-/// 100% flooded (`dry_mask == 1`). Normally `Mesher::mesh` emits a vertical side quad where
-/// local doorway water meets exterior local air, producing a double-water shimmer seam against
-/// the Overworld ocean. This strips ONLY exterior-facing fluid quads (`layer & 0x8000 != 0`)
-/// on open-hatch doorway cells facing a non-dry exterior air neighbor.
+/// When a watertight SubGrid is submerged in Overworld water, `Mesher::mesh` sees local air
+/// outside the SubGrid and emits floating vertical/bottom/top fluid faces (`layer & 0x8000 != 0`)
+/// wherever a local SubGrid water block borders exterior non-dry Air (`!dry_mask.get(nb) &&
+/// get_block(nb) == 0`). This strips ONLY exterior-facing fluid quads bordering exterior ocean
+/// air while preserving:
+/// - Interior water surfaces/meniscus facing dry cabin/airlock/Moonpool air (`dry_mask == true`),
+/// - All non-fluid translucent blocks (stained glass, acrylic windows: bit 15 = 0),
+/// - All fluid faces when the submarine has surfaced above water (`submerged == false`).
 pub fn strip_open_hatch_seam_quads(grid: &SubGrid, sec: [i32; 3], mesh: &mut SectionMesh) {
-    if mesh.translucent.len() < 4 || !grid.dry_overrides.values().any(|&dry| !dry) {
+    if mesh.translucent.len() < 4 || !(grid.watertight && grid.submerged) {
         return;
     }
     let bx = sec[0] << 4;
     let by = sec[1] << 4;
     let bz = sec[2] << 4;
+    let origin = [bx, by, bz];
     let has_looks = mesh.translucent_looks.len() == mesh.translucent.len() / 4;
     let mut kept_verts = Vec::with_capacity(mesh.translucent.len());
     let mut kept_looks = if has_looks {
@@ -197,13 +201,19 @@ pub fn strip_open_hatch_seam_quads(grid: &SubGrid, sec: [i32; 3], mesh: &mut Sec
         Vec::new()
     };
 
+    let is_exterior_air =
+        |cell: [i32; 3]| !grid.dry_mask.get(cell) && grid.get_block(cell).0 == 0;
+
     for (qi, quad) in mesh.translucent.chunks_exact(4).enumerate() {
         let mut drop_quad = false;
+        // `mesher/fluid.rs` sets bit 15 (`0x8000`) exclusively on water translucent quads;
+        // stained glass / acrylic / ice never set bit 15.
         if (quad[0].layer & 0x8000) != 0 {
-            let cx = 0.25 * (quad[0].pos[0] + quad[1].pos[0] + quad[2].pos[0] + quad[3].pos[0]);
-            let cy = 0.25 * (quad[0].pos[1] + quad[1].pos[1] + quad[2].pos[1] + quad[3].pos[1]);
-            let cz = 0.25 * (quad[0].pos[2] + quad[1].pos[2] + quad[2].pos[2] + quad[3].pos[2]);
-            // Outward normal from first two quad edges.
+            let c = [
+                0.25 * (quad[0].pos[0] + quad[1].pos[0] + quad[2].pos[0] + quad[3].pos[0]),
+                0.25 * (quad[0].pos[1] + quad[1].pos[1] + quad[2].pos[1] + quad[3].pos[1]),
+                0.25 * (quad[0].pos[2] + quad[1].pos[2] + quad[2].pos[2] + quad[3].pos[2]),
+            ];
             let e1 = [
                 quad[1].pos[0] - quad[0].pos[0],
                 quad[1].pos[1] - quad[0].pos[1],
@@ -219,33 +229,43 @@ pub fn strip_open_hatch_seam_quads(grid: &SubGrid, sec: [i32; 3], mesh: &mut Sec
                 e1[2] * e2[0] - e1[0] * e2[2],
                 e1[0] * e2[1] - e1[1] * e2[0],
             ];
-            let n_len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if n_len > 1e-6 {
-                let un = [n[0] / n_len, n[1] / n_len, n[2] / n_len];
-                // Step slightly inward (-un) to identify the owning fluid cell, and outward (+un) for neighbor.
-                let cell = [
-                    bx + (cx - un[0] * 0.05).floor() as i32,
-                    by + (cy - un[1] * 0.05).floor() as i32,
-                    bz + (cz - un[2] * 0.05).floor() as i32,
+            let ax = n[0].abs();
+            let ay = n[1].abs();
+            let az = n[2].abs();
+            if ax.max(ay).max(az) > 1e-6 {
+                // Winding-agnostic geometric cell pair across the quad's dominant normal axis.
+                let axis = if ax >= ay && ax >= az {
+                    0
+                } else if ay >= az {
+                    1
+                } else {
+                    2
+                };
+                let base = [
+                    bx + c[0].floor() as i32,
+                    by + c[1].floor() as i32,
+                    bz + c[2].floor() as i32,
                 ];
-                let neighbor = [
-                    bx + (cx + un[0] * 0.05).floor() as i32,
-                    by + (cy + un[1] * 0.05).floor() as i32,
-                    bz + (cz + un[2] * 0.05).floor() as i32,
-                ];
-                let cell_is_open_hatch = grid.dry_overrides.get(&cell) == Some(&false);
-                let nb_is_open_ocean = neighbor != cell
-                    && !grid.dry_mask.get(neighbor)
-                    && grid.get_block(neighbor).0 == 0;
-                // Also handle back-face fluid quads (normal pointing inward from open-hatch boundary).
-                let nb_is_open_hatch = grid.dry_overrides.get(&neighbor) == Some(&false);
-                let cell_is_open_ocean = neighbor != cell
-                    && !grid.dry_mask.get(cell)
-                    && grid.get_block(cell).0 == 0;
-                if (cell_is_open_hatch && nb_is_open_ocean)
-                    || (nb_is_open_hatch && cell_is_open_ocean)
-                {
-                    drop_quad = true;
+                let frac = c[axis] - c[axis].floor();
+                let (p, q) = if !(0.01..=0.99).contains(&frac) {
+                    // Quad sits on a voxel cell boundary (vertical wall or belly bottom face).
+                    let mut lo = base;
+                    let mut hi = base;
+                    lo[axis] = origin[axis] + (c[axis] - 0.05).floor() as i32;
+                    hi[axis] = origin[axis] + (c[axis] + 0.05).floor() as i32;
+                    (lo, hi)
+                } else {
+                    // Fluid top meniscus sits inside the owning voxel cell (e.g. y = by + 0.888).
+                    let mut above = base;
+                    above[axis] = base[axis] + 1;
+                    (base, above)
+                };
+                if p != q {
+                    let p_block = grid.get_block(p).0 != 0;
+                    let q_block = grid.get_block(q).0 != 0;
+                    if (p_block && is_exterior_air(q)) || (q_block && is_exterior_air(p)) {
+                        drop_quad = true;
+                    }
                 }
             }
         }
@@ -953,7 +973,7 @@ mod tests {
             .validate(&module)
             .expect("terrain.wgsl with SubGrid + DryMask failed naga validation");
 
-        let oit_src = terrain_src
+        let oit_src = terrain_src.clone()
             + include_str!("../oit.wgsl")
             + include_str!("../oit_world.wgsl");
         let oit_module = naga::front::wgsl::parse_str(&oit_src)
@@ -961,6 +981,13 @@ mod tests {
         validator
             .validate(&oit_module)
             .expect("terrain + oit_world.wgsl failed naga validation");
+
+        let vis_src = terrain_src + include_str!("../visbuffer.wgsl");
+        let vis_module = naga::front::wgsl::parse_str(&vis_src)
+            .expect("terrain + visbuffer.wgsl failed WGSL parse");
+        validator
+            .validate(&vis_module)
+            .expect("terrain + visbuffer.wgsl failed naga validation");
     }
 
     #[test]
@@ -970,22 +997,26 @@ mod tests {
         let mut sg = SubGrid::new(SubGridId(1), "minecraft:overworld", pose, [16, 8, 16], true, true);
         let hull = BlockStateId(1);
         let water = BlockStateId(3);
-        // Closed mini airlock box x in 0..=3, y in 0..=3, z in 0..=2 with outer doorway at [3, 1, 1].
+        // Closed mini hull x in 0..=3, y in 0..=3, z in 0..=2 with an inner bulkhead at x = 2:
+        // - Left sealed chamber [1, 1..=2, 1] stays 100% watertight (`dry = true`), holding local water at y=1 + dry air at y=2.
+        // - Right outer airlock doorway [3, 1, 1] is open (`water` + `dry_override = false`) facing ocean [4, 1, 1].
+        // - Exterior Moonpool belly-shaft water cell [3, 0, 1] (NO dry_override) faces ocean [3, -1, 1].
         for x in 0..=3 {
             for y in 0..=3 {
                 for z in 0..=2 {
-                    if x == 0 || x == 3 || y == 0 || y == 3 || z == 0 || z == 2 {
+                    if x == 0 || x == 2 || x == 3 || y == 0 || y == 3 || z == 0 || z == 2 {
                         sg.set_block([x, y, z], hull).unwrap();
                     }
                 }
             }
         }
-        // Flooded chamber [1..=2, 1, 1] and open outer doorway [3, 1, 1] = water with dry_override=false.
         sg.set_block([1, 1, 1], water).unwrap();
-        sg.set_block([2, 1, 1], water).unwrap();
         sg.set_block([3, 1, 1], water).unwrap();
+        sg.set_block([3, 0, 1], water).unwrap();
         sg.set_dry_cell_override([3, 1, 1], Some(false));
         sg.rebuild_dry_and_hull(|s| s == hull, |s| s == hull);
+        assert!(sg.dry_mask.get([1, 2, 1]), "sealed interior air above flooding chamber must stay dry");
+        assert!(!sg.dry_mask.get([3, -1, 1]), "ocean cell below belly shaft must be non-dry");
 
         let mut mesh = SectionMesh::default();
         let make_quad = |verts: [[f32; 3]; 4], layer: u16| {
@@ -1011,20 +1042,44 @@ mod tests {
             ],
             0x0005, // glass (bit 15 = 0)
         ));
-        // 3. Interior fluid top quad inside flooded chamber [2, 1, 1] (+Y facing [2, 2, 1] dry=true) -> MUST KEEP!
+        // 3. Interior fluid top meniscus inside sealed chamber [1, 1, 1] (+Y facing [1, 2, 1] dry=true) -> MUST KEEP!
         mesh.translucent.extend_from_slice(&make_quad(
             [
-                [2.0, 1.88, 1.0],
+                [1.0, 1.88, 1.0],
+                [1.0, 1.88, 2.0],
                 [2.0, 1.88, 2.0],
-                [3.0, 1.88, 2.0],
-                [3.0, 1.88, 1.0],
+                [2.0, 1.88, 1.0],
+            ],
+            0x8001,
+        ));
+        // 4. Exterior Moonpool belly-shaft bottom fluid quad at [3, 0, 1] (y = 0.0 facing [3, -1, 1] open ocean)
+        //    even WITHOUT a dry_override on [3, 0, 1] -> MUST STRIP when submerged!
+        mesh.translucent.extend_from_slice(&make_quad(
+            [
+                [3.0, 0.0, 1.0],
+                [4.0, 0.0, 1.0],
+                [4.0, 0.0, 2.0],
+                [3.0, 0.0, 2.0],
             ],
             0x8001,
         ));
 
+        let mut surfaced_mesh = SectionMesh {
+            translucent: mesh.translucent.clone(),
+            ..SectionMesh::default()
+        };
         strip_open_hatch_seam_quads(&sg, [0, 0, 0], &mut mesh);
         assert_eq!(mesh.translucent.len(), 8, "expected exactly 2 kept quads (glass + interior water)");
         assert_eq!(mesh.translucent[0].layer, 0x0005);
         assert_eq!(mesh.translucent[4].layer, 0x8001);
+
+        // When surfaced above sea level (`submerged == false`), exterior fluid faces are preserved!
+        sg.submerged = false;
+        strip_open_hatch_seam_quads(&sg, [0, 0, 0], &mut surfaced_mesh);
+        assert_eq!(
+            surfaced_mesh.translucent.len(),
+            16,
+            "surfaced SubGrid must preserve all 4 translucent quads"
+        );
     }
 }

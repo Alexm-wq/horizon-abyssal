@@ -10,7 +10,9 @@ use horizon_client::fog::FogType;
 use horizon_client::sprint::Keys;
 use horizon_client::world::World;
 use horizon_client_gameplay::rider_carry::{RiderCarryState, RiderTickOutcome};
-use horizon_client_gameplay::subgrid_collide::resolve_external_against_subgrids;
+use horizon_client_gameplay::subgrid_collide::{
+    resolve_external_contacts_against_subgrids, resolve_external_velocity_response,
+};
 use horizon_gameplay::dim::Dim;
 use horizon_core::geometry::{Direction, ShapeOp, Vec3 as CoreVec3, VoxelShape};
 use horizon_core::paletted::PalettedContainer;
@@ -424,6 +426,145 @@ fn facts_is_solid(facts: &BlockFacts, state: BlockStateId) -> bool {
     info.fluid == Fluid::None && (info.full_collision || info.solid_render || info.can_occlude)
 }
 
+/// Compute the world-space axis-aligned bounding box of a [`SubGrid`]'s occupied blocks
+/// inflated by `pad` blocks in every direction, or `None` if empty.
+fn subgrid_world_aabb(sg: &SubGrid, pad: f64) -> Option<([f64; 3], [f64; 3])> {
+    if !sg.has_blocks {
+        return None;
+    }
+    let xs = [f64::from(sg.local_min[0]), f64::from(sg.local_max[0] + 1)];
+    let ys = [f64::from(sg.local_min[1]), f64::from(sg.local_max[1] + 1)];
+    let zs = [f64::from(sg.local_min[2]), f64::from(sg.local_max[2] + 1)];
+    let mut wmin = [f64::INFINITY; 3];
+    let mut wmax = [f64::NEG_INFINITY; 3];
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let w = sg.pose.local_to_world([x, y, z]);
+                for a in 0..3 {
+                    wmin[a] = wmin[a].min(w[a]);
+                    wmax[a] = wmax[a].max(w[a]);
+                }
+            }
+        }
+    }
+    Some((
+        [wmin[0] - pad, wmin[1] - pad, wmin[2] - pad],
+        [wmax[0] + pad, wmax[1] + pad, wmax[2] + pad],
+    ))
+}
+
+/// Check whether an entity box `[min, max]` overlaps any solid Overworld block.
+fn world_aabb_hits_solid(
+    world: &World,
+    facts: &BlockFacts,
+    min: [f64; 3],
+    max: [f64; 3],
+) -> bool {
+    let x0 = (min[0] + 1e-4).floor() as i32;
+    let x1 = (max[0] - 1e-4).floor() as i32;
+    let y0 = (min[1] + 1e-4).floor() as i32;
+    let y1 = (max[1] - 1e-4).floor() as i32;
+    let z0 = (min[2] + 1e-4).floor() as i32;
+    let z1 = (max[2] - 1e-4).floor() as i32;
+    for bz in z0..=z1 {
+        for by in y0..=y1 {
+            for bx in x0..=x1 {
+                if facts_is_solid(facts, world.block(bx, by, bz)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Apply a SubGrid exterior pushback vector `push` to an entity AABB `[min, max]` without shoving
+/// the entity into solid Overworld terrain (falls back to axis-wise clear push when pinned near a cliff).
+fn clamp_push_against_world(
+    world: &World,
+    facts: &BlockFacts,
+    min: [f64; 3],
+    max: [f64; 3],
+    push: [f64; 3],
+) -> [f64; 3] {
+    let cand_min = [min[0] + push[0], min[1] + push[1], min[2] + push[2]];
+    let cand_max = [max[0] + push[0], max[1] + push[1], max[2] + push[2]];
+    if !world_aabb_hits_solid(world, facts, cand_min, cand_max) {
+        return push;
+    }
+    // Try each axis independently so a swimmer pressed near a rock wall still slides free along clear axes.
+    let mut cur_min = min;
+    let mut cur_max = max;
+    let mut applied = [0.0; 3];
+    for a in 0..3 {
+        if push[a].abs() <= 1e-9 {
+            continue;
+        }
+        let mut try_min = cur_min;
+        let mut try_max = cur_max;
+        try_min[a] += push[a];
+        try_max[a] += push[a];
+        if !world_aabb_hits_solid(world, facts, try_min, try_max) {
+            cur_min = try_min;
+            cur_max = try_max;
+            applied[a] = push[a];
+        }
+    }
+    applied
+}
+
+/// Update `sg.submerged` with 1-block waterline hysteresis from loaded Overworld chunks,
+/// marking all sections dirty when the submerged state flips so exterior fluid seam culling updates.
+fn update_subgrid_submerged(world: &World, facts: &BlockFacts, sg: &mut SubGrid) {
+    if !sg.watertight {
+        sg.submerged = false;
+        return;
+    }
+    let Some((wmin, wmax)) = subgrid_world_aabb(sg, 0.0) else {
+        return;
+    };
+    let cx_w = 0.5 * (wmin[0] + wmax[0]);
+    let cz_w = 0.5 * (wmin[2] + wmax[2]);
+    let chunk_key = ((cx_w.floor() as i32) >> 4, (cz_w.floor() as i32) >> 4);
+    if !world.chunks.contains_key(&chunk_key) {
+        // Chunk not resident yet — preserve existing submerged state instead of flickering.
+        return;
+    }
+    let is_water_at = |x: f64, y: f64, z: f64| -> bool {
+        let bx = x.floor() as i32;
+        let by = y.floor() as i32;
+        let bz = z.floor() as i32;
+        facts.get(world.block(bx, by, bz)).fluid == Fluid::Water
+    };
+    let keel_y = wmin[1] + 0.5;
+    let mid_y = 0.5 * (wmin[1] + wmax[1]);
+    let samples_enter = [
+        (cx_w, keel_y, cz_w),
+        (cx_w, mid_y, cz_w),
+        (wmin[0] - 0.5, keel_y, cz_w),
+        (wmax[0] + 0.5, keel_y, cz_w),
+        (cx_w, keel_y, wmin[2] - 0.5),
+        (cx_w, keel_y, wmax[2] + 0.5),
+    ];
+    let next_submerged = if sg.submerged {
+        // Hysteresis: remain submerged until even 0.5 blocks below the keel is clear of water.
+        let low_y = wmin[1] - 0.5;
+        samples_enter
+            .iter()
+            .any(|&(x, y, z)| is_water_at(x, y, z) || is_water_at(x, low_y, z))
+    } else {
+        samples_enter.iter().any(|&(x, y, z)| is_water_at(x, y, z))
+    };
+    if next_submerged != sg.submerged {
+        sg.submerged = next_submerged;
+        for (&sec_coord, sec_data) in &mut sg.sections {
+            sec_data.mesh_gen = sec_data.mesh_gen.wrapping_add(1);
+            sg.dirty_sections.insert(sec_coord);
+        }
+    }
+}
+
 impl Game<'_> {
     fn check_subgrid_level(&self, level: LevelRef) -> Result<(), SubGridError> {
         self.native_level_world_result(level)?;
@@ -763,6 +904,7 @@ impl Game<'_> {
                 );
             }
             step_subgrid_world_contact(sg, &solid_world);
+            update_subgrid_submerged(&self.world, facts, sg);
             let px = sg.pose.pos[0].floor() as i32;
             let py = sg.pose.pos[1].floor() as i32;
             let pz = sg.pose.pos[2].floor() as i32;
@@ -995,7 +1137,8 @@ impl Game<'_> {
         }
     }
 
-    /// Push a non-riding external player out of any rotated SubGrid exterior hull blocks they touch.
+    /// Push a non-riding external player out of any rotated SubGrid exterior hull blocks they touch,
+    /// cancelling inward hull-relative velocity cleanly so swimmers slide around hulls without clipping.
     pub(in crate::game) fn push_external_player_from_subgrids(&mut self) {
         if self.subgrids.store.is_empty() || self.subgrids.rider_carry.is_riding() {
             return;
@@ -1008,13 +1151,17 @@ impl Game<'_> {
         }
         let hw = f64::from(p.dimensions.width) * 0.5;
         let h = f64::from(p.dimensions.height);
-        let pmin = [p.position.x - hw, p.position.y, p.position.z - hw];
-        let pmax = [p.position.x + hw, p.position.y + h, p.position.z + hw];
+        let mut pmin = [p.position.x - hw, p.position.y, p.position.z - hw];
+        let mut pmax = [p.position.x + hw, p.position.y + h, p.position.z + hw];
+        let mut pos = [p.position.x, p.position.y, p.position.z];
+        let mut vel = [p.velocity.x, p.velocity.y, p.velocity.z];
+
+        let facts = self.res.facts();
         let shapes = RegistrySubGridShapes {
             collision: self.collision,
-            facts: self.res.facts(),
+            facts,
         };
-        let contact = resolve_external_against_subgrids(
+        let hits = resolve_external_contacts_against_subgrids(
             &self.subgrids.store,
             self.dim.id(),
             &shapes,
@@ -1022,14 +1169,147 @@ impl Game<'_> {
             pmax,
             None,
         );
-        if contact.hit_subgrid.is_some()
-            && let Some(player) = self.player.as_mut()
-        {
-            player.position = CoreVec3::new(
-                player.position.x + contact.pushback[0],
-                player.position.y + contact.pushback[1],
-                player.position.z + contact.pushback[2],
+        if hits.is_empty() {
+            return;
+        }
+        let mut on_roof_any = false;
+        for hit in hits {
+            let safe_push = clamp_push_against_world(&self.world, facts, pmin, pmax, hit.pushback);
+            for a in 0..3 {
+                pos[a] += safe_push[a];
+                pmin[a] += safe_push[a];
+                pmax[a] += safe_push[a];
+            }
+            let (next_vel, on_roof) =
+                resolve_external_velocity_response(vel, hit.hull_vel, hit.normal, true);
+            vel = next_vel;
+            on_roof_any |= on_roof;
+        }
+        if let Some(player) = self.player.as_mut() {
+            player.position = CoreVec3::new(pos[0], pos[1], pos[2]);
+            player.velocity = CoreVec3::new(vel[0], vel[1], vel[2]);
+            if on_roof_any {
+                player.ground.on_ground = true;
+                player.fall_distance = 0.0;
+            }
+        }
+    }
+
+    /// Resolve every non-docked mob / fish / free mini-sub against active SubGrid exterior hulls
+    /// after `tick_mobs()` so wildlife and free vehicles physically deflect around moving submarines
+    /// without clipping through armor walls or being flung.
+    pub(in crate::game) fn push_mobs_from_subgrids(&mut self) {
+        if self.subgrids.store.is_empty() || self.mobs.is_empty() {
+            return;
+        }
+        let active_dim = self.dim.id();
+        let mut union_min = [f64::INFINITY; 3];
+        let mut union_max = [f64::NEG_INFINITY; 3];
+        let mut has_active_grid = false;
+        let mut docked_ids: FxHashSet<u32> = FxHashSet::default();
+
+        for sg in self.subgrids.store.in_dimension(active_dim) {
+            if let Some((gmin, gmax)) = subgrid_world_aabb(sg, 3.0) {
+                has_active_grid = true;
+                for a in 0..3 {
+                    union_min[a] = union_min[a].min(gmin[a]);
+                    union_max[a] = union_max[a].max(gmax[a]);
+                }
+            }
+            for &eid in sg.docked.keys() {
+                docked_ids.insert(eid as u32);
+            }
+        }
+        if !has_active_grid {
+            return;
+        }
+
+        // Also skip any mob currently riding a docked vehicle.
+        if !docked_ids.is_empty() {
+            let extra_riders: Vec<u32> = self
+                .mobs
+                .iter()
+                .filter(|m| {
+                    !m.removed
+                        && m.extra
+                            .vehicle_body
+                            .is_some_and(|(veh_id, _, _)| docked_ids.contains(&veh_id))
+                })
+                .map(|m| m.id)
+                .collect();
+            docked_ids.extend(extra_riders);
+        }
+
+        let facts = self.res.facts();
+        let shapes = RegistrySubGridShapes {
+            collision: self.collision,
+            facts,
+        };
+
+        for mob in &mut self.mobs {
+            if mob.removed
+                || mob.no_physics
+                || mob.extra.vehicle_body.is_some()
+                || docked_ids.contains(&mob.id)
+            {
+                continue;
+            }
+            let bounds = mob.bounds();
+            let bmin = bounds.min_position();
+            let bmax = bounds.max_position();
+            if bmax.x < union_min[0]
+                || bmin.x > union_max[0]
+                || bmax.y < union_min[1]
+                || bmin.y > union_max[1]
+                || bmax.z < union_min[2]
+                || bmin.z > union_max[2]
+            {
+                continue;
+            }
+
+            let mut mmin = [bmin.x, bmin.y, bmin.z];
+            let mut mmax = [bmax.x, bmax.y, bmax.z];
+            let hits = resolve_external_contacts_against_subgrids(
+                &self.subgrids.store,
+                active_dim,
+                &shapes,
+                mmin,
+                mmax,
+                None,
             );
+            if hits.is_empty() {
+                continue;
+            }
+
+            let mut pos = [mob.position.x, mob.position.y, mob.position.z];
+            let mut vel = [mob.velocity.x, mob.velocity.y, mob.velocity.z];
+            let mut moved_sq = 0.0f64;
+            let mut horiz_moved_sq = 0.0f64;
+            for hit in hits {
+                let safe_push =
+                    clamp_push_against_world(&self.world, facts, mmin, mmax, hit.pushback);
+                moved_sq += safe_push[0] * safe_push[0]
+                    + safe_push[1] * safe_push[1]
+                    + safe_push[2] * safe_push[2];
+                horiz_moved_sq += safe_push[0] * safe_push[0] + safe_push[2] * safe_push[2];
+                for a in 0..3 {
+                    pos[a] += safe_push[a];
+                    mmin[a] += safe_push[a];
+                    mmax[a] += safe_push[a];
+                }
+                let (next_vel, _) =
+                    resolve_external_velocity_response(vel, hit.hull_vel, hit.normal, false);
+                vel = next_vel;
+            }
+
+            mob.position = CoreVec3::new(pos[0], pos[1], pos[2]);
+            mob.velocity = CoreVec3::new(vel[0], vel[1], vel[2]);
+            if horiz_moved_sq > 1e-10 {
+                mob.horizontal_collision = true;
+            }
+            if moved_sq > 1e-10 {
+                mob.needs_sync = true;
+            }
         }
     }
 
@@ -1886,6 +2166,7 @@ impl Game<'_> {
                     |s| facts.get(s).dampening,
                 );
             }
+            update_subgrid_submerged(&self.world, facts, sg);
             let version_changed = self
                 .subgrids
                 .uploaded_versions

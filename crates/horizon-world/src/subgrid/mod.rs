@@ -210,8 +210,12 @@ pub struct SubGrid {
     pub dirty_sections: FxHashSet<[i32; 3]>,
     pub dry_dirty: bool,
     pub light_dirty: bool,
-    /// Local-space exterior hull surface block centers for hull-vs-Overworld collision.
+    /// Local-space exterior hull surface block centers (`r = 0.5` spheres) for hull-vs-Overworld collision.
     pub hull_samples: Vec<[f64; 3]>,
+    /// Local-space inset outer edge/corner point samples covering 45-degree yaw/pitch hull corners.
+    pub hull_corner_samples: Vec<[f64; 3]>,
+    /// Whether this watertight SubGrid is currently submerged in Overworld water (gates exterior fluid seam culling).
+    pub submerged: bool,
     /// Rigidly docked entities (e.g. Mini-Sub clamped in Moonpool).
     pub docked: FxHashMap<u64, DockedLocalPose>,
     /// Ambient Overworld sky light scale `[0.0, 1.0]` sampled at the SubGrid's world position.
@@ -273,6 +277,8 @@ impl SubGrid {
             dry_dirty: false,
             light_dirty: false,
             hull_samples: Vec::new(),
+            hull_corner_samples: Vec::new(),
+            submerged: watertight,
             docked: FxHashMap::default(),
             ambient_sky_scale: 1.0,
             version: 1,
@@ -460,6 +466,7 @@ impl SubGrid {
         if !self.has_blocks {
             self.dry_mask = DryMask::empty();
             self.hull_samples.clear();
+            self.hull_corner_samples.clear();
             self.dry_dirty = false;
             return;
         }
@@ -518,9 +525,16 @@ impl SubGrid {
         } else {
             DryMask::empty()
         };
-        let samples = dry_mask::compute_hull_samples(get, self.local_min, self.local_max, is_solid);
+        let (samples, corners) = dry_mask::compute_exterior_hull_samples(
+            get,
+            self.local_min,
+            self.local_max,
+            self.watertight.then_some(&mask),
+            is_solid,
+        );
         self.dry_mask = mask;
         self.hull_samples = samples;
+        self.hull_corner_samples = corners;
         self.dry_dirty = false;
     }
 

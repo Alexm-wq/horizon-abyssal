@@ -13,7 +13,9 @@ use crate::registry::BlockStateId;
 use crate::world_movement::{EntityMovementWorld, MovementRequest, resolve_world_movement};
 use horizon_core::geometry::{Aabb, Vec3, VoxelShape};
 use horizon_core::position::{BlockPos, ChunkPos};
-use horizon_core::subgrid::{add3, quat_inv_rotate, quat_rotate, sub3};
+use horizon_core::subgrid::{
+    add3, dot3, mat3_from_quat, mat3_transpose, quat_inv_rotate, quat_rotate, scale3, sub3,
+};
 use std::convert::Infallible;
 
 /// Shape provider mapping a SubGrid local block state to its [`VoxelShape`].
@@ -240,18 +242,34 @@ pub fn rider_local_displacement(
     d
 }
 
+/// Detailed world-space pushback result for an external (non-riding) entity contacting a rotated [`SubGrid`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExternalPushContact {
+    /// World-space displacement vector resolving penetration out of the exterior hull.
+    pub pushback: [f64; 3],
+    /// Unit outward contact normal in world space (`normalize(pushback)`).
+    pub normal: [f64; 3],
+    /// Approximate world-space contact lever point (entity AABB center).
+    pub contact_point: [f64; 3],
+}
+
 /// External non-rider (e.g. swimmer or mob outside the submarine) collision against a rotated
-/// [`SubGrid`] hull: OBB broad-phase -> local AABB narrow-phase -> world pushback vector.
+/// [`SubGrid`] hull: OBB broad-phase -> conservative rotated local AABB narrow-phase over exact
+/// block collision boxes with free-face exterior filtering -> world pushback + outward normal.
 ///
-/// Returns `Some(world_pushback)` if the entity's AABB `[min, max]` penetrates solid SubGrid blocks.
-pub fn external_entity_pushback<P: SubGridShapeProvider>(
+/// Guarantees:
+/// - Conservative `|R^T| * half_w` local AABB works accurately under full 3D pitch + roll + yaw.
+/// - Entities whose center lies inside a watertight dry cabin (`dry_mask == true`) return `None`
+///   so the carried-rider path / interior cabin pets are never shoved outward through a wall.
+/// - Free-face filter never pushes an exterior entity inward into a watertight cabin (`dry_mask`).
+pub fn external_entity_contact<P: SubGridShapeProvider>(
     grid: &SubGrid,
     shapes: &P,
     entity_min: [f64; 3],
     entity_max: [f64; 3],
-) -> Option<[f64; 3]> {
+) -> Option<ExternalPushContact> {
     let obb = grid.obb(1.0)?;
-    if !obb.inflated(0.1).intersects_aabb(entity_min, entity_max) {
+    if !obb.inflated(0.15).intersects_aabb(entity_min, entity_max) {
         return None;
     }
     let center_w = [
@@ -264,17 +282,40 @@ pub fn external_entity_pushback<P: SubGridShapeProvider>(
         0.5 * (entity_max[1] - entity_min[1]),
         0.5 * (entity_max[2] - entity_min[2]),
     ];
-    let radius = half_w[0].max(half_w[2]);
+
     let center_l = grid.pose.world_to_local(center_w);
+    let center_cell = [
+        center_l[0].floor() as i32,
+        center_l[1].floor() as i32,
+        center_l[2].floor() as i32,
+    ];
+    // Interior early-out: carried riders and dry-cabin pets live inside hollow `dry_mask` air
+    // cells (NOT inside solid exterior hull armor blocks, which also have `dry = true`) and
+    // must NEVER be expelled through hull walls by external pushback!
+    if grid.watertight
+        && grid.dry_mask.get(center_cell)
+        && shapes.is_empty_shape(grid.get_block(center_cell))
+    {
+        return None;
+    }
+
+    // Exact conservative local-space half-extents of the world-aligned entity box under full
+    // 3D yaw + pitch + roll: `half_l = |R^T| * half_w` (`mat3_from_quat` is column-major `cols[c][r]`).
+    let r_t = mat3_transpose(mat3_from_quat(grid.pose.rot));
+    let half_l = [
+        r_t[0][0].abs() * half_w[0] + r_t[1][0].abs() * half_w[1] + r_t[2][0].abs() * half_w[2],
+        r_t[0][1].abs() * half_w[0] + r_t[1][1].abs() * half_w[1] + r_t[2][1].abs() * half_w[2],
+        r_t[0][2].abs() * half_w[0] + r_t[1][2].abs() * half_w[1] + r_t[2][2].abs() * half_w[2],
+    ];
     let local_min = [
-        center_l[0] - radius,
-        center_l[1] - half_w[1],
-        center_l[2] - radius,
+        center_l[0] - half_l[0],
+        center_l[1] - half_l[1],
+        center_l[2] - half_l[2],
     ];
     let local_max = [
-        center_l[0] + radius,
-        center_l[1] + half_w[1],
-        center_l[2] + radius,
+        center_l[0] + half_l[0],
+        center_l[1] + half_l[1],
+        center_l[2] + half_l[2],
     ];
 
     let bx0 = local_min[0].floor() as i32;
@@ -284,8 +325,11 @@ pub fn external_entity_pushback<P: SubGridShapeProvider>(
     let bz0 = local_min[2].floor() as i32;
     let bz1 = local_max[2].floor() as i32;
 
-    let mut total_push = [0.0f64; 3];
+    let ctx = CollisionContext::empty(false);
+    // Maximum penetration depth accumulated per signed local axis: [+X, -X, +Y, -Y, +Z, -Z].
+    let mut best = [0.0f64; 6];
     let mut hit = false;
+
     for bz in bz0..=bz1 {
         for by in by0..=by1 {
             for bx in bx0..=bx1 {
@@ -293,40 +337,107 @@ pub fn external_entity_pushback<P: SubGridShapeProvider>(
                 if shapes.is_empty_shape(st) {
                     continue;
                 }
-                let bmin = [f64::from(bx), f64::from(by), f64::from(bz)];
-                let bmax = [bmin[0] + 1.0, bmin[1] + 1.0, bmin[2] + 1.0];
-                let ox = (local_max[0].min(bmax[0])) - (local_min[0].max(bmin[0]));
-                let oy = (local_max[1].min(bmax[1])) - (local_min[1].max(bmin[1]));
-                let oz = (local_max[2].min(bmax[2])) - (local_min[2].max(bmin[2]));
-                if ox <= 0.0 || oy <= 0.0 || oz <= 0.0 {
+                let shape = shapes.collision_shape(st, BlockPos::new(bx, by, bz), &ctx);
+                if shape.is_empty() {
                     continue;
                 }
-                hit = true;
-                // Push out along the minimum penetration axis of this solid hull cell.
-                let bcenter = [bmin[0] + 0.5, bmin[1] + 0.5, bmin[2] + 0.5];
-                if ox <= oy && ox <= oz {
-                    let sign = if center_l[0] >= bcenter[0] { 1.0 } else { -1.0 };
-                    let p = sign * ox;
-                    if p.abs() > total_push[0].abs() {
-                        total_push[0] = p;
+                for box_aabb in shape.boxes() {
+                    let bmin_v = box_aabb.min_position();
+                    let bmax_v = box_aabb.max_position();
+                    let bmin = [
+                        f64::from(bx) + bmin_v.x,
+                        f64::from(by) + bmin_v.y,
+                        f64::from(bz) + bmin_v.z,
+                    ];
+                    let bmax = [
+                        f64::from(bx) + bmax_v.x,
+                        f64::from(by) + bmax_v.y,
+                        f64::from(bz) + bmax_v.z,
+                    ];
+                    if local_max[0] <= bmin[0]
+                        || local_min[0] >= bmax[0]
+                        || local_max[1] <= bmin[1]
+                        || local_min[1] >= bmax[1]
+                        || local_max[2] <= bmin[2]
+                        || local_min[2] >= bmax[2]
+                    {
+                        continue;
                     }
-                } else if oy <= ox && oy <= oz {
-                    let sign = if center_l[1] >= bcenter[1] { 1.0 } else { -1.0 };
-                    let p = sign * oy;
-                    if p.abs() > total_push[1].abs() {
-                        total_push[1] = p;
+
+                    // Evaluate all 6 pushout directions; filter out faces covered by a dry cabin
+                    // or another solid block so an entity is NEVER pushed inward into the hull!
+                    let mut best_open: Option<(usize, f64)> = None;
+                    let mut best_non_dry: Option<(usize, f64)> = None;
+                    for a in 0..3 {
+                        for (slot, dir) in [(2 * a, 1i32), (2 * a + 1, -1i32)] {
+                            let mut nb = [bx, by, bz];
+                            nb[a] += dir;
+                            let nb_dry = grid.watertight && grid.dry_mask.get(nb);
+                            if nb_dry {
+                                continue;
+                            }
+                            let depth = if dir > 0 {
+                                bmax[a] - local_min[a]
+                            } else {
+                                local_max[a] - bmin[a]
+                            };
+                            if depth <= 0.0 {
+                                continue;
+                            }
+                            if best_non_dry.is_none_or(|(_, d)| depth < d) {
+                                best_non_dry = Some((slot, depth));
+                            }
+                            let nb_solid = !shapes.is_empty_shape(grid.get_block(nb));
+                            if !nb_solid && best_open.is_none_or(|(_, d)| depth < d) {
+                                best_open = Some((slot, depth));
+                            }
+                        }
                     }
-                } else {
-                    let sign = if center_l[2] >= bcenter[2] { 1.0 } else { -1.0 };
-                    let p = sign * oz;
-                    if p.abs() > total_push[2].abs() {
-                        total_push[2] = p;
+
+                    if let Some((slot, depth)) = best_open.or(best_non_dry) {
+                        hit = true;
+                        if depth > best[slot] {
+                            best[slot] = depth;
+                        }
                     }
                 }
             }
         }
     }
-    hit.then(|| quat_rotate(grid.pose.rot, total_push))
+
+    if !hit {
+        return None;
+    }
+    let push_l = [
+        best[0] - best[1],
+        best[2] - best[3],
+        best[4] - best[5],
+    ];
+    let len_sq = dot3(push_l, push_l);
+    if len_sq < 1e-12 {
+        return None;
+    }
+    let push_w = quat_rotate(grid.pose.rot, push_l);
+    let len = dot3(push_w, push_w).sqrt();
+    if len < 1e-9 {
+        return None;
+    }
+    Some(ExternalPushContact {
+        pushback: push_w,
+        normal: scale3(push_w, 1.0 / len),
+        contact_point: center_w,
+    })
+}
+
+/// External non-rider (e.g. swimmer or mob outside the submarine) collision against a rotated
+/// [`SubGrid`] hull, returning only the world-space pushback displacement vector.
+pub fn external_entity_pushback<P: SubGridShapeProvider>(
+    grid: &SubGrid,
+    shapes: &P,
+    entity_min: [f64; 3],
+    entity_max: [f64; 3],
+) -> Option<[f64; 3]> {
+    external_entity_contact(grid, shapes, entity_min, entity_max).map(|c| c.pushback)
 }
 
 #[cfg(test)]
@@ -438,5 +549,63 @@ mod tests {
         .expect("swimmer penetrating hull wall must receive pushback");
         let len = (push[0] * push[0] + push[1] * push[1] + push[2] * push[2]).sqrt();
         assert!(len > 0.05, "expected meaningful pushback, got {push:?}");
+    }
+
+    #[test]
+    fn external_swimmer_past_wall_midplane_pushes_outward_never_into_dry_cabin() {
+        // Closed watertight hollow box x in -3..=3, y in 0..=4, z in -2..=2, yawed 35 deg + pitched 20 deg.
+        let pose = SubGridPose::at(
+            [10.0, -80.0, 20.0],
+            quat_from_yaw_pitch_roll_deg(35.0, 20.0, 0.0),
+            [0.5, 2.0, 0.5],
+        );
+        let mut sg = SubGrid::new(
+            SubGridId(9),
+            "minecraft:overworld",
+            pose,
+            [16, 16, 16],
+            true,
+            true,
+        );
+        for x in -3..=3 {
+            for y in 0..=4 {
+                for z in -2..=2 {
+                    if x == -3 || x == 3 || y == 0 || y == 4 || z == -2 || z == 2 {
+                        sg.set_block([x, y, z], HULL).unwrap();
+                    }
+                }
+            }
+        }
+        sg.rebuild_dry_and_hull(|s| s == HULL, |s| s == HULL);
+        let sh = shapes();
+
+        // Swimmer center penetrates PAST the +Z outer wall midplane (local z = 2.35 inside wall cell z=2,
+        // where dry cabin is at z=1 and open ocean is at z=3!). Old center-sign code pushed toward -Z (cabin)!
+        let p_w = sg.pose.local_to_world([0.5, 2.0, 2.35]);
+        let contact = external_entity_contact(
+            &sg,
+            &sh,
+            [p_w[0] - 0.3, p_w[1] - 0.4, p_w[2] - 0.3],
+            [p_w[0] + 0.3, p_w[1] + 0.4, p_w[2] + 0.3],
+        )
+        .expect("swimmer penetrating exterior hull wall must receive outward contact");
+        let push_local = quat_inv_rotate(sg.pose.rot, contact.pushback);
+        assert!(
+            push_local[2] > 0.5,
+            "swimmer MUST be pushed outward (+Z ocean), never inward into dry cabin: push_local={push_local:?}"
+        );
+
+        // Interior dry cabin entity (e.g. pet or lagging rider) at [0.5, 2.0, 0.5] must receive None!
+        let cabin_w = sg.pose.local_to_world([0.5, 2.0, 0.5]);
+        assert!(
+            external_entity_contact(
+                &sg,
+                &sh,
+                [cabin_w[0] - 0.3, cabin_w[1] - 0.9, cabin_w[2] - 0.3],
+                [cabin_w[0] + 0.3, cabin_w[1] + 0.9, cabin_w[2] + 0.3],
+            )
+            .is_none(),
+            "entity inside dry cabin must NEVER be pushed by external hull pushback"
+        );
     }
 }

@@ -101,6 +101,7 @@ struct VisCutoutOut {
     @location(3) alpha: f32,
     @location(4) @interpolate(flat) fade: u32,
     @location(5) local: vec3<f32>,
+    @location(6) cam_rel: vec3<f32>,
 }
 // The other quads: `solid_color`'s fade dither and alpha cutout, with no shading.
 @vertex fn vs_vis_cutout(
@@ -126,13 +127,19 @@ struct VisCutoutOut {
     out.alpha = sample_lightmap(f32(light.x) / 16.0, block / 16.0).a;
     out.fade = fade_code(origin.w);
     out.local = position;
+    out.cam_rel = pos;
     return out;
 }
 @fragment fn fs_vis_cutout(in: VisCutoutOut) -> @location(0) u32 {
     let dx = dpdx(in.local);
     let dy = dpdy(in.local);
+    let du = dpdx(in.uv);
+    let dv = dpdy(in.uv);
     if faded(in.fade, in.local, dx, dy) { discard; }
-    let alpha = vis_sprite(in.uv, in.layer & 0x7fffu, dpdx(in.uv), dpdy(in.uv)).a * in.alpha;
+    // Suppress Overworld cutout foliage (kelp, seagrass, coral fans) inside watertight SubGrid
+    // cabins without clipping opaque solid terrain (bit 15 = 1).
+    if (in.layer & 0x8000u) == 0u && world_water_suppressed(in.cam_rel) { discard; }
+    let alpha = vis_sprite(in.uv, in.layer & 0x7fffu, du, dv).a * in.alpha;
     if alpha < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
     return in.id;
 }

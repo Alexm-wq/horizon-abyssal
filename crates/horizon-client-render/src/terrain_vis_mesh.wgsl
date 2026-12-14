@@ -138,11 +138,11 @@ fn ms_vis_opaque(
 struct VisMeshCutoutOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(flat) id: u32,
-    @location(1) uv: vec2<f32>,
+    @location(1) uv_alpha: vec3<f32>,
     @location(2) @interpolate(flat) layer: u32,
-    @location(3) alpha: f32,
-    @location(4) @interpolate(flat) fade: u32,
-    @location(5) local: vec3<f32>,
+    @location(3) @interpolate(flat) fade: u32,
+    @location(4) local: vec3<f32>,
+    @location(5) cam_rel: vec3<f32>,
 }
 
 struct VisMeshCutoutOutput {
@@ -246,11 +246,11 @@ fn ms_vis_cutout(
                     vis_cutout_out.vertices[v_out + corner] = VisMeshCutoutOut(
                         clip,
                         vis_id,
-                        uv,
+                        vec3<f32>(uv, sample_lightmap(sky / 16.0, block_l / 16.0).a),
                         layer,
-                        sample_lightmap(sky / 16.0, block_l / 16.0).a,
                         fade,
                         position,
+                        pos,
                     );
                     clips[corner] = clip;
                 }
@@ -268,11 +268,14 @@ fn ms_vis_cutout(
                     vis_cutout_out.vertices[v_out + k] = VisMeshCutoutOut(
                         clip,
                         vis_id,
-                        vec2<f32>(uv) * uv_step,
+                        vec3<f32>(
+                            vec2<f32>(uv) * uv_step,
+                            sample_lightmap(f32(light.x) / 16.0, block_l / 16.0).a,
+                        ),
                         layer,
-                        sample_lightmap(f32(light.x) / 16.0, block_l / 16.0).a,
                         fade,
                         position,
+                        pos,
                     );
                     clips[k] = clip;
                 }
@@ -290,11 +293,14 @@ fn ms_vis_cutout(
                 vis_cutout_out.vertices[v_out + k] = VisMeshCutoutOut(
                     clip,
                     vis_mesh_id_raw(page, s.slot, s.packed),
-                    vec2<f32>(uv) * uv_step,
+                    vec3<f32>(
+                        vec2<f32>(uv) * uv_step,
+                        sample_lightmap(f32(light.x) / 16.0, block_l / 16.0).a,
+                    ),
                     layer,
-                    sample_lightmap(f32(light.x) / 16.0, block_l / 16.0).a,
                     fade,
                     position,
+                    pos,
                 );
                 clips[k] = clip;
             }
@@ -309,8 +315,14 @@ fn ms_vis_cutout(
 @fragment fn fs_vis_mesh_cutout(in: VisMeshCutoutOut) -> @location(0) u32 {
     let dx = dpdx(in.local);
     let dy = dpdy(in.local);
+    let uv = in.uv_alpha.xy;
+    let du = dpdx(uv);
+    let dv = dpdy(uv);
     if faded(in.fade, in.local, dx, dy) { discard; }
-    let alpha = sprite_at(in.uv, in.layer & 0x7fffu, dpdx(in.uv), dpdy(in.uv)).a * in.alpha;
+    // Suppress Overworld cutout foliage (kelp, seagrass, coral fans) inside watertight SubGrid
+    // cabins without clipping opaque solid terrain (bit 15 = 1).
+    if (in.layer & 0x8000u) == 0u && world_water_suppressed(in.cam_rel) { discard; }
+    let alpha = sprite_at(uv, in.layer & 0x7fffu, du, dv).a * in.uv_alpha.z;
     if alpha < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
     return in.id;
 }

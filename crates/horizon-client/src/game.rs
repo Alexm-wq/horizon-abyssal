@@ -5083,6 +5083,9 @@ impl Game<'_> {
         if running {
             self.ordered_before(ordered_tick::Batch::Mobs)?;
             horizon_client::spans::time("tick_mobs", || self.tick_mobs())?;
+            horizon_client::spans::time("push_mobs_from_subgrids", || {
+                self.push_mobs_from_subgrids()
+            });
             // The stands that joined after a shulker travel now, behind its
             // lid push (delivered with the mobs' events above); stands that
             // joined during the tick wait for the next one, as in vanilla.
